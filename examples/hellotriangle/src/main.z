@@ -1,4 +1,4 @@
-import glad as gl;
+import glad46core as gl;
 import glfw;
 
 static const char *vert_shader = @embed_str("vertex.glsl");

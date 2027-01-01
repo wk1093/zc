@@ -1,5 +1,5 @@
 [bindgen]
-module = glad
+module = glad46core
 headers = glad/glad.h
 prepend_comment = true
 import_macros = true

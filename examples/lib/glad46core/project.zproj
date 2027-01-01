@@ -1,5 +1,5 @@
 [project]
-name = glad
+name = glad46core
 target = lib
 output = glad46core
 

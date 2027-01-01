@@ -9,4 +9,4 @@ out = build
 
 [deps]
 glfw = path:../lib/glfw
-glad = path:../lib/glad46core
+glad46core = path:../lib/glad46core

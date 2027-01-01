@@ -9,7 +9,7 @@ out = build
 
 [deps]
 glfw = path:../lib/glfw
-glad = path:../lib/glad46core
+glad46core = path:../lib/glad46core
 miniaudio = path:../lib/miniaudio
 rustfft = cargo:rustfft
 symphonia = cargo:symphonia

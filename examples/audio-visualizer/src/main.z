@@ -8,7 +8,7 @@
 //   build/zc run examples/audio-visualizer -- --demo        (built-in synth)
 //   build/zc run examples/audio-visualizer -- path/to.flac  (Symphonia file playback)
 
-import glad as gl;
+import glad46core as gl;
 import glfw;
 import miniaudio as ma;
 import rust::rustfft as fft;
