@@ -189,6 +189,7 @@ struct Checker {
     int in_zsrc;        // checking source carried by an import (an exported inline function)
     Sym *inline_fn;     // the exported inline function whose body is being checked
     SMap gtemplates;    // "ns::Name" -> GenBlock * (generic structs and functions)
+    PList gowners;      // GenBlock *: blocks with generic methods of ordinary structs
     SMap gifaces;       // "ns::Name" -> GenBlock * of an interface
     PList gpending;     // GenFn *
     GenInst *in_generic; // instance being declared or checked
@@ -2737,6 +2738,34 @@ static Decl *gen_func(GenBlock *gb, const char *name, int method) {
     return null;
 }
 
+// Whether `name` (`Owner::method`) is a method of a struct declared outside the block.
+static int gen_is_owner_method(GenBlock *gb, const char *name) {
+    const char *sep = c::strstr(name, "::");
+    if (!sep || gb->outer) return 0;
+    char owner[256];
+    size_t n = (size_t)(sep - name);
+    if (n >= sizeof(owner)) return 0;
+    c::memcpy(owner, name, n);
+    owner[n] = 0;
+    return !gen_is_struct(gb, owner);
+}
+
+// Remembers a block that declares generic methods of ordinary structs (once per block).
+static void gen_add_owner_block(Checker *ck, GenBlock *gb) {
+    int any = 0;
+    for (int i = 0; i < gb->proto->inner.n && !any; i++) {
+        Decl *d = (Decl *)gb->proto->inner.v[i];
+        any = d->kind == D_FUNC && d->name && gen_is_owner_method(gb, d->name);
+    }
+    if (!any) return;
+    for (int i = 0; i < ck->gowners.n; i++) {
+        GenBlock *o = (GenBlock *)ck->gowners.v[i];
+        if (o->line == gb->line && o->col == gb->col && c::strcmp(o->nsstr, gb->nsstr) == 0 &&
+            c::strcmp(o->file ? o->file : "", gb->file ? gb->file : "") == 0) return;
+    }
+    pl_push(ck->a, &ck->gowners, gb);
+}
+
 static int gen_param_index(GenBlock *gb, const char *name) {
     for (int i = 0; i < gb->proto->members.n; i++) {
         if (c::strcmp(((Decl *)gb->proto->members.v[i])->name, name) == 0) return i;
@@ -2760,8 +2789,14 @@ static char *gen_members(Checker *ck, GenBlock *gb, int nested) {
                 b.push(d->name);
             }
         } else if (d->kind == D_FUNC) {
+            const char *sep = c::strstr(d->name, "::");
             if (!d->has_body) bad = "function prototypes";
-            else if (!c::strstr(d->name, "::")) {
+            else if (sep && !nested && !gen_is_struct(gb, fa_strn(ck->a, d->name, (size_t)(sep - d->name)))) {
+                // A generic method of an ordinary struct (`generic<T> { T *Arena::make() }`).
+                if (b.len) b.push(",");
+                b.push("m:");
+                b.push(sep + 2);
+            } else if (!sep) {
                 if (nested) bad = "free functions inside a nested `generic` block (only methods)";
                 else {
                     if (b.len) b.push(",");
@@ -2915,6 +2950,7 @@ static void gen_declare_local(Checker *ck, Decl *d) {
         return;
     }
     gen_register(ck, gb, names);
+    gen_add_owner_block(ck, gb);
     gen_export(ck, "generic", d, names);
 }
 
@@ -2983,6 +3019,7 @@ static void gen_import(Checker *ck) {
             gb->proto = gen_parse(ck, gb);
             if (!gb->proto) return;
             gen_register(ck, gb, f[5]);
+            gen_add_owner_block(ck, gb);
         }
     }
 }
@@ -3434,7 +3471,7 @@ static GenInst *gen_instantiate(Checker *ck, GenBlock *gb, Type **args, int narg
             char *orig = d->name;
             const char *sep = c::strstr(orig, "::");
             if (!sep) d->name = fa_fmt(ck->a, "%s__G__%s", orig, code);
-            else if (gb->outer) d->name = fa_fmt(ck->a, "%s__G__%s", orig, code);
+            else if (gb->outer || gen_is_owner_method(gb, orig)) d->name = fa_fmt(ck->a, "%s__G__%s", orig, code);
             declare_function(ck, d);
             if (!sep && d->sym && !smap_get(&gi->scope->names, orig)) smap_put(&gi->scope->names, orig, d->sym);
             break;
@@ -6739,13 +6776,28 @@ static Expr *gen_value(Checker *ck, Expr *e, GenBlock *gb) {
     return name_ref(ck, e, s);
 }
 
-// A method of a nested `generic` block of `r`'s instance (`b.map<long>(f)`).
+// The generic method `Owner::name` of block `gb` whose owner is the struct keyed `rk`.
+static Decl *gen_owner_func(Checker *ck, GenBlock *gb, const char *rk, const char *name) {
+    for (int i = 0; i < gb->proto->inner.n; i++) {
+        Decl *d = (Decl *)gb->proto->inner.v[i];
+        if (d->kind != D_FUNC || !d->name || !gen_is_owner_method(gb, d->name)) continue;
+        const char *sep = c::strstr(d->name, "::");
+        if (c::strcmp(sep + 2, name) != 0) continue;
+        char *owner = fa_strn(ck->a, d->name, (size_t)(sep - d->name));
+        if (c::strcmp(qkey(ck, gb->nsstr, owner), rk) == 0) return d;
+    }
+    return null;
+}
+
+// A generic method of `r`: from a nested `generic` block of `r`'s instance
+// (`b.map<long>(f)`), or from a top-level block for an ordinary struct (`a.make<int>()`).
 static Sym *gen_method(Checker *ck, Record *r, Expr *m, Expr *call) {
     GenInst *oi = (GenInst *)r->ginst;
-    if (!oi) return null;
-    for (int i = 0; i < oi->nested.n; i++) {
-        GenBlock *nb = (GenBlock *)oi->nested.v[i];
-        Decl *fd = gen_func(nb, m->name, 1);
+    PList *blocks = oi ? &oi->nested : &ck->gowners;
+    char *rk = oi ? null : rec_key(ck, r);
+    for (int i = 0; i < blocks->n; i++) {
+        GenBlock *nb = (GenBlock *)blocks->v[i];
+        Decl *fd = oi ? gen_func(nb, m->name, 1) : gen_owner_func(ck, nb, rk, m->name);
         if (!fd) continue;
         char *dn = fa_fmt(ck->a, "%s::%s", tstr(ck, ty_record(ck->tc, r)), m->name);
         int len = (int)c::strlen(m->name);
@@ -7141,7 +7193,7 @@ static Expr *check_method_call(Checker *ck, Expr *e) {
         if (ck->error) return null;
         Field *fp[16];
         Sym *mh = pr->mname && !m->tn ? (Sym *)smap_get(&ck->qnames, qkey(ck, rec_key(ck, pr), m->name)) : null;
-        if (!mh && pr->ginst && !field_path(ck->tc, pr, m->name, fp, 0)) {
+        if (!mh && !field_path(ck->tc, pr, m->name, fp, 0)) {
             mh = gen_method(ck, pr, m, e);
             if (ck->error) return null;
         }
@@ -7176,7 +7228,7 @@ static Expr *check_method_call(Checker *ck, Expr *e) {
         Expr *fv = member_of(ck, m, obj, r, path, n);
         return call_value(ck, e, fv);
     }
-    if (!head && r->ginst) {
+    if (!head) {
         head = gen_method(ck, r, m, e);
         if (ck->error) return null;
     }

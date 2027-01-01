@@ -42,6 +42,12 @@ struct Pair { int a; int b; };
 static Pair Pair::new(int a, int b) { Pair p = { a, b }; return p; }
 int Pair::sum() { return self->a + self->b; }
 
+// Generic methods of an ordinary struct.
+generic<T> {
+    T Pair::scaled(T k) { return (T)self->a * k + (T)self->b; }
+    T *Pair::first_as() { return (T *)&self->a; }
+}
+
 generic<T: Sized> {
     int total_size(T *a, T *b) { return a->size() + b->size(); }
 }

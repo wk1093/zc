@@ -444,6 +444,24 @@ generic<T> {
 long total = s.fold<long>(0, add);
 ```
 
+An ordinary (non-generic) struct gets generic methods from a top-level block that names it as
+the owner. They are exported like other generic blocks, so a library can add them to its own
+structs:
+
+```c
+struct Arena { char *base; size_t used; size_t cap; };
+
+generic<T> {
+    T *Arena::make() {
+        T *p = (T *)(self->base + self->used);   // (alignment omitted)
+        self->used += sizeof(T);
+        return p;
+    }
+}
+
+Point *p = arena.make<Point>();
+```
+
 ### Instantiation and modules
 
 - Instances are created on first use. Method and function bodies are checked and emitted only

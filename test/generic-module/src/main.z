@@ -17,6 +17,9 @@ int c::main() {
     coll::Stack<double> d = coll::Stack<double>::of(1.5, 2.5);
     int n = d.size();
     c::printf("%d %g %d\n", n, d.pop(), coll::Pair::new(3, 4).sum());
+    coll::Pair q = coll::Pair::new(2, 1);
+    coll::Pair *qp = &q;
+    c::printf("%d %g %ld %d\n", q.scaled(10), q.scaled(0.5), qp->scaled<long>(3), *q.first_as<int>());
     d.free();
     s.free();
     w.free();
