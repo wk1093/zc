@@ -153,7 +153,7 @@ keeps the same C in `build/obj/<file>.zir.c`.
 | `ZC_DYLIB_DIR` | Default for `dylib_dirs` (default `/usr/local/lib/z,/usr/lib/z`), and `zc install`'s library directory when no `--prefix` is given. |
 | `ZC_PREFIX` | Default `zc install` prefix (default `/usr/local`). |
 | `ZC_LIB_DIR` | Default `lib_dirs` (the bundled standard library). |
-| `ZC_REGISTRY` | URL or directory of the `default` package registry. |
+| `ZC_REGISTRY` | URL or directory of the `default` package registry (built in: https://github.com/wk1093/zregistry.git). |
 | `ZC_CONFIG` | Directory holding the `registries` file (default `~/.config/z`). |
 | `ZC_CACHE` | Package cache (default `~/.cache/z`). |
 | `ZC_BUILD_FROM_SOURCE=1` | Build registry packages from source even when a prebuilt target exists. |

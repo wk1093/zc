@@ -242,7 +242,9 @@ pkg/NAME/NAME-VERSION.zpkg
 ```
 
 Registries are named in `~/.config/z/registries` (`$ZC_CONFIG/registries` or
-`$XDG_CONFIG_HOME/z/registries` if set). `$ZC_REGISTRY` overrides `default`:
+`$XDG_CONFIG_HOME/z/registries` if set). `default` is the official registry,
+[wk1093/zregistry](https://github.com/wk1093/zregistry), unless the config file or
+`$ZC_REGISTRY` overrides it:
 
 ```ini
 [registries]
@@ -302,12 +304,8 @@ entries support two source modes alongside `.zpkg` archives:
   optional `subdir` when `project.zproj` is not at the repository root. Locked in `zc.lock` as
   `git+<url>#<commit>`.
 
-The official registry is [wk1093/zregistry](https://github.com/wk1093/zregistry):
-
-```ini
-[registries]
-default = https://github.com/wk1093/zregistry.git
-```
+The official registry, [wk1093/zregistry](https://github.com/wk1093/zregistry), is a Git
+registry of this kind.
 
 ## Commands
 

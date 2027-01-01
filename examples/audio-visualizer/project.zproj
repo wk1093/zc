@@ -8,8 +8,8 @@ src = src
 out = build
 
 [deps]
-glfw = path:../lib/glfw
-glad46core = path:../lib/glad46core
+glfw = ^0.1
+glad46core = ^0.1
 miniaudio = path:../lib/miniaudio
 rustfft = cargo:rustfft
 symphonia = cargo:symphonia

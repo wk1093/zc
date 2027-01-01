@@ -371,8 +371,11 @@ static char *spec_describe(const DepSpec *s) {
 
 // ---- Registries ----
 
+#define DEFAULT_REGISTRY "https://github.com/wk1093/zregistry.git"
+
 // The location of a configured registry: $ZC_REGISTRY for `default`, else
-// `name = URL` under [registries] in ~/.config/z/registries.
+// `name = URL` under [registries] in ~/.config/z/registries, else the official
+// registry for `default`.
 static char *registry_url(const char *name) {
     if (string::cmp(name, "default") == 0) {
         const char *env = io::env("ZC_REGISTRY");
@@ -405,6 +408,7 @@ static char *registry_url(const char *name) {
         z::free(text);
     }
     z::free(path);
+    if (!found && string::cmp(name, "default") == 0) found = string::dup(DEFAULT_REGISTRY);
     return found;
 }
 
@@ -605,9 +609,7 @@ static result<serial::Node *> index_load(Ctx *x, const char *registry, const cha
     char *url = registry_url(registry);
     if (!url) {
         char *cfgf = config_file();
-        char *msg = string::cmp(registry, "default") == 0
-            ? fmt_str("no default registry configured (set $ZC_REGISTRY or `default = URL` under [registries] in {})", cfgf)
-            : fmt_str("registry `{}` is not configured (add `{} = URL` under [registries] in {})", registry, registry, cfgf);
+        char *msg = fmt_str("registry `{}` is not configured (add `{} = URL` under [registries] in {})", registry, registry, cfgf);
         z::free(cfgf);
         return err(msg);
     }
