@@ -25,3 +25,7 @@
 #define unused_attr __attribute__((unused))
 enum CMode { C_ACTIVE = 3 };
 #define C_LOCAL_ENUM() ({ enum { Local = 8 }; Local; })
+struct CPair { int a; int b; };
+#define IOR(n, t) ((n) | (sizeof(t) << 16))
+#define GETPAIR IOR(7, struct CPair)
+#define MODE_SIZE sizeof(enum CMode)

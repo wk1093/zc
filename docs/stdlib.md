@@ -196,6 +196,17 @@ int   run(const char *cmd);              // system()
 const char *env(const char *name);       // getenv()
 ```
 
+### Terminals
+
+```c
+int is_terminal(cstdio::FILE *f);              // 1 for an interactive terminal; 0 for files, pipes, NUL
+result<io::TermSize> terminal_size(cstdio::FILE *f);   // .cols, .rows; an error when not a terminal
+```
+
+Both also take the `void *` handles from `io::open_*`. Check `io::is_terminal(c::stdout)` before
+printing colours or progress bars, and call `os::enable_vt()` once so Windows consoles interpret
+ANSI escape codes.
+
 ## `z::vec` — growable arrays
 
 `Vec<T>` is a [generic](./types.md#generics) struct with public fields:
@@ -798,6 +809,7 @@ error text.
 | `hostname()` | `result<char *>` (release with `z::free`) |
 | `path_separator()`, `path_list_separator()`, `line_ending()` | `'/'` / `'\\'`, `':'` / `';'`, `"\n"` / `"\r\n"` |
 | `exe_suffix()`, `dylib_prefix()`, `dylib_suffix()`, `dylib_name(base)` | `""` / `".exe"`, `"lib"` / `""`, `".so"` / `".dylib"` / `".dll"`; `dylib_name("m")` is `"libm.so"` on Linux |
+| `enable_vt()` | lets Windows consoles interpret ANSI escape codes on stdout and stderr; `1` when one of them is a console that now does (always `1` elsewhere) |
 
 ### `z::env` — environment variables and user directories
 

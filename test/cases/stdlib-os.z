@@ -18,5 +18,7 @@ int c::main() {
     char *lib = os::dylib_name("m");
     io::println("{}", lib);
     z::free(lib);
+    io::println("terminal {} {}", io::is_terminal(c::stdout), io::terminal_size(c::stdout).error);
+    io::println("vt {}", os::enable_vt());
     return 0;
 }

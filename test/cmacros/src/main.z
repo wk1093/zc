@@ -16,5 +16,6 @@ int c::main() {
     io::printf("%d %d\n", c::S_ISDIR(0040000), c::CAT(INT_, MAX) == c::INT_MAX);
     c::enum_CMode mode = c::C_ACTIVE;
     io::printf("%d %d\n", mode + 1, c::C_LOCAL_ENUM());
+    io::printf("%lu %lu\n", (unsigned long)c::GETPAIR, (unsigned long)c::MODE_SIZE);
     return 0;
 }

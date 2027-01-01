@@ -210,3 +210,23 @@ char *dylib_name(const char *base) {
     cstring::memcpy(out + a + b, suf, s + 1);
     return out;
 }
+
+/// @brief Let the console interpret ANSI escape codes (colours, cursor movement) written to
+/// standard output and standard error. Windows consoles need this once per process; Unix
+/// terminals always do. Returns `1` when at least one of the streams is a console that now
+/// understands them, else `0`, and is safe to call more than once.
+int enable_vt() {
+#ifdef _WIN32
+    int any = 0;
+    c::DWORD ids[2] = { c::STD_OUTPUT_HANDLE, c::STD_ERROR_HANDLE };
+    for (int i = 0; i < 2; i++) {
+        c::HANDLE h = c::GetStdHandle(ids[i]);
+        c::DWORD mode;
+        // ENABLE_VIRTUAL_TERMINAL_PROCESSING; older MinGW headers lack the name.
+        if (h && c::GetConsoleMode(h, &mode) && c::SetConsoleMode(h, mode | 0x0004)) any = 1;
+    }
+    return any;
+#else
+    return 1;
+#endif
+}

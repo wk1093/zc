@@ -5,6 +5,13 @@ import z::reflect;
 import cstdio;
 export cdep "stdio.h";
 export cdep "stdlib.h";
+#ifdef _WIN32
+cdep "windows.h";
+cdep "io.h";
+#else
+cdep "unistd.h";
+cdep "sys/ioctl.h";
+#endif
 
 // Printing. `print`/`println` format with typed placeholders (`{}`, `{:?}`,
 // `{:>8}`, ... see docs/variadics.md); `printf` and friends take C format
@@ -275,4 +282,56 @@ int snprintf(char *buffer, size_t size, const char *fmt, ...) {
 
 void *stderr_handle() {
     return (void *)c::stderr;
+}
+
+// Terminals.
+
+#ifdef _WIN32
+static c::HANDLE console_of(cstdio::FILE *f) {
+    return (c::HANDLE)c::_get_osfhandle(c::_fileno(f));
+}
+#endif
+
+/// @brief Whether `f` is an interactive terminal, not a file, pipe or (on Windows) `NUL`.
+/// Use it to decide whether to print colours, progress bars or prompts.
+int is_terminal(cstdio::FILE *f) {
+    if (!f) return 0;
+#ifdef _WIN32
+    c::DWORD mode;
+    return c::GetConsoleMode(console_of(f), &mode) != 0;
+#else
+    return c::isatty(c::fileno(f)) == 1;
+#endif
+}
+
+int is_terminal(void *f) {
+    return is_terminal((cstdio::FILE *)f);
+}
+
+/// @brief The visible size of a terminal, in character cells.
+struct TermSize {
+    int cols;
+    int rows;
+};
+
+/// @brief The size of the terminal `f` is attached to; an error when it is not a terminal.
+result<TermSize> terminal_size(cstdio::FILE *f) {
+    TermSize size;
+    if (!f) return err("no file");
+#ifdef _WIN32
+    c::CONSOLE_SCREEN_BUFFER_INFO info;
+    if (!c::GetConsoleScreenBufferInfo(console_of(f), &info)) return err("not a terminal");
+    size.cols = (int)(info.srWindow.Right - info.srWindow.Left) + 1;
+    size.rows = (int)(info.srWindow.Bottom - info.srWindow.Top) + 1;
+#else
+    c::struct_winsize ws;
+    if (c::ioctl(c::fileno(f), c::TIOCGWINSZ, &ws) != 0 || ws.ws_col == 0) return err("not a terminal");
+    size.cols = (int)ws.ws_col;
+    size.rows = (int)ws.ws_row;
+#endif
+    return ok(size);
+}
+
+result<TermSize> terminal_size(void *f) {
+    return terminal_size((cstdio::FILE *)f);
 }

@@ -1321,10 +1321,14 @@ Type *resolve_tn(Checker *ck, TypeName *tn) {
         break;
     case TN_STRUCT:
     case TN_UNION:
-        t = declare_record(ck, tn->def, tn);
-        break;
     case TN_ENUM:
-        t = declare_enum(ck, tn->def, tn);
+        // `struct tag` in a C macro body (`sizeof(struct winsize)`) names the C tag.
+        if (ck->macro_depth > 0 && !tn->def && tn->name && !has_scope_op(tn->name)) {
+            const char *kw = tn->kind == TN_STRUCT ? "struct" : tn->kind == TN_UNION ? "union" : "enum";
+            t = resolve_type_path(ck, fa_fmt(ck->a, "c::%s_%s", kw, tn->name), 1);
+            if (t) break;
+        }
+        t = tn->kind == TN_ENUM ? declare_enum(ck, tn->def, tn) : declare_record(ck, tn->def, tn);
         break;
     case TN_PTR: {
         Type *b = resolve_tn(ck, tn->base);
