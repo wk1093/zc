@@ -4,3 +4,7 @@ cache untouched
 7 33
 rootcache used
 rootcache used
+sudo -u alice -i -- ZC -C W build app --backend=BACKEND
+1
+cache untouched
+7 33

@@ -92,15 +92,17 @@ zc run hello -- "two words" --literal   # pass two arguments to hello
 ## CLI reference
 
 ```
-zc <command> [args]
+zc [-C dir] <command> [args]
 ```
+
+`-C dir` runs the command in `dir`, so relative paths in its arguments start there.
 
 | Command | Description |
 |---|---|
 | `build [project.zproj\|dir]` | Build a project (default: `.`). |
 | `run [project.zproj\|dir] [-- args...]` | Build, then run the executable. Put compiler flags before `--`; everything after it is passed to the executable. For `lib`/`dylib` targets it only builds (with a warning) and rejects executable arguments. Reports `executable exited with a non-zero status.` and exits 1 if the program fails. |
 | `test [project] [--no-run] [filter...]` | Build the project's `test` blocks and run them ([Testing](./testing.md)). Exits 1 if a test fails. |
-| `install [project] [--prefix=P] [--destdir=D] [dir]` | Resolves declared `[deps]`, builds the project, installs it, and prints every installed path. Libraries go into `D P/lib/z` with their interfaces and API docs; a generic `lib` installs both variants. Executables go into `D P/bin`. Dependencies are prepared in the package cache, not installed into the prefix. `P` defaults to `$ZC_PREFIX`, else `/usr/local`. With `dir`, everything goes into that one directory. The installed files are recorded in `lib/z/.installed/<output>.files`. |
+| `install [project] [--prefix=P] [--destdir=D] [dir]` | Resolves declared `[deps]`, builds the project, installs it, and prints every installed path. Libraries go into `D P/lib/z` with their interfaces and API docs; a generic `lib` installs both variants. Executables go into `D P/bin`. Dependencies are prepared in the package cache, not installed into the prefix. `P` defaults to `$ZC_PREFIX`, else `/usr/local`. With `dir`, everything goes into that one directory. The installed files are recorded in `lib/z/.installed/<output>.files`. Under `sudo`, it first runs `zc build` as `$SUDO_USER` and installs what that build produced ([details](./build-system.md#install)). |
 | `uninstall [project\|name] [--prefix=P] [--destdir=D] [dir]` | Remove the files a previous `install` wrote. |
 | `add NAME[@REQ] [--path=DIR\|--git=URL[#rev]] [--registry=R] [--project=P]` | Add a [package dependency](./registry.md) to `[deps]` and update `zc.lock`. |
 | `update [NAME...] [--project=P]` | Re-resolve dependencies ignoring `zc.lock` (all of them, or just NAMEs). |

@@ -133,10 +133,15 @@ Only the installed project's own `[install]` section is used; a dependency's is 
 records them in `<out>/.zc-deps-state`: absolute paths into the cache, C libraries, and Rust
 archives. While `project.zproj`, `zc.lock`, every dependency's project file and the build
 settings (target, backend, profile, `--cc`, linkage) are unchanged, install uses that record
-instead of resolving again. `zc build && sudo zc install` therefore doesn't need root's home
-directory, cache, cargo toolchain or git credentials. Dependencies are still recompiled if their
-sources changed, as a `path:` dependency's can. A stale or missing record resolves normally.
-Under `sudo`, a failed resolution suggests running `zc build` as the user first.
+instead of resolving again. Dependencies are still recompiled if their sources changed, as a
+`path:` dependency's can. A stale or missing record resolves normally.
+
+Under `sudo`, `zc install` first runs `zc build` as the user who ran sudo (`$SUDO_USER`). It
+runs through their login shell (`sudo -u USER -i`) in the current directory, with the same
+project argument and build options. The build uses their `PATH`, cache, cargo toolchain and git
+credentials, and the install then reuses what it prepared. Root compiles nothing and never
+touches its own home directory, and no root-owned files are left in `build/`. If that build
+fails, nothing is installed.
 
 ### `[linkage]`
 
@@ -616,9 +621,9 @@ the namespace. The `.so` is linked only if one of its namespaces is imported, an
 gets an `rpath` to its directory.
 
 `zc install` rebuilds only what changed in sources, project settings or dependency libraries
-since the last build. It does not treat a different `zc` binary as a change, so `zc build`
-followed by `sudo zc install` compiles nothing and leaves no root-owned files in `build/`, even
-when the two commands find different copies of `zc`. Files that are already installed and
+since the last build. It does not treat a different `zc` binary as a change, so a plain
+`zc build` followed by an install compiles nothing twice, even when the two commands find
+different copies of `zc`. Under `sudo`, the user's build also does the compiling itself. Files that are already installed and
 unchanged are not rewritten, and changed ones are replaced rather than rewritten in place, so
 running programs that use them keep working. A plain `zc build` still rebuilds everything when
 the compiler changes.

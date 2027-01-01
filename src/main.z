@@ -24,7 +24,9 @@ using namespace zc;
 
 static void print_usage() {
     io::eprintf(
-        "usage: zc <command> [args]\n"
+        "usage: zc [-C dir] <command> [args]\n"
+        "\n"
+        "  -C dir                      run the command in dir\n"
         "\n"
         "commands:\n"
         "  build [project.zproj|dir]   build a project\n"
@@ -34,7 +36,8 @@ static void print_usage() {
         "  install [project] [--prefix=P] [--destdir=D] [dir]\n"
         "                              build and install libraries into P/lib/z or an exe\n"
         "                              into P/bin (default P: $ZC_PREFIX, else /usr/local)\n"
-        "                              (--target=T: non-host triples go to P/lib/z/T)\n"
+        "                              (--target=T: non-host triples go to P/lib/z/T;\n"
+        "                              under sudo it builds as $SUDO_USER first)\n"
         "  uninstall [project|name] [--prefix=P] [--destdir=D] [--target=T|all] [dir]\n"
         "                              remove the files a previous install wrote\n"
         "  dist [project] [triple|all] [--dist-dir=D]\n"
@@ -594,7 +597,49 @@ static int install_with_docs(const ProjectConfig *cfg, const InstallDirs *dirs) 
     return 1;
 }
 
+// `sudo zc install`: builds the project as the user who ran sudo, through a
+// login shell so their PATH, cache, cargo and git are used, with the same
+// build options (`given` minus the install dirs and the positional `rest`).
+// The install then reuses what that build prepared; root compiles nothing.
+// It runs in the current directory with the same project argument, so both
+// builds name the objects alike and the install does not relink.
+static int build_as_user(const char *user, const char *proj_arg, const vec::Vec<const char *> *given,
+                         const char **rest, int rest_n) {
+    char *self = proc::proc_self_path();
+    char *dir = fs::cwd();
+    if (!self || !dir) {
+        io::eprintf("error: cannot build as %s: %s is unknown\n", user, self ? "the current directory" : "zc's own path");
+        z::free(self);
+        z::free(dir);
+        return 0;
+    }
+    vec::Vec<const char *> args = vec::Vec<const char *>::new();
+    const char *head[] = {"sudo", "-u", user, "-i", "--", self, "-C", dir, "build", proj_arg};
+    for (size_t i = 0; i < sizeof(head) / sizeof(head[0]); i++) args.push(head[i]);
+    for (size_t i = 0; i < given->length; i++) {
+        const char *arg = given->data[i];
+        int positional = 0;
+        for (int j = 0; j < rest_n; j++) positional |= arg == rest[j];
+        if (positional || string::ncmp(arg, "--prefix=", 9) == 0 || string::ncmp(arg, "--destdir=", 10) == 0) continue;
+        args.push(arg);
+    }
+    args.push(null);
+    io::eprintf("Building as %s (sudo -u %s zc build) ...\n", user, user);
+    int status = proc::proc_run(args.data);
+    args.free();
+    z::free(self);
+    z::free(dir);
+    if (status != 0) {
+        io::eprintf("error: `zc build` as %s failed; nothing was installed\n", user);
+        return 0;
+    }
+    return 1;
+}
+
 static int cmd_install(int argc, const char **argv) {
+    vec::Vec<const char *> given = vec::Vec<const char *>::new();
+    defer given.free();
+    for (int i = 0; i < argc; i++) given.push(argv[i]);
     InstallDirs dirs;
     BuildOptions opts;
     if (!parse_install_dirs(&argc, argv, &dirs, &opts)) return 1;
@@ -609,6 +654,8 @@ static int cmd_install(int argc, const char **argv) {
         io::eprintf("error: the C backend's output is a C package to compile with make; use `zc dist --backend=c` to archive it\n");
         return 1;
     }
+    const char *sudo_user = proc::proc_sudo_user();
+    if (sudo_user && !build_as_user(sudo_user, proj_arg, &given, argv, argc)) return 1;
     // [install] deps = true: the dependencies' own build configs, to install them too.
     vec::Vec<ProjectConfig *> dep_cfgs = vec::Vec<ProjectConfig *>::new();
     defer {
@@ -623,14 +670,7 @@ static int cmd_install(int argc, const char **argv) {
     build_set_install_mode(0);
     int prepared = !replayed.error;
     if (replayed.error) diag::diag_simple("error", replayed.errmsg);
-    else if (!replayed.val) {
-        prepared = prepare_deps(cfg);
-        const char *sudo_user = io::env("SUDO_USER");
-        if (!prepared && sudo_user && *sudo_user && cfg->num_pkg_deps + cfg->clibs.length > 0) {
-            io::eprintf("help: run `zc build` as %s first; `sudo zc install` then reuses the dependencies it prepared\n",
-                        sudo_user);
-        }
-    }
+    else if (!replayed.val) prepared = prepare_deps(cfg);
     pkg::keep_dep_configs(null);
     if (!prepared) return 1;
     if (!dirs.explicit_dir) target_install_dirs(&dirs, cfg->triple);
@@ -1269,6 +1309,17 @@ int c::main(int argc, const char **argv) {
     // Internal: one module of a parallel build (see build_spawn_worker).
     if (argc == 3 && string::cmp(argv[1], "--zc-build-worker") == 0) return build_worker_main(argv[2]);
     set_docs_writer(definition::write_project_docs);
+    // `zc -C DIR COMMAND ...` runs COMMAND in DIR (like git and make).
+    if (argc >= 3 && string::cmp(argv[1], "-C") == 0) {
+        result<int> cd = fs::chdir(argv[2]);
+        if (cd.error) {
+            io::eprintf("error: -C %s: %s\n", argv[2], cd.errmsg ? cd.errmsg : "cannot change directory");
+            return 1;
+        }
+        argv[2] = argv[0];
+        argv += 2;
+        argc -= 2;
+    }
     if (argc < 2) {
         print_usage();
         return 1;

@@ -58,4 +58,18 @@ rm -rf rootcache && cp state.bak app/build/.zc-deps-state
 printf '; edited\n' >> app/project.zproj
 ZC_CACHE=$W/rootcache "$ZC" install app --prefix="$W/prefix" --backend="$BACKEND" > log.txt 2>&1 || { echo "resolving install failed"; cat log.txt; exit 1; }
 test -e rootcache && echo "rootcache used" || echo "cache untouched"
+
+# Under sudo, install first runs `zc build` as $SUDO_USER (a fake sudo here
+# that restores the user's cache and git), so a stale state needs no root
+# cache: the project file is edited again and root still resolves nothing.
+rm -rf rootcache
+printf '; edited again\n' >> app/project.zproj
+printf '#!/bin/sh\necho "sudo $*" | sed "s|%s|W|g" >> %s/sudo.log\nshift 4\nexec env ZC_CACHE=%s/cache PATH=%s "$@"\n' \
+    "$W" "$W" "$W" "$PATH" > bin/sudo && chmod +x bin/sudo
+SUDO_USER=alice SUDO_UID=$(( $(id -u) + 1 )) nogit "$ZC" install app --prefix="$W/prefix" --backend="$BACKEND" > log.txt 2>&1 ||
+    { echo "sudo install failed"; cat log.txt; exit 1; }
+sed -e "s|$ZC|ZC|" -e "s|=$BACKEND\$|=BACKEND|" sudo.log
+grep -c "^Building as alice" log.txt
+test -e rootcache && echo "rootcache used" || echo "cache untouched"
+"$W/prefix/bin/app"
 cd .. && rm -rf work
