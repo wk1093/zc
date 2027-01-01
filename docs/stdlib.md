@@ -602,29 +602,37 @@ can use without enabling `operators` themselves:
 ```c
 import z::linalg;
 
-linalg::mat4 model = linalg::translate((linalg::vec3){0, 0, -5}) * linalg::rotate_y(0.5f);
-linalg::mat4 mvp = linalg::perspective(1.0f, 16.0f / 9.0f, 0.1f, 100.0f) * model;
+linalg::mat4 model = linalg::mat4::translate((linalg::vec3){0, 0, -5}) * linalg::mat4::rotate_y(0.5f);
+linalg::mat4 mvp = linalg::mat4::perspective(1.0f, 16.0f / 9.0f, 0.1f, 100.0f) * model;
 linalg::vec4 p = mvp * (linalg::vec4){1, 1, 1, 1};
-linalg::vec3 n = linalg::normalize(linalg::cross(a, b));
-option<linalg::mat4> inv = linalg::inverse(mvp);
+linalg::vec3 n = a.cross(b).normalize();
+linalg::vec2 uv = p.xy;   // a swizzle
+option<linalg::mat4> inv = mvp.inverse();
 ```
 
-**Vector functions:**
+**Vectors:**
 
-- `dot`, `cross` (3D), `length`, `length_sq`, `distance` and `normalize`.
-- `min`, `max`, `clamp`, `abs`, `lerp`, `reflect` and `approx_eq(a, b, eps)`.
-- `vec3::new(x, y, z)`, `ivec2::new(x, y)` and so on, for every vector type.
-- `splat_vec3(s)` and similar.
-- Conversions: `to_vec3(dvec3)`, `to_ivec2(vec2)` and so on, `extend(v, w)`, `xy(v)` and `xyz(v)`.
+- Construction (associated functions): `vec3::new(x, y, z)`, `ivec2::new(x, y)` and so on, and
+  `vec3::splat(s)`, which sets every component to `s`.
+- Methods: `a.dot(b)`, `a.cross(b)` (2D gives the `z` of the 3D product), `v.length()`,
+  `v.length_sq()`, `a.distance(b)`, `v.normalize()`, `a.lerp(b, t)`, `i.reflect(n)` and
+  `a.approx_eq(b, eps)` for the float and double vectors; `a.min(b)`, `a.max(b)`,
+  `v.clamp(lo, hi)` and `v.abs()` for all of them.
+- Conversions: `v.extend(w)` adds a component (`vec2` to `vec3`, `vec3` to `vec4`), and
+  `v.to_dvec3()`, `v.to_ivec2()` and so on change the component type.
+- Swizzles are [properties](./functions.md#properties): `v.xy`, `v.zyx`, `v.wzyx` and every
+  other ordering of two or more distinct components. They return a new vector, so they cannot be
+  assigned to. Repeated components (`v.xx`) are not provided; write `(vec2){v.x, v.x}`.
 
-**Matrix functions:**
+**Matrices:**
 
-- Construction: `mat4_identity()`, `mat4_diagonal(s)` and `mat4_cols(c0, c1, c2, c3)` (likewise
-  for each size).
-- `transpose`, `determinant`, and `inverse`, which returns an `option`: `none` for a singular
-  matrix.
-- Transform builders for `mat4`: `translate`, `scale`, `rotate(angle, axis)`, `rotate_x/y/z`,
-  `perspective`, `ortho` and `look_at`.
+- Construction: `mat4::identity()`, `mat4::diagonal(s)` and `mat4::cols(c0, c1, c2, c3)`
+  (likewise for each size).
+- Methods: `m.transpose()`, `m.determinant()`, `a.approx_eq(b, eps)`, and `m.inverse()`, which
+  returns an `option`: `none` for a singular matrix.
+- Transform builders for `mat4`: `mat4::translate(t)`, `mat4::scale(s)`,
+  `mat4::rotate(angle, axis)`, `mat4::rotate_x/y/z(angle)`, `mat4::perspective(fovy, aspect, near, far)`,
+  `mat4::ortho(...)` and `mat4::look_at(eye, center, up)`.
 
 ## `z::complex` — complex numbers
 

@@ -8,3 +8,6 @@ det 24 16
 iv -3 4
 z::linalg::vec3 { x: 1, y: 2, z: 3 }
 new 5 -6 1 1.5 4
+swizzle 4 3 1 2 4 3
+rvalue 7 9
+conv 1 9

@@ -1,0 +1,2 @@
+error: `Point` has no associated function `orgin`
+help: a similar name exists: `Point::origin`

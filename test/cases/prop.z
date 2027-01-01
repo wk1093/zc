@@ -1,0 +1,18 @@
+import z::io;
+struct V2 { float x; float y; };
+struct V3 { float x; float y; float z; };
+prop V2 V3::xy { return (V2){self->x, self->y}; }
+prop V3 V3::zyx { return (V3){self->z, self->y, self->x}; }
+prop float V3::sum { float t = self->x + self->y; return t + self->z; }
+int prop = 7;   // `prop` is only a keyword before a type
+V3 make() { return (V3){1, 2, 3}; }
+int c::main() {
+    V3 v = {1, 2, 3};
+    V2 a = v.xy;
+    V3 *p = &v;
+    io::println("{} {} {} {}", a.x, a.y, p->zyx.x, v.zyx.xy.y);
+    io::println("{} {}", make().sum, make().zyx.xy.x);
+    const V3 cv = {4, 5, 6};
+    io::println("{} {}", cv.sum, prop);
+    return 0;
+}

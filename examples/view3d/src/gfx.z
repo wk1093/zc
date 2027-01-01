@@ -1,5 +1,7 @@
 import glad as gl;
 
+import z::linalg;
+
 struct Vertex {
     float x;
     float y;
@@ -61,7 +63,7 @@ static result<Shader> Shader::new(gl::Enum type, const char *source) {
     int success;
     gl::getShaderiv(shader.id, gl::COMPILE_STATUS, &success);
     if (success == 0) {
-        char infoLog[512];
+        static char infoLog[512];
         gl::getShaderInfoLog(shader.id, 512, null, infoLog);
         return err(infoLog);
     }
@@ -89,7 +91,7 @@ static result<Program> Program::new(Shader vert, Shader frag) {
     int success;
     gl::getProgramiv(program.id, gl::LINK_STATUS, &success);
     if (success == 0) {
-        char infoLog[512];
+        static char infoLog[512];
         gl::getProgramInfoLog(program.id, 512, null, infoLog);
         return err(infoLog);
     }
@@ -101,6 +103,14 @@ void Program::delete() {
     }
     gl::deleteProgram(self->id);
     self->id = 0;
+}
+void Program::use() {
+    gl::useProgram(self->id);
+}
+void Program::setUniformMat4(const char *name, linalg::mat4 value) {
+    int location = gl::getUniformLocation(self->id, name);
+    
+    gl::uniformMatrix4fv(location, 1, gl::FALSE, value.c);
 }
 
 struct VAO {

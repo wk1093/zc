@@ -30,7 +30,7 @@ Inside a function that returns `result<T>`:
 | Statement | Effect |
 |---|---|
 | `return ok(v);` | success with value `v` |
-| `return err("msg");` | failure. The message is stored as given and not copied, so it should be a string literal or otherwise outlive the result |
+| `return err("msg");` | failure. The message is stored as given and not copied, so it should be a string literal or otherwise outlive the result (the compiler warns when it is a local array) |
 | `return v;` | a plain value of type `T` is wrapped as `ok(v)` |
 | `return other();` | a `result<T>` of the same type is returned as-is (propagation) |
 

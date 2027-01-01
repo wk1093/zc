@@ -120,6 +120,36 @@ Point p = Point::new(1, 2);
 - Calling one on a value (`p.origin()`) is an error; it is not a method.
 - A static function can be taken as a function pointer: `Point (*f)() = Point::origin;`.
 
+### Properties
+
+`prop T Type::name { ... }` declares a *property*: a computed, read-only member. It is read like
+a field, without parentheses, and its body runs on each read:
+
+```c
+struct Vec3 { float x; float y; float z; };
+struct Vec2 { float x; float y; };
+
+prop Vec2 Vec3::xy { return (Vec2){self->x, self->y}; }
+prop float Vec3::sum { return self->x + self->y + self->z; }
+
+Vec3 v = { 1, 2, 3 };
+Vec2 a = v.xy;        // 1 2
+float s = v.xy.x + v.sum;
+```
+
+- A property has no parameters, and its `self` is `const Type *`, so it cannot modify the
+  value it reads. It also cannot use global variables or declare `static` locals, and on `self`
+  (or any other `const` value) it can call only other properties, not methods.
+- It can call functions and use its own locals, such as `c::sqrtf(...)` or a copy of `*self`.
+- The result is a value: `v.xy = w` is an error, and `v.xy()` is an error too.
+- It works on rvalues (`make().xy`), through pointers (`p->xy`), and on `const` values.
+- A field with the same name wins, as with methods. A name cannot be both a property and a
+  method of the same type.
+- `prop` is a keyword only at the start of a top-level declaration that is followed by a type,
+  so it can still be used as an ordinary name.
+- [`z::linalg`](./stdlib.md#zlinalg--vectors-and-matrices) uses properties for its swizzles
+  (`v.xy`, `v.zyx`).
+
 ## Operator overloading
 
 Arithmetic, comparison, bitwise and index operators can be given a meaning for structs and

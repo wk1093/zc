@@ -495,6 +495,7 @@ struct Sym {
     int defined;
     int method;        // functions declared Type::name
     int has_self;      // method with implicit self
+    int is_prop;       // read-only property: `prop T Type::name`, self is `const Type *`
     int implicit;      // an `implicit` conversion function
     int imported;
     int order;         // declaration order for overload tie breaks
@@ -563,6 +564,7 @@ struct Expr {
     PList items;       // InitItem *
     Stmt *body;
     int arrow;
+    int prop_read;     // E_CALL: synthesized from a property read `obj.name`
     int paren;
     int cctx;          // from a C macro body: names are C names
     int sl;            // source extent (start line/col, end line/col one past
@@ -618,6 +620,7 @@ struct Decl {
     char *alias;
     int exported;
     int assoc;         // `static T Type::f()`: an associated function (no `self`)
+    int is_prop;       // `prop T Type::name { }`: a read-only property (const self, no parameters)
     int pack;
     int attr_unused;
     int attr_weak;

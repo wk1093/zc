@@ -1,0 +1,9 @@
+// @backends: llvm c native
+// @error
+struct Point { int x; };
+static Point Point::origin() { Point p = { 0 }; return p; }
+
+int c::main() {
+    Point p = Point::orgin();
+    return p.x;
+}

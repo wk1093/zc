@@ -207,6 +207,7 @@ try {
     params: { textDocument: { uri }, position: { line, character }, context: { triggerKind: 2, triggerCharacter } },
   });
   const editing = 'import geom as g;\nstruct Size { int width, height; };\nint Size::area() { return self->width * self->height; }\n' +
+    'prop int Size::perimeter { return 2 * (self->width + self->height); }\n' +
     'void draw(g::Point *point) {\n  Size size = {1, 2};\n  size.\n  point->\n';
   const smart = run([
     request('init', 'initialize'),
@@ -221,8 +222,8 @@ try {
     query(11, 'hover', pos(8, 'answer')),
     { id: 13, method: 'textDocument/formatting', params: { textDocument: { uri }, options: { tabSize: 4, insertSpaces: true } } },
     notification('didChange', { textDocument: { uri, version: 2 }, contentChanges: [{ text: editing }] }),
-    memberTrigger(14, 5, '  size.'.length, '.'),
-    memberTrigger(15, 6, '  point->'.length, '>'),
+    memberTrigger(14, 6, '  size.'.length, '.'),
+    memberTrigger(15, 7, '  point->'.length, '>'),
     request(12, 'shutdown'),
     { method: 'exit' },
   ]);
@@ -240,8 +241,9 @@ try {
   const labels = (id) => byId(id).result.map((item) => item.label);
   assert.deepEqual(labels(7).sort(), ['norm2', 'x', 'y']);
   assert.equal(byId(7).result.find((item) => item.label === 'norm2').kind, 2);
-  assert.deepEqual(labels(14).sort(), ['area', 'height', 'width']);
+  assert.deepEqual(labels(14).sort(), ['area', 'height', 'perimeter', 'width']);
   assert.equal(byId(14).result.find((item) => item.label === 'height').kind, 5);
+  assert.equal(byId(14).result.find((item) => item.label === 'perimeter').kind, 5);
   assert.deepEqual(labels(15).sort(), ['norm2', 'x', 'y']);
   assert.ok(labels(8).includes('Point'));
   assert.deepEqual(labels(9).sort(), ['add', 'total']);

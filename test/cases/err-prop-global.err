@@ -1,0 +1,2 @@
+error: property `V3::a` cannot use the variable `g`
+error: could not compile `t` due to 1 previous error

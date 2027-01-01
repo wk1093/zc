@@ -243,6 +243,8 @@ static int def_find_local(const char *path, const char *source, const vec::Vec<S
     return ok;
 }
 
+static int def_is_prop(const char *source, const vec::Vec<SyntaxToken> *tokens, size_t name);
+
 // Finds a top-level declaration of `name` (function, struct/enum/union,
 // typedef, global, macro or enumerator). With `owner`, finds the method
 // `owner::name`; with `member`, finds any `X::name` method or struct field.
@@ -298,7 +300,7 @@ static int def_find_global(const char *path, const char *source, const char *nam
         int rank = 0;
         int qualified = prev && def_is(source, prev, "::");
         if (owner || member) {
-            if (qualified && depth == 0 && i >= 2 && def_is(source, next, "(") &&
+            if (qualified && depth == 0 && i >= 2 && (def_is(source, next, "(") || def_is_prop(source, &tokens, i)) &&
                 (member || def_name_is(source, &tokens.data[i - 2], owner))) {
                 rank = 3;
             } else if (member && !qualified && records.length && records.data[records.length - 1] == depth &&
@@ -1157,6 +1159,41 @@ static void def_doc_declaration(DefBuf *out, const char *source, const vec::Vec<
     if (doc) z::free(doc);
 }
 
+// The first token of the declaration whose name is token `name`.
+static size_t def_decl_first(const char *source, const vec::Vec<SyntaxToken> *tokens, size_t name) {
+    size_t first = name;
+    while (first) {
+        const SyntaxToken *prev = &tokens->data[first - 1];
+        if (prev->directive_id || def_is(source, prev, ";") || def_is(source, prev, "{") || def_is(source, prev, "}")) break;
+        first--;
+    }
+    return first;
+}
+
+// `prop T Type::name { ... }`, with `name` at token `name`.
+static int def_is_prop(const char *source, const vec::Vec<SyntaxToken> *tokens, size_t name) {
+    if (name + 1 >= tokens->length) return 0;
+    const SyntaxToken *next = &tokens->data[name + 1];
+    if (!def_is(source, next, "{") && !def_is(source, next, ";")) return 0;
+    size_t first = def_decl_first(source, tokens, name);
+    return first < name && def_is(source, &tokens->data[first], "prop");
+}
+
+// A property's docs: its comment and `prop T Type::name;`.
+static void def_doc_prop(DefBuf *out, const char *source, const vec::Vec<SyntaxToken> *tokens, size_t name) {
+    const SyntaxToken *begin = &tokens->data[def_decl_first(source, tokens, name)];
+    const SyntaxToken *t = &tokens->data[name];
+    char *doc = def_doc_comment(source, begin->line);
+    if (doc) {
+        def_doc_lines(out, doc);
+        z::free(doc);
+    }
+    char *decl = def_dedent(source + begin->start, source + t->start + t->length);
+    dbuf_push(out, decl);
+    dbuf_push(out, ";\n\n");
+    z::free(decl);
+}
+
 // Top-level names of a file (`owner` null) or the fields, methods and
 // enumerators of type `owner`. Generic and cextern blocks are transparent.
 static void def_scan(const char *source, const char *owner, int instance, DefItems *list, DefBuf *docs, int docs_all) {
@@ -1234,7 +1271,9 @@ static void def_scan(const char *source, const char *owner, int instance, DefIte
             continue;
         }
         if (docs) {
-            if (depth == 0 && !parens && prev && def_is(source, next, "(")) {
+            if (depth == 0 && !parens && qualified && def_is_prop(source, &tokens, i)) {
+                def_doc_prop(docs, source, &tokens, i);
+            } else if (depth == 0 && !parens && prev && def_is(source, next, "(")) {
                 int method = qualified && i >= 3 && !def_is(source, &tokens.data[i - 2], "c");
                 int function = !qualified && ((prev->kind == 3 && def_not_declarator_keyword(source, prev)) ||
                                                def_is(source, prev, "*") || def_is(source, prev, ">"));
@@ -1244,6 +1283,9 @@ static void def_scan(const char *source, const char *owner, int instance, DefIte
         }
         if (owner) {
             if (depth == 0 && qualified && i >= 2 && def_name_is(source, &tokens.data[i - 2], owner) &&
+                def_is_prop(source, &tokens, i)) {
+                if (instance) def_item_token(list, source, t, DEF_K_FIELD, 1);
+            } else if (depth == 0 && qualified && i >= 2 && def_name_is(source, &tokens.data[i - 2], owner) &&
                 def_is(source, next, "(")) {
                 int is_static = 0;
                 for (size_t j = i - 2; j-- > 0;) {
@@ -1437,7 +1479,15 @@ static char *def_method_owner(const char *source, const vec::Vec<SyntaxToken> *t
     char *owner = null;
     for (size_t i = 2; i + 1 < cursor && i + 1 < tokens->length; i++) {
         const SyntaxToken *t = &tokens->data[i];
-        if (t->kind != 3 || !def_is(source, &tokens->data[i - 1], "::") || !def_is(source, &tokens->data[i + 1], "(")) continue;
+        if (t->kind != 3 || !def_is(source, &tokens->data[i - 1], "::")) continue;
+        if (def_is_prop(source, tokens, i)) {
+            const SyntaxToken *pt = &tokens->data[i - 2];
+            if (pt->kind != 3) continue;
+            if (owner) z::free(owner);
+            owner = string::ndup(source + pt->start, pt->length);
+            continue;
+        }
+        if (!def_is(source, &tokens->data[i + 1], "(")) continue;
         const SyntaxToken *type = &tokens->data[i - 2];
         if (type->kind != 3) continue;
         size_t k = i - 2;
@@ -1597,7 +1647,7 @@ DefItems find_completions(const char *path, const char *source, size_t offset, c
                                "continue", "return", "goto", "sizeof", "struct", "union", "enum", "typedef",
                                "const", "static", "extern", "inline", "void", "char", "short", "int", "long",
                                "float", "double", "signed", "unsigned", "bool", "str", "auto", "null", "true", "false",
-                               "import", "using", "cdep", "cextern", "defer", "implicit", "generic", "interface", "result",
+                               "import", "using", "cdep", "cextern", "defer", "implicit", "prop", "generic", "interface", "result",
                                "option", "ok", "err", "self", "test", "expect", "size_t"};
         for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
             def_item_add(&list, words[i], string::len(words[i]), DEF_K_KEYWORD, null);

@@ -1,8 +1,9 @@
+import z::io;
+import z::vec as ::;
+import z::linalg as ::;
 import glad as gl;
 import glfw;
 import rust::tobj;
-import z::io;
-import z::vec;
 
 import gfx;
 
@@ -18,13 +19,32 @@ int c::main(int argc, char **argv) {
     str err;
     auto (models, materials) = tobj::load_obj(input_file, tobj::GPU_LOAD_OPTIONS()).unwrap();
 
-    // TODO: process more than one model
+    // TODO: process models in separate helper file/function that can handle different types and normal generation if they are missing
     tobj::Model model = models[0];
     tobj::Mesh mesh = model.mesh();
+    const float[:] in_vertices = mesh.positions();
+    const float[:] in_normals = mesh.normals();
+    const float[:] in_texcoords = mesh.texcoords();
 
+    if (in_vertices.len == 0 || in_normals.len == 0 || in_texcoords.len == 0) {
+        io::eprintln("Error: mesh has incomplete vertex data");
+        return 1;
+    }
 
-
-
+    auto verts = Vec<gfx::Vertex>::new();
+    for (int i = 0; i < in_vertices.len / 3; i++) {
+        gfx::Vertex v;
+        v.x = in_vertices[i * 3];
+        v.y = in_vertices[i * 3 + 1];
+        v.z = in_vertices[i * 3 + 2];
+        v.u = in_texcoords[i * 2];
+        v.v = in_texcoords[i * 2 + 1];
+        v.nx = in_normals[i * 3];
+        v.ny = in_normals[i * 3 + 1];
+        v.nz = in_normals[i * 3 + 2];
+        verts.push(v);
+    }
+    auto indices = mesh.indices();
 
     if (glfw::init() == 0) {
         return 1;
@@ -46,30 +66,45 @@ int c::main(int argc, char **argv) {
         return 1;
     }
 
-    // TODO: load vertices, for now just a simple cube
-    gfx::Vertex[] vertices = {
-        { -0.5, -0.5, -0.5, 0.0, 0.0, 0.0, 0.0, -1.0 },
-        {  0.5, -0.5, -0.5, 1.0, 0.0, 0.0, 0.0, -1.0 },
-        {  0.5,  0.5, -0.5, 1.0, 1.0, 0.0, 0.0, -1.0 },
-        {  0.5,  0.5, -0.5, 1.0, 1.0, 0.0, 0.0, -1.0 },
-        { -0.5,  0.5, -0.5, 0.0, 1.0, 0.0, 0.0, -1.0 },
-        { -0.5, -0.5, -0.5, 0.0, 0.0, 0.0, 0.0, -1.0 }
-    };
+    mat4 model_mat = mat4::identity();
+    mat4 view_mat = mat4::look_at(
+        vec3::new(0.0, 0.0, 3.0), // eye
+        vec3::new(0.0, 0.0, 0.0), // center
+        vec3::new(0.0, 1.0, 0.0)  // up
+    );
+    mat4 proj_mat = mat4::perspective(
+        45.0 * (3.141592653589793 / 180.0), // fov in radians
+        800.0 / 600.0,                       // aspect ratio
+        0.1,                                 // near plane
+        100.0                                // far plane
+    );
 
-    int[] indices = {
-        0, 1, 2,
-        2, 3, 0
-    };
 
     gfx::VBO vbo = gfx::VBO::new().unwrap();
     gfx::VAO vao = gfx::VAO::new().unwrap();
     vao.bind();
     vbo.bind(gl::ARRAY_BUFFER);
-    vbo.setData(gl::ARRAY_BUFFER, vertices, gl::STATIC_DRAW).unwrap();
+    // .iter returns a slice of the vector
+    vbo.setData(gl::ARRAY_BUFFER, verts.iter(), gl::STATIC_DRAW).unwrap();
     gl::enableVertexAttribArray(0);
     gl::vertexAttribPointer(0, 3, gl::FLOAT, gl::FALSE, sizeof(gfx::Vertex), null);
     gl::enableVertexAttribArray(1);
     gl::vertexAttribPointer(1, 2, gl::FLOAT, gl::FALSE, sizeof(gfx::Vertex), (void*)(3 * sizeof(float)));
     gl::enableVertexAttribArray(2);
     gl::vertexAttribPointer(2, 3, gl::FLOAT, gl::FALSE, sizeof(gfx::Vertex), (void*)(5 * sizeof(float)));
+
+    gfx::Shader vertshader = gfx::Shader::new(gl::VERTEX_SHADER, @embed_str("vertex.glsl")).unwrap();
+    gfx::Shader fragshader = gfx::Shader::new(gl::FRAGMENT_SHADER, @embed_str("fragment.glsl")).unwrap();
+    gfx::Program shaderprogram = gfx::Program::new(vertshader, fragshader).unwrap();
+
+    while (glfw::windowShouldClose(window) == 0) {
+        gl::clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
+        shaderprogram.use();
+        mat4 mvp_mat = proj_mat * view_mat * model_mat;
+        shaderprogram.setUniformMat4("u_MVP", mvp_mat);
+        vao.bind();
+        gl::drawElements(gl::TRIANGLES, indices.len, gl::UNSIGNED_INT, indices.ptr);
+        glfw::swapBuffers(window);
+        glfw::pollEvents();
+    }
 }

@@ -1,0 +1,5 @@
+// @error
+struct V3 { float x; float y; float z; };
+prop int V3::a { return 0; }
+int V3::a(int q) { return q; }
+int c::main() { return 0; }

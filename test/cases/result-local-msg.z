@@ -1,0 +1,19 @@
+// @backends: llvm c native
+import z::io;
+
+result<int> local_msg() {
+    char buf[16];
+    buf[0] = 0;
+    return err(buf);
+}
+
+result<int> static_msg() {
+    static char buf[16] = "static";
+    return err(buf);
+}
+
+int c::main() {
+    local_msg();
+    io::println("{}", static_msg().errmsg);
+    return 0;
+}

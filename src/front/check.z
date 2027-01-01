@@ -188,6 +188,7 @@ struct Checker {
     FNameSet *types;    // every known type spelling (parsing carried source)
     int in_zsrc;        // checking source carried by an import (an exported inline function)
     Sym *inline_fn;     // the exported inline function whose body is being checked
+    Sym *prop_fn;       // the property whose body is being checked
     SMap gtemplates;    // "ns::Name" -> GenBlock * (generic structs and functions)
     PList gowners;      // GenBlock *: blocks with generic methods of ordinary structs
     SMap gifaces;       // "ns::Name" -> GenBlock * of an interface
@@ -825,6 +826,8 @@ static void import_values(Checker *ck, FImport *im) {
                     sym->method = 1;
                     sym->has_self = 1;
                     sym->owner = owner;
+                    // Only a property has a const self.
+                    sym->is_prop = n == 1 && (p0->base->quals & Q_CONST) != 0;
                 }
             }
             add_qname(ck, qkey(ck, nss, t->strg), sym);
@@ -1849,9 +1852,11 @@ static void declare_function(Checker *ck, Decl *d) {
     if (!check_operator_decl(ck, d, base, ft, is_c, owner)) return;
     if ((d->storage & SC_IMPLICIT) && !check_implicit_decl(ck, d, base, ft, is_c, owner)) return;
     if (owner && !d->assoc) {
-        // implicit `Owner *self`
+        // implicit `Owner *self`; a property's is `const Owner *self`
         Type **params = (Type **)fa_alloc(ck->a, sizeof(Type *) * (size_t)(ft->nparams + 1));
-        params[0] = ty_ptr(ck->tc, ty_record(ck->tc, owner));
+        Type *self_rec = ty_record(ck->tc, owner);
+        if (d->is_prop) self_rec = ty_add_quals(ck->tc, self_rec, Q_CONST);
+        params[0] = ty_ptr(ck->tc, self_rec);
         for (int i = 0; i < ft->nparams; i++) params[i + 1] = ft->params[i];
         Type *mt = ty_func(ck->tc, ft->base, params, ft->nparams + 1, ft->variadic);
         mt->pack = ft->pack;
@@ -1910,6 +1915,20 @@ static void declare_function(Checker *ck, Decl *d) {
             }
         }
         if (!sym) {
+            if (owner) {
+                for (Sym *s = (Sym *)smap_get(&ck->qnames, key); s; s = s->next) {
+                    if (s->owner == owner && s->is_prop != d->is_prop && s->has_self == !d->assoc) {
+                        ck_error(ck, d->loc, "`%s` is declared as both a property and a method", d->name);
+                        z::free(link);
+                        return;
+                    }
+                    if (d->is_prop && s->is_prop) {
+                        ck_error(ck, d->loc, "redefinition of property `%s`", d->name);
+                        z::free(link);
+                        return;
+                    }
+                }
+            }
             sym = sym_new(ck->a, SY_FUNC, base);
             sym->link = fa_str(ck->a, link);
             sym->order = ck->order++;
@@ -1920,6 +1939,7 @@ static void declare_function(Checker *ck, Decl *d) {
         if (owner) {
             sym->method = !d->assoc;
             sym->has_self = !d->assoc;
+            sym->is_prop = d->is_prop;
             sym->owner = owner;
         }
     }
@@ -1968,8 +1988,10 @@ static void declare_function(Checker *ck, Decl *d) {
         }
         pl_push(ck->a, &ck->funcs, d);
         if (export_inline) ck->inline_fn = sym;
+        if (d->is_prop) ck->prop_fn = sym;
         check_function_body(ck, d, sym);
         ck->inline_fn = null;
+        ck->prop_fn = null;
         if (export_inline && !ck->error) export_inline_source(ck, d);
     }
 }
@@ -2152,6 +2174,7 @@ static void ck_c_tag_hint(Checker *ck, Type *t) {
 
 static Expr *chk(Checker *ck, Expr *e);
 static Expr *check_call(Checker *ck, Expr *e);
+static Expr *check_method_call(Checker *ck, Expr *e);
 static Expr *unit_variant_value(Checker *ck, Expr *e);
 static Expr *name_expr(Checker *ck, const char *name, Loc loc);
 static Expr *member_expr(Checker *ck, Expr *base, const char *name, Loc loc);
@@ -2476,6 +2499,16 @@ static Expr *build_ctor(Checker *ck, Expr *e, const char *name, Type *want) {
     }
     out->a = check_expect(ck, (Expr *)e->args.v[0], vt);
     if (!out->a) return null;
+    if (out->op == CTOR_ERR) {
+        // `err` stores the pointer, so a local array's message dangles once the function returns
+        Expr *m = out->a;
+        while (m->kind == E_CONV || m->kind == E_CAST) m = m->a;
+        if (m->kind == E_DECAY && m->a->kind == E_NAME && m->a->sym && m->a->sym->kind == SY_LOCAL &&
+            ck_warn(ck, m->loc, "`err` message points to the local array `%s`", m->a->sym->name)) {
+            ck_warn_note(ck, "@label it is not copied and dangles once the function returns");
+            ck_warn_note(ck, "help: pass a string literal, or a `static` or heap-allocated buffer");
+        }
+    }
     return out;
 }
 
@@ -2665,6 +2698,7 @@ struct GenCtx {
     int in_zsrc;
     GenInst *in_generic;
     Sym *inline_fn;
+    Sym *prop_fn;
 };
 
 static const char *GEN_KINDS = "any, integer, signed, unsigned, float, numeric, scalar, pointer, record";
@@ -2688,6 +2722,7 @@ static void gen_enter(Checker *ck, GenBlock *gb, Scope *scope, GenInst *gi, GenC
     sv->in_zsrc = ck->in_zsrc;
     sv->in_generic = ck->in_generic;
     sv->inline_fn = ck->inline_fn;
+    sv->prop_fn = ck->prop_fn;
     ck->nsstr = gb->nsstr;
     ck->ns = gb->ns;
     ck->aliases = gb->aliases;
@@ -2697,6 +2732,7 @@ static void gen_enter(Checker *ck, GenBlock *gb, Scope *scope, GenInst *gi, GenC
     ck->in_zsrc = gb->imported;
     ck->in_generic = gi;
     ck->inline_fn = null;
+    ck->prop_fn = null;
 }
 
 static void gen_leave(Checker *ck, GenCtx *sv) {
@@ -2709,6 +2745,7 @@ static void gen_leave(Checker *ck, GenCtx *sv) {
     ck->in_zsrc = sv->in_zsrc;
     ck->in_generic = sv->in_generic;
     ck->inline_fn = sv->inline_fn;
+    ck->prop_fn = sv->prop_fn;
 }
 
 static GenBlock *gen_new(Checker *ck, char *text, const char *file, int line, int col, const char *nsstr, int imported) {
@@ -3794,7 +3831,17 @@ static int is_static_global(Checker *ck, Sym *s) {
 static int closure_owns(Checker *ck, Closure *cl, Sym *s);
 static Expr *capture_ref(Checker *ck, Expr *e, Sym *s);
 
+static char *prop_name(Checker *ck) {
+    Record *o = ck->prop_fn->owner;
+    return fa_fmt(ck->a, "%s::%s", o && o->tag ? o->tag : "?", ck->prop_fn->name);
+}
+
 static Expr *name_ref(Checker *ck, Expr *e, Sym *s) {
+    if (ck->prop_fn && s->kind == SY_VAR) {
+        ck_error(ck, e->loc, "property `%s` cannot use the variable `%s`", prop_name(ck), s->name);
+        ck_label(ck, "a property may only read `self` and its own locals");
+        return null;
+    }
     if (ck->inline_fn && is_static_global(ck, s)) {
         ck_error(ck, e->loc, "exported inline function `%s` uses `%s`, which is private to this module",
                  ck->inline_fn->name, s->name);
@@ -3922,6 +3969,17 @@ static Expr *check_name(Checker *ck, Expr *e) {
                 suggest_init(&sg, last);
                 for (int i = 0; i < en->nitems; i++) suggest_consider(&sg, en->items[i].name);
                 if (sg.best) ck_help(ck, fa_fmt(ck->a, "a similar variant exists: `%s::%s`", prefix, sg.best));
+            }
+            return null;
+        }
+        if (et && ty_kind(et) == TY_RECORD && ty_unq(et)->rec->mname) {
+            Record *r = ty_unq(et)->rec;
+            if (ck_error(ck, e->loc, "`%s` has no associated function `%s`", tstr(ck, et), last)) {
+                ck_label(ck, fa_fmt(ck->a, "not found in `%s`", tstr(ck, et)));
+                Suggest sg;
+                suggest_init(&sg, last);
+                suggest_map(&sg, &ck->qnames, rec_key(ck, r));
+                if (sg.best) ck_help(ck, fa_fmt(ck->a, "a similar name exists: `%s::%s`", prefix, sg.best));
             }
             return null;
         }
@@ -4945,7 +5003,17 @@ static Expr *check_member(Checker *ck, Expr *e) {
             }
             return null;
         }
-        if (r->mname && smap_get(&ck->qnames, qkey(ck, rec_key(ck, r), e->name))) {
+        gen_ensure(ck, r);
+        if (ck->error) return null;
+        Sym *ph = r->mname ? (Sym *)smap_get(&ck->qnames, qkey(ck, rec_key(ck, r), e->name)) : null;
+        if (ph && ph->is_prop) {
+            // `obj.name` reads a property: call it with `&obj` as `self`.
+            Expr *call = ex_new(ck->a, E_CALL, e->loc);
+            call->a = e;
+            call->prop_read = 1;
+            return check_method_call(ck, call);
+        }
+        if (ph) {
             ck_error(ck, e->loc, "method `%s` must be called\x1fhelp: write `%s(...)`", e->name, e->name);
             return null;
         }
@@ -7201,6 +7269,24 @@ static Expr *check_unwrap(Checker *ck, Expr *e, Expr *obj) {
     return chk(ck, se);
 }
 
+static Expr *prop_called(Checker *ck, Expr *e, Record *r) {
+    Expr *m = e->a;
+    if (ck_error(ck, e->loc, "property `%s::%s` is read without parentheses", r->tag ? r->tag : "?", m->name)) {
+        ck_label(ck, "called here");
+        ck_help(ck, fa_fmt(ck->a, "write `%s%s`", m->arrow ? "->" : ".", m->name));
+    }
+    return null;
+}
+
+// Inside a property, a method (which may modify its `self`) cannot be called on a `const` value.
+static int prop_method_ok(Checker *ck, Expr *m, Sym *head, Record *r, int quals) {
+    if (!ck->prop_fn || !head->has_self || head->is_prop || !(quals & Q_CONST)) return 1;
+    ck_error(ck, m->loc, "property `%s` cannot call the method `%s::%s` on a `const` value", prop_name(ck),
+             r->tag ? r->tag : "?", m->name);
+    ck_label(ck, "a method may modify its `self`; only properties can be read here");
+    return 0;
+}
+
 static Expr *check_method_call(Checker *ck, Expr *e) {
     Expr *m = e->a;
     Expr *obj = m->arrow ? rvalue(ck, m->a) : chk(ck, m->a);
@@ -7243,6 +7329,8 @@ static Expr *check_method_call(Checker *ck, Expr *e) {
         }
         int nf = field_path(ck->tc, pr, m->name, fp, 0);
         if (mh && (!nf || !ty_callable(fp[nf - 1]->ty))) {
+            if (mh->is_prop && !e->prop_read) return prop_called(ck, e, pr);
+            if (!prop_method_ok(ck, m, mh, pr, ty_quals(ou->base))) return null;
             char *pname = fa_fmt(ck->a, "%s::%s", pr->tag ? pr->tag : "?", m->name);
             return call_sym(ck, e, mh, rvalue(ck, obj), pname);
         }
@@ -7289,6 +7377,8 @@ static Expr *check_method_call(Checker *ck, Expr *e) {
         }
         return null;
     }
+    if (head->is_prop && !e->prop_read) return prop_called(ck, e, r);
+    if (!prop_method_ok(ck, m, head, r, m->arrow ? ty_quals(ty_unq(obj->ty)->base) : ty_quals(obj->ty))) return null;
     Expr *self = obj;
     if (!m->arrow) {
         if (!obj->lvalue) {
@@ -8530,6 +8620,11 @@ static void check_local_var(Checker *ck, Decl *d) {
     int st = (d->storage & SC_STATIC) != 0;
     if (ty_is_vm(t) && (st || (d->storage & SC_THREAD))) {
         ck_error(ck, d->loc, "variable length array `%s` cannot have static storage duration", d->name);
+        return;
+    }
+    if (st && ck->prop_fn) {
+        ck_error(ck, d->loc, "property `%s` cannot declare the static variable `%s`", prop_name(ck), d->name);
+        ck_label(ck, "a property cannot keep state between reads");
         return;
     }
     if (st) {

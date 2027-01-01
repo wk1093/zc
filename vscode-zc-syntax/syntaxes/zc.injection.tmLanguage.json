@@ -61,6 +61,10 @@
           "match": "\\bimplicit\\b(?=\\s+[A-Za-z_:(])"
         },
         {
+          "name": "storage.modifier.prop.zc",
+          "match": "^\\s*prop\\b(?=\\s+[A-Za-z_:])"
+        },
+        {
           "name": "keyword.other.module.zc",
           "match": "\\b(import|cdep|cextern|export|using|namespace)\\b"
         },

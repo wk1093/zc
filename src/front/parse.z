@@ -2841,6 +2841,12 @@ static void parse_declaration(FParser *p, PList *out, int top) {
         return;
     }
     Decl *proto = dc_new(p->a, D_VAR, loc);
+    // `prop T Type::name { ... }`: a contextual keyword, only before a type.
+    int is_prop = 0;
+    if (top && is(p, "prop") && !parser_name_is_type(p, "prop") && starts_type_at(p, 1)) {
+        advance(p);
+        is_prop = 1;
+    }
     int storage = 0;
     TypeName *base = parse_specifiers(p, &storage, proto);
     if (p->error) return;
@@ -2883,6 +2889,16 @@ static void parse_declaration(FParser *p, PList *out, int top) {
         d->loc = nl;
         d->tn = t;
         d->storage = storage;
+        if (is_prop) {
+            if (storage || !c::strstr(name, "::") || c::strncmp(name, "c::", 3) == 0 || tn_is_function(t) || !is(p, "{")) {
+                error_at_loc(p, nl, "a property is declared as `prop T Type::name { ... }`");
+                return;
+            }
+            TypeName *ft = tn_new(p->a, TN_FUNC, nl);
+            ft->base = t;
+            d->tn = t = ft;
+            d->is_prop = 1;
+        }
         if (storage & SC_TYPEDEF) d->kind = D_TYPEDEF;
         else if (tn_is_function(t)) d->kind = D_FUNC;
         if (d->kind == D_FUNC && (storage & SC_STATIC) && c::strstr(name, "::") && c::strncmp(name, "c::", 3) != 0) {

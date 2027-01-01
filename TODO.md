@@ -16,7 +16,7 @@
 - [x] **Inline functions.** `inline int square(int x) { return x * x; }` emitted as `static inline` in C. Might need to be stored in the metadata string otherwise it won't be visible to other modules.
 - [x] **Const globals.** Namespace-scoped constants exported via the metadata string.
 - [x] **Result type.** `result<T>` desugars to `struct { int error; const char* errmsg; T val; }` mangled as `_ZR{code}E`. `ok(val)` and `err(msg)` are keywords inside result-returning functions that expand to C99 compound literals. The struct typedef is emitted inline for both defining and importing modules.
-- [x] **Vectors and matrices.** `z::linalg`: `vec2`..`vec4`, `dvec*`, `ivec*`, `mat2`..`mat4`, `dmat*` with operators. Operator overloading is opt-in per project (`operators = true`) to *define*; anyone can *use* a library's operators.
+- [x] **Vectors and matrices.** `z::linalg`: `vec2`..`vec4`, `dvec*`, `ivec*`, `mat2`..`mat4`, `dmat*` with operators, methods and swizzle properties (`v.xy`). Operator overloading is opt-in per project (`operators = true`) to *define*; anyone can *use* a library's operators.
 - [x] **Computed goto.** `&&label` / `goto *p` lowered to a per-function dispatch switch (identical on both backends).
 - [x] **Atomics.** `__atomic_*`/`__sync_*` builtins as a ZIR `atomic` instruction; `z::atomic` (`Atomic<T>`, `Spinlock`, fences). `_Atomic` qualifier still unsupported.
 - [x] **Complex numbers.** `z::complex` (`complex`, `complexf`) with operators and the `<complex.h>` functions. `_Complex` still unsupported.
