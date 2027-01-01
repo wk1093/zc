@@ -200,6 +200,7 @@ struct ProjectConfig {
     vec::Vec<LibraryLinkage> linkage;
     LinkMode link_mode; // CLI --static, --dynamic, --force-static, --force-dynamic
     int    release;     // built with the release profile (else debug)
+    int    strip;       // strip symbols from linked executables and shared libraries
     int lib_dirs_bundled; // lib_dirs is the running compiler's bundled library dir
     vec::Vec<char *> pre_build;   // [hooks] shell commands
     vec::Vec<char *> post_build;
@@ -615,6 +616,33 @@ static void dead_code_ldflags(const ProjectConfig *cfg, vec::Vec<char *> *extra_
     extra_ld->push(string::dup("-Wl,--gc-sections"));
 }
 
+// Linker options that leave symbols and debug info out of an executable or
+// shared library (the dynamic symbol table stays). MSVC links only emit
+// debug info when asked (/DEBUG), so there is nothing to add there.
+static void strip_ldflags(const ProjectConfig *cfg, vec::Vec<char *> *out) {
+    if (!cfg->strip || cfg->test_mode || target_is_msvc(cfg->triple)) return;
+    if (target_object_format(cfg->triple) == ObjectFormat::FORMAT_MACHO) {
+        out->push(string::dup("-Wl,-S"));
+        out->push(string::dup("-Wl,-x"));
+        return;
+    }
+    out->push(string::dup("-s"));
+}
+
+// Whether space-separated cflags ask for debug info (`-g`, `-g3`, `-ggdb`, ...; not `-g0`).
+static int cflags_want_debug_info(const char *cflags) {
+    int want = 0;
+    for (const char *p = cflags; *p;) {
+        while (*p == ' ' || *p == '\t') p++;
+        const char *start = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        if (p - start >= 2 && start[0] == '-' && start[1] == 'g') {
+            want = !(p - start == 3 && start[2] == '0');
+        }
+    }
+    return want;
+}
+
 // Picks a faster linker than the C compiler's default unless the project
 // chose one: mold or lld on ELF (GNU ld is several times slower on large
 // links). On MinGW, GNU ld keeps every function that has unwind data (its
@@ -868,6 +896,8 @@ result<zc::build::ProjectConfig *> load_project(const char *config_path, const c
     char *prof_ldflags = string::dup("");
     char *prof_backend = null;
     Linkage prof_linkage = Linkage::LINK_DEFAULT;
+    int build_strip = -1;   // -1: not set
+    int prof_strip = -1;
     const char *active_profile = g_release ? "profile.release" : "profile.debug";
     cfg->release = g_release;
 
@@ -971,6 +1001,8 @@ result<zc::build::ProjectConfig *> load_project(const char *config_path, const c
                 cfg->operators = string::cmp(val, "true") == 0 || string::cmp(val, "1") == 0 || string::cmp(val, "yes") == 0;
             } else if (string::cmp(key, "implicit_casts") == 0) {
                 cfg->implicit_casts = string::cmp(val, "true") == 0 || string::cmp(val, "1") == 0 || string::cmp(val, "yes") == 0;
+            } else if (string::cmp(key, "strip") == 0) {
+                build_strip = string::cmp(val, "true") == 0 || string::cmp(val, "1") == 0 || string::cmp(val, "yes") == 0;
             }
         } else if (string::ncmp(cur_section, "profile.", 8) == 0) {
             int active = string::cmp(cur_section, active_profile) == 0;
@@ -989,6 +1021,8 @@ result<zc::build::ProjectConfig *> load_project(const char *config_path, const c
                 Linkage lk = parse_linkage(val);
                 if (lk == Linkage::LINK_DEFAULT) invalid_linkage = 1;
                 else if (active) prof_linkage = lk;
+            } else if (string::cmp(key, "strip") == 0) {
+                if (active) prof_strip = string::cmp(val, "true") == 0 || string::cmp(val, "1") == 0 || string::cmp(val, "yes") == 0;
             } else if (!bad_key) {
                 char *what = string::concat("unknown key in [", cur_section);
                 bad_key = string::concat(what, "]: ");
@@ -1045,6 +1079,9 @@ result<zc::build::ProjectConfig *> load_project(const char *config_path, const c
         backend_set = 1;
     }
     if (prof_linkage != Linkage::LINK_DEFAULT) cfg->default_linkage = prof_linkage;
+    if (prof_strip >= 0) cfg->strip = prof_strip;
+    else if (build_strip >= 0) cfg->strip = build_strip;
+    else cfg->strip = g_release && !cflags_want_debug_info(cflags_raw);
 
     if (invalid_linkage) {
         project_config_free(cfg); z::free(src_raw); z::free(out_raw);
@@ -2310,6 +2347,7 @@ static int link_arguments(const ProjectConfig *cfg, const vec::Vec<BuildEntry> *
     int full_static = strict && (cfg->link_mode == LinkMode::MODE_FORCE_STATIC || all_static);
     if (full_static) extra_ld->push(string::dup("-static"));
     if (!shared) dead_code_ldflags(cfg, extra_ld);
+    strip_ldflags(cfg, extra_ld);
     fast_linker_ldflags(cfg, cc, extra_ld);
     return full_static;
 }
@@ -4764,6 +4802,12 @@ static void c_write_makefile(const ProjectConfig *cfg, const char *c_dir, const 
     mk.push("\nLDFLAGS ?=");
     if (format == ObjectFormat::FORMAT_MACHO) mk.push(" -Wl,-dead_strip");
     else mk.push(" -Wl,--gc-sections");
+    {
+        vec::Vec<char *> strip = vec::Vec<char *>::new();
+        strip_ldflags(cfg, &strip);
+        for (size_t i = 0; i < strip.length; i++) { mk.push(" "); mk.push(strip.data[i]); z::free(strip.data[i]); }
+        strip.free();
+    }
     mk.push("\n");
     makefile_list(&mk, "LDLIBS", ldlibs);
     makefile_list(&mk, "SRCS", srcs);

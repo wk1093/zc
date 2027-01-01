@@ -2,3 +2,6 @@
 name = llvm_o3
 target = exe
 output = llvm_o3
+
+[build]
+strip = false   # the test inspects the symbol table with nm

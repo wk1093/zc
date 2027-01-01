@@ -67,6 +67,7 @@ git = https://github.com/madler/zlib#v1.3.1
 | `libs` | — | Extra linker inputs (csv): paths to `.a`/`.so` files, or raw flags if they start with `-` (e.g. `-lpthread`). `-lm` is always linked, because the standard library's math modules use it. |
 | `cflags` | — | Flags (space-separated). `-D` and `-U` define macros for Z sources and `cdep` headers, `-I` and `-std=` affect how headers are read, `-O` sets the optimization level (overriding the [profile](#profiles)'s), and the `c` backend passes the rest to the C compiler. |
 | `ldflags` | — | Flags (space-separated) for the link step. |
+| `strip` | `true` for the release [profile](#profiles), else `false` | Leave the symbol table and debug info out of linked executables and shared libraries (`-s`; `-Wl,-S -Wl,-x` on Mach-O). Shared libraries keep their exported symbols. Without an explicit setting, `-g` in the cflags turns it off. Static libraries and `zc test` builds are never stripped. |
 | `backend` | `native` | Code generator: `llvm`, `c` or `native` (see [Backends](#backends)). |
 | `cc` | `$CC`, then `<triple>-gcc` for a cross-build or `gcc` for a native build | C compiler/driver used for preprocessing, by the `c` backend, and for linking. `--cc` overrides this setting. |
 | `triple` | host | Target triple to [cross-compile](#cross-compiling) for. |
@@ -78,7 +79,8 @@ git = https://github.com/madler/zlib#v1.3.1
 
 Every build uses one of two profiles: `release`, the default of every command, or `debug`,
 selected with `--debug` (`--release` is accepted too). The profile sets the default optimization
-level: `-O2` for release, `-O0` for debug. Its `[profile.debug]` or `[profile.release]` section adds settings on top of `[build]`:
+level (`-O2` for release, `-O0` for debug) and whether outputs are [stripped](#build) (release
+only). Its `[profile.debug]` or `[profile.release]` section adds settings on top of `[build]`:
 
 ```toml
 [build]
@@ -98,6 +100,7 @@ linkage = static
 | `ldflags` | Appended after `[build] ldflags`. |
 | `backend` | Replaces `[build] backend`. |
 | `linkage` | Replaces `[build] linkage`. |
+| `strip` | Replaces `[build] strip`. |
 
 The effective cflags are the profile's `-O` level, `[build] cflags`, then the profile's
 `cflags`. A `-O` flag on the command line overrides all of them. Other section names and keys
@@ -189,7 +192,7 @@ members are still dropped, but unused functions in a linked member stay.
 [hooks]
 pre_build = ./scripts/gen.sh "$ZC_OUT/gen"
 pre_build = echo built > "$ZC_OUT/stamp"
-post_build = strip "$ZC_OUT/myapp"
+post_build = sha256sum "$ZC_OUT/myapp" > "$ZC_OUT/myapp.sha256"
 ```
 
 Each `pre_build` line runs with `sh -c` in the project directory before anything is compiled,

@@ -1,0 +1,5 @@
+release: symbols no
+debug: symbols yes
+strip-false: symbols yes
+cflags-g: symbols yes
+profile-strip: symbols no

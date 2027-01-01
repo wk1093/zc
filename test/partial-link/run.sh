@@ -10,7 +10,8 @@ rm -rf work && mkdir -p work/parts/src work/app/src && cd work
 printf '[project]\nname = parts\ntarget = stlib\noutput = parts\n' > parts/project.zproj
 printf 'int used_fn() { return 42; }\nint unused_fn() { return 7; }\nchar unused_buffer[65536];\n' > parts/src/a.z
 printf 'int other_unused() { return 9; }\n' > parts/src/b.z
-printf '[project]\nname = app\ntarget = exe\noutput = app\n\n[build]\nlib_dirs = %s\ndylib_dirs = none\n' \
+# strip = false: the check reads the executable's symbol table.
+printf '[project]\nname = app\ntarget = exe\noutput = app\n\n[build]\nlib_dirs = %s\ndylib_dirs = none\nstrip = false\n' \
     "$PWD/parts/build" > app/project.zproj
 printf 'import parts::a;\nimport parts::b;\nint c::main() { return a::used_fn(); }\n' > app/src/main.z
 

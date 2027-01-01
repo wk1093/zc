@@ -2,3 +2,6 @@
 name = native_o3
 target = exe
 output = native_o3
+
+[build]
+strip = false   # the test inspects the symbol table with nm
