@@ -477,6 +477,9 @@ struct Ctx {
     vec::Vec<char *> unlock;     // names `zc update` re-resolves (empty + update_all: all)
     int update_all;
     int quiet;
+    string::String state;      // dependency records for <out>/.zc-deps-state, in build order
+    string::String root_dirs;  // lib dirs the dependencies add to the root project
+    int prebuilt;              // a registry package's prebuilt library was used
 };
 
 static int is_git_registry_url(const char *url) {
@@ -2093,6 +2096,85 @@ static result<char *> rust_project(Ctx *x, Pkg *p, char **archive) {
     return ok(string::dup(dir.val));
 }
 
+// ---- Dependency state ----
+//
+// Preparing the dependencies records what it added to each project config
+// (absolute paths into the cache, C libraries, system libraries) in
+// <out>/.zc-deps-state. `zc install` replays it while every input is unchanged,
+// so `sudo zc install` uses what the user's `zc build` resolved: root's cache
+// directory, toolchains (cargo) and credentials (git) are never needed.
+
+static const char *STATE_HEADER = "zc-deps-state 1";
+
+// List lengths before preparation; entries past them were added by it.
+struct CfgMark {
+    size_t libs;
+    size_t include_dirs;
+    size_t includes;
+    size_t links;
+    size_t archives;
+};
+
+static CfgMark cfg_mark(const ProjectConfig *cfg) {
+    CfgMark m = {cfg->num_libs, cfg->num_include_dirs, cfg->c_includes.length, cfg->c_links.length, cfg->clib_archives.length};
+    return m;
+}
+
+static void state_line(string::String *s, const char *tag, const char *value) {
+    s->pushf("{} {}\n", tag, value);
+}
+
+static void state_added(string::String *s, const ProjectConfig *cfg, const CfgMark *m) {
+    for (size_t i = m->libs; i < cfg->num_libs; i++) state_line(s, "l", cfg->libs[i]);
+    for (size_t i = m->include_dirs; i < cfg->num_include_dirs; i++) state_line(s, "i", cfg->include_dirs[i]);
+    for (size_t i = m->includes; i < cfg->c_includes.length; i++) state_line(s, "I", cfg->c_includes.data[i]);
+    for (size_t i = m->links; i < cfg->c_links.length; i++) state_line(s, "K", cfg->c_links.data[i]);
+    for (size_t i = m->archives; i < cfg->clib_archives.length; i++) state_line(s, "A", cfg->clib_archives.data[i]);
+}
+
+// sha256 of a file's contents, or "missing".
+static char *file_hash(const char *path) {
+    size_t len = 0;
+    result<char *> r = fs::read(path, &len);
+    if (r.error) return string::dup("missing");
+    char *h = hash::sha256_hex(r.val, len);
+    z::free(r.val);
+    return h;
+}
+
+// `check HASH PATH`: the state is stale once the file changes.
+static void state_check(string::String *s, const char *path) {
+    char *h = file_hash(path);
+    result<char *> full = fs::canonical(path);
+    if (full.error) {
+        // A missing file (no zc.lock yet): its directory exists.
+        char *dir = dir_of(path);
+        result<char *> cdir = fs::canonical(dir);
+        const char *slash = string::rchr(path, '/');
+        if (!cdir.error) {
+            full = ok(fmt_str("{}/{}", cdir.val, slash ? slash + 1 : path));
+            z::free(cdir.val);
+        }
+        z::free(dir);
+    }
+    s->pushf("check {} {}\n", h, full.error ? path : full.val);
+    if (!full.error) z::free(full.val);
+    z::free(h);
+}
+
+// The build settings dependencies are prepared for.
+static char *state_options(const ProjectConfig *cfg) {
+    string::String s = string::new();
+    s.pushf("{} {} {} {} {} {}", ZC_PKG_ABI, cfg->triple ? cfg->triple : "host", cfg->backend ? cfg->backend : "",
+            cfg->cc ? cfg->cc : "-", cfg->release, (int)cfg->link_mode);
+    for (size_t i = 0; i < cfg->linkage.length; i++) {
+        s.pushf(" {}={}", cfg->linkage.data[i].name, (int)cfg->linkage.data[i].mode);
+    }
+    char *out = string::dup(s.cstr() ? s.cstr() : "");
+    s.free();
+    return out;
+}
+
 // When set (by `zc install` with `[install] deps = true`), build_pkg builds
 // every dependency from source and hands its config over instead of freeing it.
 static vec::Vec<ProjectConfig *> *kept_configs = null;
@@ -2141,6 +2223,7 @@ static result<int> build_pkg(Ctx *x, vec::Vec<Pkg *> *all, Pkg *p, int depth) {
                 z::free(cd);
             }
             p->lib_dir = prebuilt;
+            x->prebuilt = 1;
             z::free(src);
             return ok(1);
         }
@@ -2173,6 +2256,7 @@ static result<int> build_pkg(Ctx *x, vec::Vec<Pkg *> *all, Pkg *p, int depth) {
     if (cr.error) { z::free(src); if (out) z::free(out); return err(fmt_str("{} {}: {}", p->name, p->version, cr.errmsg)); }
     ProjectConfig *cfg = cr.val;
     if (p->versioned) use_recipe_version(cfg, p);
+    CfgMark mark = cfg_mark(cfg);
     if (archive) {
         cfg->clib_archives.push(string::dup(archive));
         cfg->c_includes.push(join(src, "include"));
@@ -2199,6 +2283,7 @@ static result<int> build_pkg(Ctx *x, vec::Vec<Pkg *> *all, Pkg *p, int depth) {
     }
     cfg->num_lib_dirs = kept;
     add_dep_dirs(cfg, all, p->dep_names.data, p->dep_names.length, 0);
+    size_t dep_dirs_end = cfg->num_lib_dirs;
     for (size_t i = 0; i < x->root->num_lib_dirs; i++) cfg_add_lib_dir(cfg, x->root->lib_dirs[i]);
 
     cfg->link_mode = x->root->link_mode;
@@ -2226,6 +2311,12 @@ static result<int> build_pkg(Ctx *x, vec::Vec<Pkg *> *all, Pkg *p, int depth) {
     for (size_t i = 0; i < cfg->num_libs; i++) {
         if (starts(cfg->libs[i], "-l")) p->cdeps.push(string::dup(cfg->libs[i]));
     }
+    state_line(&x->state, "dep", cfg->config_path);
+    state_check(&x->state, cfg->config_path);
+    state_line(&x->state, "out", cfg->out_dir);
+    state_line(&x->state, "version", cfg->version ? cfg->version : "");
+    for (size_t i = kept; i < dep_dirs_end; i++) state_line(&x->state, "D", cfg->lib_dirs[i]);
+    state_added(&x->state, cfg, &mark);
     if (kept_configs) kept_configs->push(cfg);
     else project_config_free(cfg);
     z::free(src);
@@ -2287,10 +2378,15 @@ static void ctx_init(Ctx *x, const ProjectConfig *cfg) {
     x->unlock = vec::Vec<char *>::new();
     x->update_all = 0;
     x->quiet = 0;
+    x->state = string::new();
+    x->root_dirs = string::new();
+    x->prebuilt = 0;
 }
 
 static void ctx_free(Ctx *x) {
     z::free(x->cache); z::free(x->triple); z::free(x->lock_path);
+    x->state.free();
+    x->root_dirs.free();
     for (size_t i = 0; i < x->indexes.length; i++) {
         z::free(x->indexes.data[i].registry);
         z::free(x->indexes.data[i].name);
@@ -2373,6 +2469,7 @@ static result<int> run_deps(Ctx *x, ProjectConfig *cfg, int build_them) {
         cfg->lib_dirs = (char **)z::malloc(sizeof(char *));
         cfg->num_lib_dirs = 0;
         add_dep_dirs(cfg, &pkgs, cfg->dep_names, cfg->num_pkg_deps, 0);
+        for (size_t i = 0; i < cfg->num_lib_dirs; i++) state_line(&x->root_dirs, "L", cfg->lib_dirs[i]);
         // Recorded for the language server, which does not resolve deps itself.
         string::String list = string::new();
         for (size_t i = 0; i < cfg->num_lib_dirs; i++) { list.push(cfg->lib_dirs[i]); list.push("\n"); }
@@ -2404,16 +2501,208 @@ static result<int> run_deps(Ctx *x, ProjectConfig *cfg, int build_them) {
     return ok((int)n);
 }
 
+static void state_write(Ctx *x, const ProjectConfig *cfg, const CfgMark *mark);
+
 // Called before build/run/test/install: makes every [deps] entry available.
 result<int> prepare(ProjectConfig *cfg) {
+    CfgMark mark = cfg_mark(cfg);
     result<int> cr = clib::prepare(cfg, null, 0, 0);
     if (cr.error) return cr;
-    if (cfg->num_pkg_deps == 0) return ok(0);
+    if (cfg->num_pkg_deps == 0) {
+        if (cfg->clibs.length) state_write(null, cfg, &mark);
+        return ok(0);
+    }
     Ctx x;
     ctx_init(&x, cfg);
     result<int> r = run_deps(&x, cfg, 1);
+    if (!r.error) state_write(&x, cfg, &mark);
     ctx_free(&x);
     return r;
+}
+
+static void state_write(Ctx *x, const ProjectConfig *cfg, const CfgMark *mark) {
+    string::String s = string::new();
+    s.pushf("{}\n", STATE_HEADER);
+    char *options = state_options(cfg);
+    state_line(&s, "options", options);
+    z::free(options);
+    if (x && x->prebuilt) s.push("prebuilt\n");
+    state_check(&s, cfg->config_path);
+    char *lock = join(cfg->base_dir, "zc.lock");
+    state_check(&s, lock);
+    z::free(lock);
+    if (x && x->state.length()) s.push(x->state.cstr());
+    s.push("root\n");
+    if (x && x->root_dirs.length()) s.push(x->root_dirs.cstr());
+    state_added(&s, cfg, mark);
+    fs::mkdir_all(cfg->out_dir);
+    char *path = join(cfg->out_dir, ".zc-deps-state");
+    write_changed(path, s.cstr());
+    z::free(path);
+    s.free();
+}
+
+static void cfg_push_lib(ProjectConfig *cfg, const char *lib) {
+    cfg->libs = (char **)z::realloc(cfg->libs, (cfg->num_libs + 2) * sizeof(char *));
+    cfg->libs[cfg->num_libs++] = string::dup(lib);
+}
+
+// Applies an `l`/`I`/`K`/`A` line to `cfg`; 0 for other tags.
+static int state_apply_added(ProjectConfig *cfg, const char *tag, const char *value) {
+    if (string::cmp(tag, "l") == 0) cfg_push_lib(cfg, value);
+    else if (string::cmp(tag, "i") == 0) project_add_include_dir(cfg, value);
+    else if (string::cmp(tag, "I") == 0) cfg->c_includes.push(string::dup(value));
+    else if (string::cmp(tag, "K") == 0) cfg->c_links.push(string::dup(value));
+    else if (string::cmp(tag, "A") == 0) cfg->clib_archives.push(string::dup(value));
+    else return 0;
+    return 1;
+}
+
+// Splits the state text into `tag value` lines (in place).
+static void state_lines(char *text, vec::Vec<char *> *tags, vec::Vec<char *> *values) {
+    for (char *line = text; line && *line;) {
+        char *end = string::chr(line, '\n');
+        if (end) *end = '\0';
+        char *space = string::chr(line, ' ');
+        if (space) *space = '\0';
+        tags->push(line);
+        values->push(space ? space + 1 : (char *)"");
+        line = end ? end + 1 : null;
+    }
+}
+
+// Whether the recorded state still describes `cfg`'s dependencies.
+static int state_current(const ProjectConfig *cfg, vec::Vec<char *> *tags, vec::Vec<char *> *values) {
+    if (!tags->length || string::cmp(tags->data[0], "zc-deps-state") != 0 || string::cmp(values->data[0], "1") != 0) return 0;
+    char *options = state_options(cfg);
+    int same = 0;
+    for (size_t i = 1; i < tags->length; i++) {
+        const char *tag = tags->data[i];
+        const char *value = values->data[i];
+        if (string::cmp(tag, "options") == 0) {
+            same = string::cmp(value, options) == 0;
+            if (!same) break;
+        } else if (string::cmp(tag, "prebuilt") == 0) {
+            // Installing the dependencies needs their configs, built from source.
+            if (kept_configs) { same = 0; break; }
+        } else if (string::cmp(tag, "check") == 0) {
+            const char *space = string::chr(value, ' ');
+            if (!space) { same = 0; break; }
+            char *h = file_hash(space + 1);
+            int match = string::len(h) == (size_t)(space - value) && string::ncmp(h, value, (size_t)(space - value)) == 0;
+            z::free(h);
+            if (!match) { same = 0; break; }
+        } else if (string::cmp(tag, "out") == 0 || string::cmp(tag, "D") == 0 || string::cmp(tag, "L") == 0 ||
+                   string::cmp(tag, "i") == 0 || string::cmp(tag, "I") == 0) {
+            if (!fs::is_dir(value)) { same = 0; break; }
+        } else if (string::cmp(tag, "A") == 0) {
+            if (!fs::is_file(value)) { same = 0; break; }
+        }
+    }
+    z::free(options);
+    return same;
+}
+
+// Finishes a dependency config read from the state the way build_pkg set it
+// up, then builds it (recompiling only what changed, e.g. a path dependency).
+static result<int> state_build_dep(ProjectConfig *root, ProjectConfig *cfg, vec::Vec<char *> *dirs) {
+    if (cfg->backend) z::free(cfg->backend);
+    cfg->backend = string::dup(root->backend);
+    if (cfg->cc) { z::free(cfg->cc); cfg->cc = null; }
+    if (root->cc) cfg->cc = string::dup(root->cc);
+    size_t kept = 0;
+    for (size_t i = 0; i < cfg->num_lib_dirs; i++) {
+        if (fs::is_dir(cfg->lib_dirs[i])) cfg->lib_dirs[kept++] = cfg->lib_dirs[i];
+        else z::free(cfg->lib_dirs[i]);
+    }
+    cfg->num_lib_dirs = kept;
+    for (size_t i = 0; i < dirs->length; i++) cfg_add_lib_dir(cfg, dirs->data[i]);
+    dirs->length = 0;
+    for (size_t i = 0; i < root->num_lib_dirs; i++) cfg_add_lib_dir(cfg, root->lib_dirs[i]);
+    cfg->link_mode = root->link_mode;
+    for (size_t i = 0; i < root->linkage.length; i++) {
+        LibraryLinkage inherited = {string::dup(root->linkage.data[i].name), root->linkage.data[i].mode};
+        cfg->linkage.push(inherited);
+    }
+    cfg->emit_docs = 1;
+    result<void *> br = build_project(cfg);
+    if (br.error) {
+        char *msg = fmt_str("building dependency {} failed: {}", cfg->name ? cfg->name : cfg->config_path,
+                            br.errmsg ? br.errmsg : "error");
+        project_config_free(cfg);
+        return err(msg);
+    }
+    if (kept_configs) kept_configs->push(cfg);
+    else project_config_free(cfg);
+    return ok(1);
+}
+
+// `zc install`: prepares `cfg` from <out>/.zc-deps-state instead of resolving
+// its dependencies. ok(0) when there is no current state to use.
+result<int> replay(ProjectConfig *cfg) {
+    char *path = join(cfg->out_dir, ".zc-deps-state");
+    char *text = null;
+    int have = read_text(path, &text);
+    z::free(path);
+    if (!have) return ok(0);
+    defer z::free(text);
+    vec::Vec<char *> tags = vec::Vec<char *>::new();
+    vec::Vec<char *> values = vec::Vec<char *>::new();
+    defer { tags.free(); values.free(); }
+    state_lines(text, &tags, &values);
+    if (!state_current(cfg, &tags, &values)) return ok(0);
+
+    vec::Vec<char *> dirs = vec::Vec<char *>::new();
+    defer dirs.free();
+    vec::Vec<char *> root_dirs = vec::Vec<char *>::new();
+    defer root_dirs.free();
+    ProjectConfig *dep = null;
+    ProjectConfig *target = null;
+    for (size_t i = 1; i <= tags.length; i++) {
+        const char *tag = i < tags.length ? tags.data[i] : "root";
+        const char *value = i < tags.length ? values.data[i] : "";
+        int next = string::cmp(tag, "dep") == 0 || string::cmp(tag, "root") == 0;
+        if (next && dep) {
+            result<int> br = state_build_dep(cfg, dep, &dirs);
+            dep = null;
+            if (br.error) return br;
+        }
+        if (i == tags.length) break;
+        if (string::cmp(tag, "dep") == 0) {
+            result<ProjectConfig *> lr = load_project(value, cfg->triple ? cfg->triple : "");
+            if (lr.error) return err(fmt_str("{}: {}", value, lr.errmsg));
+            dep = lr.val;
+            target = dep;
+        } else if (string::cmp(tag, "root") == 0) {
+            target = cfg;
+        } else if (string::cmp(tag, "out") == 0 && dep) {
+            z::free(dep->out_dir);
+            dep->out_dir = string::dup(value);
+        } else if (string::cmp(tag, "version") == 0 && dep && *value) {
+            if (dep->version) z::free(dep->version);
+            dep->version = string::dup(value);
+        } else if (string::cmp(tag, "D") == 0) {
+            dirs.push(values.data[i]);
+        } else if (string::cmp(tag, "L") == 0) {
+            root_dirs.push(values.data[i]);
+        } else if (target) {
+            state_apply_added(target, tag, value);
+        }
+    }
+    // As run_deps: the dependencies' dirs first, then the project's own.
+    if (root_dirs.length) {
+        size_t base_n = cfg->num_lib_dirs;
+        char **base = cfg->lib_dirs;
+        cfg->lib_dirs = (char **)z::malloc(sizeof(char *));
+        cfg->num_lib_dirs = 0;
+        for (size_t i = 0; i < root_dirs.length; i++) cfg_add_lib_dir(cfg, root_dirs.data[i]);
+        for (size_t i = 0; i < base_n; i++) {
+            cfg_add_lib_dir(cfg, base[i]);
+            z::free(base[i]);
+        }
+        z::free(base);
+    }
+    return ok(1);
 }
 
 // `zc fetch`: resolve and build every dependency without building the project.

@@ -616,7 +616,21 @@ static int cmd_install(int argc, const char **argv) {
         dep_cfgs.free();
     }
     if (cfg->install_deps) pkg::keep_dep_configs(&dep_cfgs);
-    int prepared = prepare_deps(cfg);
+    // What the last `zc build` resolved, while nothing it depends on changed:
+    // `sudo zc install` then needs neither the user's cache, cargo nor git.
+    build_set_install_mode(1);
+    result<int> replayed = pkg::replay(cfg);
+    build_set_install_mode(0);
+    int prepared = !replayed.error;
+    if (replayed.error) diag::diag_simple("error", replayed.errmsg);
+    else if (!replayed.val) {
+        prepared = prepare_deps(cfg);
+        const char *sudo_user = io::env("SUDO_USER");
+        if (!prepared && sudo_user && *sudo_user && cfg->num_pkg_deps + cfg->clibs.length > 0) {
+            io::eprintf("help: run `zc build` as %s first; `sudo zc install` then reuses the dependencies it prepared\n",
+                        sudo_user);
+        }
+    }
     pkg::keep_dep_configs(null);
     if (!prepared) return 1;
     if (!dirs.explicit_dir) target_install_dirs(&dirs, cfg->triple);

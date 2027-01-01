@@ -365,7 +365,8 @@ the default `dylib_dirs`) for every project on the machine. It stays the low-lev
 system-wide libraries. Packages are per project, pinned by `zc.lock`, and never written outside
 the cache. A project can opt in to installing its
 dependencies with it through `[install] deps = true` (see
-[`[install]`](./build-system.md#install)).
+[`[install]`](./build-system.md#install)). `zc install` reuses what the last `zc build` resolved,
+so `zc build && sudo zc install` never resolves or fetches packages as root.
 
 ## Not implemented yet
 

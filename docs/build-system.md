@@ -129,6 +129,15 @@ see [Rust crates](./registry.md#rust-crates).
 
 Only the installed project's own `[install]` section is used; a dependency's is ignored.
 
+`zc install` reuses the dependencies the last `zc build` (or `run`/`test`) prepared. The build
+records them in `<out>/.zc-deps-state`: absolute paths into the cache, C libraries, and Rust
+archives. While `project.zproj`, `zc.lock`, every dependency's project file and the build
+settings (target, backend, profile, `--cc`, linkage) are unchanged, install uses that record
+instead of resolving again. `zc build && sudo zc install` therefore doesn't need root's home
+directory, cache, cargo toolchain or git credentials. Dependencies are still recompiled if their
+sources changed, as a `path:` dependency's can. A stale or missing record resolves normally.
+Under `sudo`, a failed resolution suggests running `zc build` as the user first.
+
 ### `[linkage]`
 
 Set linkage per dependency by library output name (without `lib` or the file extension):
