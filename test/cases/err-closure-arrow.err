@@ -1,0 +1,1 @@
+error: a closure's return type goes in angle brackets: `fn<R>(params) { ... }`

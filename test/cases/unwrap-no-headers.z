@@ -1,0 +1,12 @@
+// `.unwrap()` in c::main with no imported header declaring dprintf.
+// @exit: 1
+result<int> check(int x) {
+    if (x) return err("bad");
+    return ok(3);
+}
+
+int c::main() {
+    int a = check(0).unwrap();
+    int b = check(1).unwrap();
+    return a + b;
+}

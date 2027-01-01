@@ -1,0 +1,9 @@
+85a16ea3747269a1709282a17801a179fe82a178cd012ca179d2ffff63c0a3626967d3fffffffed5fa0e00a468756765cfffffffffffffffffa5726174696fcb3fe0000000000000
+tri 300 -40000 -5000000000 18446744073709551615 0.5 1
+82a1619501cb4004000000000000a178c0c3a16280
+{"a":[1,2.5,"x",null,true],"b":{}}
+0 msgpack: unexpected end of data at byte 20
+0 msgpack: unsupported type byte 0xd4 at byte 0
+0 value nested more than 256 levels deep (is there a pointer cycle?)
+0 u: cannot serialize a value of type `t::main::U`
+0 decoding needs a pointer to the destination (`decode(text, &value)`)

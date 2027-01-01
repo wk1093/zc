@@ -1,0 +1,15 @@
+import z::io;
+
+#Xdefine choose __builtin_choose_expr
+#Xdefine kind(x) choose(__builtin_types_compatible_p(__typeof__(x), double), 1, choose(__builtin_types_compatible_p(__typeof__(x), float), 2, 3))
+
+int c::main() {
+    double d = 1.0;
+    float f = 1.0f;
+    const int i = 4;
+    io::println("{} {} {}", kind(d), kind(f), kind(i));
+    io::println("{}", __builtin_types_compatible_p(const int, int));
+    // The unchosen operand is never checked.
+    io::println("{}", __builtin_choose_expr(1, 5, undefined_name));
+    return 0;
+}

@@ -1,0 +1,7 @@
+strlen 5
+has strlen true has bogus false
+cos(0) = 1
+missing symbol fails 1
+closed library is closed
+missing library fails 1
+open_name fails 1

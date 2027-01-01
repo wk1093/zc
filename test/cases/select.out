@@ -1,0 +1,6 @@
+clamp 539683
+max 9 -4 5
+abs 7 7 0
+umin 7 1
+pick a b
+minmax -9 40

@@ -1,0 +1,28 @@
+// @backends: llvm c native
+import z::io;
+
+const char *classify(int x) {
+    switch (x) {
+    case -1000000 ... -1: return "negative";
+    case 0: return "zero";
+    case 1 ... 9: return "digit";
+    case 10 ... 99999: return "medium";
+    case 100000 ... 2000000000: return "large";
+    default: return "other";
+    }
+}
+
+const char *ubyte(unsigned long long v) {
+    switch (v) {
+    case 0x8000000000000000ULL ... 0xffffffffffffffffULL: return "high";
+    case 0 ... 0xffff: return "low";
+    }
+    return "mid";
+}
+
+int c::main() {
+    int xs[] = {-5000000, -7, 0, 4, 42, 99999, 100000, 2000000001};
+    for (int i = 0; i < 8; i++) io::printf("%d %s\n", xs[i], classify(xs[i]));
+    io::printf("%s %s %s\n", ubyte(0x9000000000000000ULL), ubyte(7), ubyte(0x10000));
+    return 0;
+}

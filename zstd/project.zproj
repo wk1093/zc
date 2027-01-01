@@ -1,0 +1,12 @@
+[project]
+name = z
+target = lib
+output = zlang
+version = 0.1.0
+
+[build]
+src = src
+out = build
+operators = true
+implicit_casts = true
+cflags = -O2

@@ -1,0 +1,3027 @@
+ns zc::front::lower;
+
+// Lowering of checked Z modules to ZIR.
+//
+// Consumes the tree the checker produced (every implicit conversion,
+// decay, method call and initializer already explicit) and builds the
+// ZIR module the LLVM and C backends compile. C header function bodies are
+// lowered by src/zir_front.z into the same module, with matching symbols and
+// conventions.
+
+cdep "stdio.h";
+cdep "stdarg.h";
+cdep "stdlib.h";
+cdep "string.h";
+
+import z;
+import z::string;
+import zc::mangle as ::;
+import zc::zir as ::;
+import zc::front::ast as ::;
+import zc::front::types as ::;
+import zc::front::check as ::;
+
+using namespace z;
+using namespace zc;
+
+#define LCAT_VOID  0
+#define LCAT_BOOL  1
+#define LCAT_INT   2
+#define LCAT_FLOAT 3
+#define LCAT_PTR   4
+#define LCAT_FUNC  5
+#define LCAT_AGG   6
+
+#define ZTI_VOID     0
+#define ZTI_BOOL     1
+#define ZTI_INT      2
+#define ZTI_UINT     3
+#define ZTI_FLOAT    4
+#define ZTI_POINTER  5
+#define ZTI_ARRAY    6
+#define ZTI_STRUCT   7
+#define ZTI_UNION    8
+#define ZTI_ENUM     9
+#define ZTI_FUNCTION 10
+#define ZTI_OPAQUE   11
+
+#define ZTI_CONST    1
+#define ZTI_VOLATILE 2
+#define ZTI_CHAR     4
+#define ZTI_C_TYPE   8
+#define ZTI_VARIADIC 16
+#define ZTI_SHALLOW  32
+#define ZTI_TUPLE    64
+#define ZTI_SLICE    128
+
+
+struct LG {
+    ZV oplhs;          // value of E_OPLHS (overloaded compound assignment)
+    Checker *ck;
+    TyCtx *tc;
+    FArena *a;
+    ZMod *m;
+    ZFunc *f;
+    char *error;
+    int unsupported;
+    int terminated;
+    int cur_block;
+    int static_count;
+    SMap recs;         // "%p" of Record -> ZIR record id + 1
+    SMap labels;       // label -> block
+    SMap vlas;         // "%p" of a VLA bound Expr -> alloca slot holding its count + 1
+    PList brk;         // break targets (int)
+    PList cont;        // continue targets (int, -1: none)
+    PList defers;      // active `defer` bodies (Stmt *), innermost last
+    PList brk_d;       // defers.n at each break target
+    PList cont_d;      // defers.n at each continue target
+    PList case_d;      // defers.n at each enclosing switch
+    PList gotos;       // pairs: `goto` Stmt *, PList * of the VLA scopes it is in
+    SMap label_vlas;   // label -> PList * of the VLA scopes the label is in
+    PList *taken;      // labels whose address is taken (`&&l` is token i + 1)
+    int dispatch;      // block dispatching computed `goto`s, -1 until needed
+    int dispatch_slot; // alloca holding the token being dispatched
+    Type *fn_ret;
+    Loc loc;           // current statement, for diagnostics
+};
+
+// An rvalue: scalars hold their value, aggregates and functions their address.
+struct LV {
+    ZV v;
+    Type *t;
+};
+
+// An lvalue address.
+struct LA {
+    ZV p;
+    Type *t;
+    long long align;
+    int bit_off;
+    int bit_width;
+    int is_bf;
+};
+
+// An address constant: symbol + offset, or a plain integer.
+struct LK {
+    int sym;
+    long long off;
+    int is_int;
+    long long ival;
+};
+
+// ---- Diagnostics ----
+
+static void lg_error(LG *g, Loc loc, const char *fmt, ...) {
+    if (g->error) return;
+    char buf[1024];
+    c::va_list ap;
+    c::va_start(ap, fmt);
+    c::vsnprintf(buf, sizeof(buf), fmt, ap);
+    c::va_end(ap);
+    if (loc.file && g->ck->file && c::strcmp(loc.file, g->ck->file) != 0) {
+        g->error = fa_fmt(g->a, "%d:%d: %s\x1fnote: in %s", loc.line, loc.col, buf, loc.file);
+    } else {
+        g->error = fa_fmt(g->a, "%d:%d: %s", loc.line, loc.col, buf);
+    }
+}
+
+static void lg_unsupported(LG *g, Loc loc, const char *what) {
+    if (g->error) return;
+    lg_error(g, loc, "%s is not supported", what);
+    g->unsupported = 1;
+}
+
+// ---- Types ----
+
+static int tcat(LG *g, Type *t) {
+    Type *u = ty_unq(t);
+    if (!u) return LCAT_VOID;
+    switch (u->kind) {
+    case TY_VOID: return LCAT_VOID;
+    case TY_BOOL: return LCAT_BOOL;
+    case TY_FLOAT: case TY_DOUBLE: case TY_LDOUBLE: return LCAT_FLOAT;
+    case TY_PTR: return LCAT_PTR;
+    case TY_FUNC: return LCAT_FUNC;
+    case TY_ARRAY: case TY_RECORD: return LCAT_AGG;
+    }
+    return LCAT_INT;
+}
+
+static long long tsize(LG *g, Type *t) {
+    return ty_size(g->tc, t);
+}
+
+static long long talign(LG *g, Type *t) {
+    return ty_align(g->tc, t);
+}
+
+static long long tbits(LG *g, Type *t) {
+    return ty_size(g->tc, t) * 8;
+}
+
+static int tsigned(LG *g, Type *t) {
+    return ty_is_signed(g->tc, t);
+}
+
+static int is_volatile(Type *t) {
+    return (ty_quals(t) & Q_VOLATILE) != 0;
+}
+
+static int zfloat(LG *g, Type *t) {
+    int k = ty_kind(t);
+    if (k == TY_FLOAT) return zt_float(g->m, 32);
+    if (k == TY_DOUBLE) return zt_float(g->m, 64);
+    if (g->tc->tg.ldbl_size == 8 || g->tc->tg.ldbl_bits == 64) return zt_float(g->m, 64);
+    return zt_float(g->m, g->tc->tg.ldbl_bits);
+}
+
+// ZIR type of an SSA value of type `t`.
+static int zty(LG *g, Type *t) {
+    int cat = tcat(g, t);
+    if (cat == LCAT_VOID) return zt_void(g->m);
+    if (cat == LCAT_BOOL) return zt_int(g->m, 8);
+    if (cat == LCAT_INT) {
+        long long bits = tbits(g, t);
+        if (bits != 8 && bits != 16 && bits != 32 && bits != 64 && bits != 128) {
+            lg_error(g, g->loc, "integer type `%s` is not supported", ty_str(g->tc, t));
+            return zt_int(g->m, 32);
+        }
+        return zt_int(g->m, (int)bits);
+    }
+    if (cat == LCAT_FLOAT) return zfloat(g, t);
+    return zt_ptr(g->m);
+}
+
+static int zrecord(LG *g, Record *r);
+
+// ZIR type describing the memory layout of `t`.
+static int zmem(LG *g, Type *t) {
+    Type *u = ty_unq(t);
+    int cat = tcat(g, t);
+    if (cat == LCAT_AGG) {
+        if (u->kind == TY_ARRAY) {
+            if (u->vla) {
+                lg_error(g, g->loc, "a variable length array type cannot be used here");
+                return zt_int(g->m, 8);
+            }
+            return zt_array(g->m, zmem(g, u->base), u->count < 0 ? 0 : u->count);
+        }
+        return zrecord(g, u->rec);
+    }
+    if (cat == LCAT_FUNC) return zt_int(g->m, 8);
+    return zty(g, t);
+}
+
+static int zrecord(LG *g, Record *r) {
+    char key[32];
+    c::snprintf(key, sizeof(key), "%p", (void *)r);
+    void *found = smap_get(&g->recs, key);
+    if (found) return (int)((long)found - 1);
+    Type rt;
+    c::memset(&rt, 0, sizeof(Type));
+    rt.kind = TY_RECORD;
+    rt.rec = r;
+    long long size = r->complete ? tsize(g, &rt) : 0;
+    long long align = r->complete ? talign(g, &rt) : 1;
+    int id = zt_record_new(g->m, ty_str(g->tc, &rt), size, align, r->is_union);
+    smap_put(&g->recs, fa_str(g->a, key), (void *)(long)(id + 1));
+    if (!r->complete) return id;
+    ZField *out = (ZField *)fa_alloc(g->a, (size_t)(r->nfields + 1) * sizeof(ZField));
+    int n = 0;
+    for (int i = 0; i < r->nfields; i++) {
+        Field *f = &r->fields[i];
+        ZField *zf = &out[n];
+        zf->off = f->off;
+        if (f->bit_width > 0 || f->line < 0) {
+            // Unnamed bitfields only pad; they take no part in the layout ABI.
+            if (f->bit_width <= 0 || !f->name || !*f->name) continue;
+            zf->ty = zty(g, f->ty);
+            zf->bit_off = f->bit_off;
+            zf->bit_width = f->bit_width;
+        } else {
+            zf->ty = zmem(g, f->ty);
+        }
+        n++;
+    }
+    zt_record_set_fields(g->m, id, out, n);
+    return id;
+}
+
+// Type of a parameter or return value in a signature.
+static int sig_type(LG *g, Type *t, int *ext) {
+    *ext = ZE_NONE;
+    int cat = tcat(g, t);
+    if (cat == LCAT_AGG) return zmem(g, t);
+    if (cat == LCAT_FUNC) return zt_ptr(g->m);
+    if (cat == LCAT_BOOL) *ext = ZE_BOOL;
+    else if (cat == LCAT_INT && tsize(g, t) < 4) *ext = tsigned(g, t) ? ZE_SEXT : ZE_ZEXT;
+    else if (cat == LCAT_INT && tsize(g, t) == 4) *ext = tsigned(g, t) ? ZE_SEXT32 : ZE_ZEXT32;
+    return zty(g, t);
+}
+
+static int fn_sig(LG *g, Type *fnty) {
+    Type *ft = ty_func_of(fnty);
+    int ret_ext;
+    int ret = sig_type(g, ft->base, &ret_ext);
+    if (ft->noproto) return zir_sig(g->m, ret, ret_ext, null, null, 0, 1, 1);
+    int n = ft->nparams;
+    int *params = (int *)fa_alloc(g->a, (size_t)(n + 1) * sizeof(int));
+    int *exts = (int *)fa_alloc(g->a, (size_t)(n + 1) * sizeof(int));
+    for (int i = 0; i < n; i++) params[i] = sig_type(g, ft->params[i], &exts[i]);
+    return zir_sig(g->m, ret, ret_ext, params, exts, n, ft->variadic != 0, 0);
+}
+
+// ---- Instruction building ----
+
+static ZV vptr(LG *g, int k, long long n) {
+    return zv_make(k, zt_ptr(g->m), n);
+}
+
+static ZV vint(LG *g, int ty, long long n) {
+    return zv_int(g->m, ty, n);
+}
+
+// Pointer-sized integers carry offsets, sizes and pointer differences.
+static int pbits(LG *g) {
+    return g->m->ptr_size * 8;
+}
+
+static ZV vip(LG *g, long long n) {
+    return zv_int(g->m, zt_iptr(g->m), n);
+}
+
+static int new_block(LG *g) {
+    return ++g->f->nblocks;
+}
+
+static void emit_label(LG *g, int block) {
+    ZInst *in = zir_append(g->m, g->f, ZI_LABEL);
+    in->t1 = block;
+    g->cur_block = block;
+    g->terminated = 0;
+}
+
+static void ensure_block(LG *g) {
+    if (g->terminated) emit_label(g, new_block(g));
+}
+
+// Appends an instruction. Compute every operand before calling: building
+// another instruction may move the instruction array.
+static ZInst *emit_inst(LG *g, int op) {
+    ensure_block(g);
+    ZInst *in = zir_append(g->m, g->f, op);
+    if (zir_is_term(op)) g->terminated = 1;
+    return in;
+}
+
+static ZV set_dst(LG *g, ZInst *in, int ty) {
+    in->ty = ty;
+    in->dst = zir_new_temp(g->m, g->f, ty);
+    return zv_make(ZV_TMP, ty, in->dst);
+}
+
+static void br(LG *g, int block) {
+    ZInst *in = emit_inst(g, ZI_BR);
+    in->t1 = block;
+}
+
+static void condbr(LG *g, ZV bit, int t, int f) {
+    ZInst *in = emit_inst(g, ZI_CONDBR);
+    in->a = bit;
+    in->t1 = t;
+    in->t2 = f;
+}
+
+static void jump(LG *g, int block) {
+    if (!g->terminated) br(g, block);
+}
+
+static void start_block(LG *g, int block) {
+    if (!g->terminated) br(g, block);
+    emit_label(g, block);
+}
+
+static ZV zbin(LG *g, int op, int ty, ZV a, ZV b) {
+    ZInst *in = emit_inst(g, ZI_BIN);
+    in->sub = op;
+    in->a = a;
+    in->b = b;
+    return set_dst(g, in, ty);
+}
+
+static ZV zcmp(LG *g, int pred, ZV a, ZV b) {
+    ZInst *in = emit_inst(g, ZI_CMP);
+    in->sub = pred;
+    in->a = a;
+    in->b = b;
+    return set_dst(g, in, zt_int(g->m, 1));
+}
+
+static ZV zcast(LG *g, int kind, int to, ZV a) {
+    ZMod *m = g->m;
+    if (a.k == ZV_INT && m->types[to].kind == ZT_INT) {
+        int from_bits = m->types[a.ty].bits;
+        long long v = a.n;
+        if (kind == ZK_ZEXT && from_bits < 64) v = (long long)((unsigned long long)v & ((1ULL << from_bits) - 1));
+        if (kind == ZK_TRUNC || kind == ZK_ZEXT || kind == ZK_SEXT) return vint(g, to, v);
+    }
+    ZInst *in = emit_inst(g, ZI_CAST);
+    in->sub = kind;
+    in->a = a;
+    return set_dst(g, in, to);
+}
+
+static ZV zload(LG *g, int ty, ZV p, long long align, int vol) {
+    ZInst *in = emit_inst(g, ZI_LOAD);
+    in->a = p;
+    in->imm = align;
+    in->vol = vol;
+    return set_dst(g, in, ty);
+}
+
+static void zstore(LG *g, int ty, ZV p, ZV v, long long align, int vol) {
+    ZInst *in = emit_inst(g, ZI_STORE);
+    in->ty = ty;
+    in->a = p;
+    in->b = v;
+    in->imm = align;
+    in->vol = vol;
+}
+
+static ZV ptr_offset(LG *g, ZV p, ZV idx, long long scale) {
+    ZInst *in = emit_inst(g, ZI_PTRADD);
+    in->a = p;
+    in->b = idx;
+    in->imm = scale;
+    return set_dst(g, in, zt_ptr(g->m));
+}
+
+static ZV gep_bytes(LG *g, ZV base, long long off) {
+    if (off == 0) return base;
+    return ptr_offset(g, base, vip(g, off), 1);
+}
+
+static void emit_memcpy(LG *g, ZV dst, ZV src, long long size, long long align) {
+    if (size <= 0) return;
+    ZInst *in = emit_inst(g, ZI_MEMCPY);
+    in->a = dst;
+    in->b = src;
+    in->imm = size;
+    in->imm2 = align;
+}
+
+static void emit_memset(LG *g, ZV dst, long long size, long long align) {
+    if (size <= 0) return;
+    ZV zero = vint(g, zt_int(g->m, 8), 0);
+    ZInst *in = emit_inst(g, ZI_MEMSET);
+    in->a = dst;
+    in->b = zero;
+    in->imm = size;
+    in->imm2 = align;
+}
+
+static ZV new_alloca_bytes(LG *g, long long size, long long align) {
+    return vptr(g, ZV_ALLOCA, zir_new_alloca(g->m, g->f, size, align));
+}
+
+static ZV new_alloca(LG *g, Type *t) {
+    return new_alloca_bytes(g, tsize(g, t), talign(g, t));
+}
+
+// ---- Values ----
+
+static LV lv(ZV v, Type *t) {
+    LV out;
+    out.v = v;
+    out.t = t;
+    return out;
+}
+
+static LV lnone(Type *t) {
+    return lv(zv_none(), t);
+}
+
+static LA la(LG *g, ZV p, Type *t) {
+    LA out;
+    out.p = p;
+    out.t = t;
+    out.align = talign(g, t);
+    out.bit_off = 0;
+    out.bit_width = 0;
+    out.is_bf = 0;
+    return out;
+}
+
+static ZV float_const(LG *g, double d, Type *t) {
+    int ty = zty(g, t);
+    if (g->m->types[ty].bits == 32) d = (double)(float)d;
+    return zv_flt(ty, d);
+}
+
+static ZV zero_value(LG *g, Type *t) {
+    int cat = tcat(g, t);
+    if (cat == LCAT_FLOAT) return float_const(g, 0.0, t);
+    if (cat == LCAT_INT || cat == LCAT_BOOL) return vint(g, zty(g, t), 0);
+    return vptr(g, ZV_NULL, 0);
+}
+
+static void fp80_bits(double d, unsigned long long *mant, unsigned int *se) {
+    unsigned long long bits;
+    c::memcpy(&bits, &d, 8);
+    unsigned int sign = (unsigned int)(bits >> 63);
+    int exp = (int)((bits >> 52) & 0x7FF);
+    unsigned long long frac = bits & 0xFFFFFFFFFFFFFULL;
+    if (exp == 0 && frac == 0) {
+        *mant = 0;
+        *se = sign << 15;
+        return;
+    }
+    if (exp == 0x7FF) {
+        *mant = (1ULL << 63) | (frac << 11);
+        *se = (sign << 15) | 0x7FFF;
+        return;
+    }
+    if (exp == 0) {
+        exp = 1;
+        while (!(frac & (1ULL << 52))) {
+            frac <<= 1;
+            exp--;
+        }
+        frac &= 0xFFFFFFFFFFFFFULL;
+    }
+    *mant = (1ULL << 63) | (frac << 11);
+    *se = (sign << 15) | (unsigned int)(exp - 1023 + 16383);
+}
+
+// IEEE binary128 encoding of a double (exact: every double is representable).
+static void fp128_bits(double d, unsigned long long *lo, unsigned long long *hi) {
+    unsigned long long bits;
+    c::memcpy(&bits, &d, 8);
+    unsigned long long sign = bits >> 63;
+    int exp = (int)((bits >> 52) & 0x7FF);
+    unsigned long long frac = bits & 0xFFFFFFFFFFFFFULL;
+    unsigned long long e15 = 0;
+    if (exp == 0 && frac == 0) {
+        e15 = 0;
+    } else if (exp == 0x7FF) {
+        e15 = 0x7FFF;
+    } else {
+        if (exp == 0) {
+            exp = 1;
+            while (!(frac & (1ULL << 52))) {
+                frac <<= 1;
+                exp--;
+            }
+            frac &= 0xFFFFFFFFFFFFFULL;
+        }
+        e15 = (unsigned long long)(exp - 1023 + 16383);
+    }
+    *lo = frac << 60;
+    *hi = (sign << 63) | (e15 << 48) | (frac >> 4);
+}
+
+// ---- Conversions ----
+
+static ZV int_resize(LG *g, ZV v, long long from_bits, long long to_bits, int is_signed) {
+    if (from_bits == to_bits) return v;
+    int to = zt_int(g->m, (int)to_bits);
+    if (to_bits < from_bits) return zcast(g, ZK_TRUNC, to, v);
+    return zcast(g, is_signed ? ZK_SEXT : ZK_ZEXT, to, v);
+}
+
+static ZV to_i1(LG *g, LV v) {
+    int cat = tcat(g, v.t);
+    if (cat == LCAT_FLOAT) return zcmp(g, ZC_UNE, v.v, float_const(g, 0.0, v.t));
+    if (cat == LCAT_PTR || cat == LCAT_FUNC || cat == LCAT_AGG) return zcmp(g, ZC_NE, v.v, vptr(g, ZV_NULL, 0));
+    return zcmp(g, ZC_NE, v.v, vint(g, v.v.ty, 0));
+}
+
+static ZV convert(LG *g, ZV v, Type *from, Type *to) {
+    int fc = tcat(g, from);
+    int tc = tcat(g, to);
+    if (tc == LCAT_VOID || tc == LCAT_AGG) return v;
+    if (v.k == ZV_NONE) return zero_value(g, to);
+    if (tc == LCAT_BOOL) {
+        if (fc == LCAT_BOOL) return v;
+        return zcast(g, ZK_ZEXT, zt_int(g->m, 8), to_i1(g, lv(v, from)));
+    }
+    if (fc == LCAT_BOOL) fc = LCAT_INT;
+    if (fc == LCAT_INT && tc == LCAT_INT) {
+        long long fb = v.ty >= 0 ? g->m->types[v.ty].bits : tbits(g, from);
+        return int_resize(g, v, fb, tbits(g, to), tsigned(g, from));
+    }
+    if (fc == LCAT_INT && tc == LCAT_FLOAT) return zcast(g, tsigned(g, from) ? ZK_SITOFP : ZK_UITOFP, zty(g, to), v);
+    if (fc == LCAT_FLOAT && tc == LCAT_INT) return zcast(g, tsigned(g, to) ? ZK_FPTOSI : ZK_FPTOUI, zty(g, to), v);
+    if (fc == LCAT_FLOAT && tc == LCAT_FLOAT) {
+        int ft = zty(g, from);
+        int tt = zty(g, to);
+        if (ft == tt) return v;
+        int fb = g->m->types[ft].bits;
+        int tb = g->m->types[tt].bits;
+        return zcast(g, fb < tb ? ZK_FPEXT : ZK_FPTRUNC, tt, v);
+    }
+    if ((fc == LCAT_PTR || fc == LCAT_FUNC || fc == LCAT_AGG) && tc == LCAT_PTR) return v;
+    if (fc == LCAT_INT && tc == LCAT_PTR) {
+        if (v.k == ZV_INT && v.n == 0) return vptr(g, ZV_NULL, 0);
+        ZV wide = int_resize(g, v, tbits(g, from), pbits(g), tsigned(g, from));
+        return zcast(g, ZK_INTTOPTR, zt_ptr(g->m), wide);
+    }
+    if ((fc == LCAT_PTR || fc == LCAT_FUNC) && tc == LCAT_INT) {
+        ZV wide = zcast(g, ZK_PTRTOINT, zt_iptr(g->m), v);
+        return int_resize(g, wide, pbits(g), tbits(g, to), 0);
+    }
+    return v;
+}
+
+static ZV to_ip(LG *g, LV v) {
+    if (tcat(g, v.t) == LCAT_BOOL) return int_resize(g, v.v, 8, pbits(g), 0);
+    return int_resize(g, v.v, tbits(g, v.t), pbits(g), tsigned(g, v.t));
+}
+
+static ZV bool_to(LG *g, ZV bit, Type *t) {
+    return zcast(g, ZK_ZEXT, zty(g, t), bit);
+}
+
+// ---- Memory ----
+
+static int pow2_bytes(long long n) {
+    return n == 1 || n == 2 || n == 4 || n == 8 || n == 16;
+}
+
+static long long container_bits(long long nbytes) {
+    long long bits = 8;
+    while (bits < nbytes * 8) bits *= 2;
+    return bits;
+}
+
+static ZV load_bits(LG *g, ZV p, long long nbytes, int vol) {
+    long long w = container_bits(nbytes);
+    int wty = zt_int(g->m, (int)w);
+    if (pow2_bytes(nbytes)) return zload(g, wty, p, 1, vol);
+    int i8 = zt_int(g->m, 8);
+    ZV acc = vint(g, wty, 0);
+    for (long long i = 0; i < nbytes; i++) {
+        ZV byte = zload(g, i8, gep_bytes(g, p, i), 1, vol);
+        ZV wide = zcast(g, ZK_ZEXT, wty, byte);
+        if (i) wide = zbin(g, ZB_SHL, wty, wide, vint(g, wty, i * 8));
+        acc = i ? zbin(g, ZB_OR, wty, acc, wide) : wide;
+    }
+    return acc;
+}
+
+static void store_bits(LG *g, ZV p, ZV v, long long nbytes, int vol) {
+    long long w = container_bits(nbytes);
+    int wty = zt_int(g->m, (int)w);
+    if (pow2_bytes(nbytes)) {
+        zstore(g, wty, p, v, 1, vol);
+        return;
+    }
+    int i8 = zt_int(g->m, 8);
+    for (long long i = 0; i < nbytes; i++) {
+        ZV part = i ? zbin(g, ZB_LSHR, wty, v, vint(g, wty, i * 8)) : v;
+        ZV byte = zcast(g, ZK_TRUNC, i8, part);
+        zstore(g, i8, gep_bytes(g, p, i), byte, 1, vol);
+    }
+}
+
+static LV load(LG *g, LA a) {
+    int cat = tcat(g, a.t);
+    if (cat == LCAT_AGG || cat == LCAT_FUNC) return lv(a.p, a.t);
+    if (cat == LCAT_VOID) return lnone(a.t);
+    int vol = is_volatile(a.t);
+    if (a.is_bf) {
+        long long nbytes = (a.bit_off + a.bit_width + 7) / 8;
+        long long w = container_bits(nbytes);
+        int wty = zt_int(g->m, (int)w);
+        long long fb = cat == LCAT_BOOL ? 8 : tbits(g, a.t);
+        int sgn = tsigned(g, a.t);
+        ZV raw = load_bits(g, a.p, nbytes, vol);
+        ZV up = zbin(g, ZB_SHL, wty, raw, vint(g, wty, w - a.bit_off - a.bit_width));
+        ZV down = zbin(g, sgn ? ZB_ASHR : ZB_LSHR, wty, up, vint(g, wty, w - a.bit_width));
+        return lv(int_resize(g, down, w, fb, sgn), a.t);
+    }
+    return lv(zload(g, zty(g, a.t), a.p, a.align, vol), a.t);
+}
+
+static void store(LG *g, LA a, ZV v) {
+    int cat = tcat(g, a.t);
+    if (cat == LCAT_AGG) {
+        long long al = talign(g, a.t);
+        emit_memcpy(g, a.p, v, tsize(g, a.t), a.align < al ? a.align : al);
+        return;
+    }
+    if (cat == LCAT_VOID || cat == LCAT_FUNC) return;
+    int vol = is_volatile(a.t);
+    if (a.is_bf) {
+        long long nbytes = (a.bit_off + a.bit_width + 7) / 8;
+        long long w = container_bits(nbytes);
+        int wty = zt_int(g->m, (int)w);
+        long long fb = cat == LCAT_BOOL ? 8 : tbits(g, a.t);
+        ZV wide = int_resize(g, v, fb, w, 0);
+        ZV low = zbin(g, ZB_LSHR, wty, vint(g, wty, -1), vint(g, wty, w - a.bit_width));
+        ZV masked = zbin(g, ZB_AND, wty, wide, low);
+        ZV shifted = zbin(g, ZB_SHL, wty, masked, vint(g, wty, a.bit_off));
+        ZV hole = zbin(g, ZB_SHL, wty, low, vint(g, wty, a.bit_off));
+        ZV keep = zbin(g, ZB_XOR, wty, hole, vint(g, wty, -1));
+        ZV old = load_bits(g, a.p, nbytes, vol);
+        ZV cleared = zbin(g, ZB_AND, wty, old, keep);
+        ZV merged = zbin(g, ZB_OR, wty, cleared, shifted);
+        store_bits(g, a.p, merged, nbytes, vol);
+        return;
+    }
+    zstore(g, zty(g, a.t), a.p, v, a.align, vol);
+}
+
+// ---- Symbols ----
+
+// A symbol name for an internal object that cannot collide with program names.
+static int internal_sym(LG *g, const char *kind, const char *hint) {
+    StrBuf name; name.init();
+    zir_buf_fmt(&name, "__z%s%d", kind, g->static_count++);
+    if (hint && *hint) {
+        name.push_char('_');
+        for (const char *p = hint; *p; p++) {
+            char ch = *p;
+            int ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
+            name.push_char(ok ? ch : '_');
+        }
+    }
+    int idx = zir_sym_get(g->m, name.as_str(), 0);
+    name.drop();
+    return idx;
+}
+
+static void gi_write(LG *g, int sym, long long off, unsigned long long v, long long n) {
+    ZSym *s = &g->m->syms[sym];
+    for (long long i = 0; i < n && off + i < s->size; i++) s->bytes[off + i] = (unsigned char)(v >> (8 * i));
+}
+
+static long long string_bytes(LG *g, Expr *e) {
+    long long w = e->char_width ? e->char_width : 1;
+    return (e->slen + 1) * w;
+}
+
+static ZV string_global(LG *g, Expr *e) {
+    long long w = e->char_width ? e->char_width : 1;
+    long long size = tsize(g, e->ty);
+    long long have = string_bytes(g, e);
+    if (size < have) size = have;
+    int sym = internal_sym(g, "str", null);
+    ZSym *s = &g->m->syms[sym];
+    s->linkage = ZL_PRIVATE;
+    s->is_const = 1;
+    s->referenced = 1;
+    zir_var_init(g->m, sym, size, w);
+    if (e->str && e->slen > 0) c::memcpy(g->m->syms[sym].bytes, e->str, (size_t)(e->slen * w));
+    zir_sym_define(g->m, sym);
+    return vptr(g, ZV_GLOBAL, sym);
+}
+
+// The ZIR symbol of a global variable or function.
+static int global_sym(LG *g, Sym *s) {
+    if (s->zsym >= 0 && s->zsym < g->m->nsyms && c::strcmp(g->m->syms[s->zsym].name, s->link) == 0) {
+        g->m->syms[s->zsym].referenced = 1;
+        return s->zsym;
+    }
+    int is_func = s->kind == SY_FUNC;
+    const char *link = s->link ? s->link : s->name;
+    int idx = zir_sym_get(g->m, link, is_func);
+    s->zsym = idx;
+    ZSym *zs = &g->m->syms[idx];
+    zs->referenced = 1;
+    if (is_func) {
+        if (zs->sig < 0) {
+            int sig = fn_sig(g, s->ty);
+            g->m->syms[idx].sig = sig;
+        }
+    } else if (!zs->defined) {
+        zs->tls = (s->storage & SC_THREAD) != 0;
+        long long al = talign(g, s->ty);
+        g->m->syms[idx].align = al;
+    }
+    return idx;
+}
+
+// ---- Expressions ----
+
+static LV gen_val(LG *g, Expr *e);
+static LA gen_addr(LG *g, Expr *e);
+static void gen_stmt(LG *g, Stmt *s);
+static void run_defers(LG *g, int base);
+static void gen_scoped(LG *g, Stmt *s);
+static void close_scope(LG *g, int base);
+static void init_local(LG *g, ZV base, Type *t, Expr *init);
+static int anon_global(LG *g, Expr *e);
+static int type_info(LG *g, Type *t, int deep);
+
+static long long elem_size(LG *g, Type *ptr) {
+    Type *el = ty_elem(ptr);
+    int k = ty_kind(el);
+    if (k == TY_VOID || k == TY_FUNC) return 1;
+    long long es = tsize(g, el);
+    return es < 1 ? 1 : es;
+}
+
+// ---- Variable length arrays ----
+//
+// Each VLA bound is evaluated once, where its type is declared, into an i64
+// stack slot; sizes and strides of variably modified types load from there.
+
+static ZV vla_count(LG *g, Type *u, int fresh) {
+    char key[32];
+    c::snprintf(key, sizeof(key), "%p", u->vla);
+    int i64 = zt_iptr(g->m);
+    void *found = smap_get(&g->vlas, key);
+    int slot;
+    if (found) {
+        slot = (int)((long)found - 1);
+    } else {
+        slot = zir_new_alloca(g->m, g->f, 8, 8);
+        smap_put(&g->vlas, fa_str(g->a, key), (void *)(long)(slot + 1));
+        fresh = 1;
+    }
+    ZV p = vptr(g, ZV_ALLOCA, slot);
+    if (fresh) {
+        LV n = gen_val(g, (Expr *)u->vla);
+        ZV v = to_ip(g, n);
+        zstore(g, i64, p, v, 8, 0);
+        return v;
+    }
+    return zload(g, i64, p, 8, 0);
+}
+
+// Byte size of `t` as a runtime i64.
+static ZV vla_size(LG *g, Type *t) {
+    Type *u = ty_unq(t);
+    if (!ty_is_vm(u)) return vip(g, tsize(g, t));
+    ZV es = vla_size(g, u->base);
+    ZV n = u->vla ? vla_count(g, u, 0) : vip(g, u->count);
+    return zbin(g, ZB_MUL, zt_iptr(g->m), n, es);
+}
+
+// Evaluates the array bounds in a declared type (through pointers too).
+// Bounds behind a typedef name were evaluated at the typedef.
+static void vla_eval(LG *g, Type *t) {
+    while (t && !g->error) {
+        if (t->kind == TY_ARRAY) {
+            if (t->vla) vla_count(g, t, 1);
+        } else if (t->kind != TY_PTR) {
+            break;
+        }
+        t = t->base;
+    }
+}
+
+static int is_vla_object(Type *t) {
+    return ty_kind(t) == TY_ARRAY && ty_is_vm(t);
+}
+
+// `p + idx` elements, where p points at `ptr`'s element type.
+static ZV ptr_index(LG *g, ZV p, ZV idx, Type *ptr) {
+    Type *el = ty_elem(ptr);
+    if (ty_is_vm(el)) {
+        ZV off = zbin(g, ZB_MUL, zt_iptr(g->m), idx, vla_size(g, el));
+        return ptr_offset(g, p, off, 1);
+    }
+    return ptr_offset(g, p, idx, elem_size(g, ptr));
+}
+
+static ZV local_slot(LG *g, Sym *s) {
+    if (s->slot <= -2) return vptr(g, ZV_PARAM, (long long)(-2 - s->slot));
+    if (is_vla_object(s->ty)) {
+        // The slot holds the address of the stack block.
+        if (s->slot < 0) {
+            lg_error(g, g->loc, "variable length array `%s` is used before its declaration", s->name);
+            return vptr(g, ZV_NULL, 0);
+        }
+        return zload(g, zt_ptr(g->m), vptr(g, ZV_ALLOCA, s->slot), 8, 0);
+    }
+    if (s->slot < 0) {
+        long long al = talign(g, s->ty);
+        if (s->decl && s->decl->attr_aligned > al) al = s->decl->attr_aligned;
+        s->slot = zir_new_alloca(g->m, g->f, tsize(g, s->ty), al);
+    }
+    return vptr(g, ZV_ALLOCA, s->slot);
+}
+
+static LA member_addr(LG *g, Expr *e) {
+    Type *bt = e->arrow ? ty_elem(e->a->ty) : e->a->ty;
+    long long ra = talign(g, bt);   // lays the record out, so f->off is valid
+    LV base = gen_val(g, e->a);
+    Field *f = e->field;
+    LA a = la(g, gep_bytes(g, base.v, f->off), e->ty);
+    long long align = a.align;
+    if (ra < align) align = ra;
+    while (align > 1 && f->off % align) align /= 2;
+    a.align = align;
+    if (f->bit_width > 0) {
+        a.is_bf = 1;
+        a.bit_off = f->bit_off;
+        a.bit_width = f->bit_width;
+    }
+    return a;
+}
+
+static LA gen_addr(LG *g, Expr *e) {
+    switch (e->kind) {
+    case E_NAME: {
+        Sym *s = e->sym;
+        if (!s) break;
+        if (s->kind == SY_LOCAL || s->kind == SY_PARAM) return la(g, local_slot(g, s), e->ty);
+        if (s->kind == SY_VAR || s->kind == SY_FUNC) {
+            LA a = la(g, vptr(g, ZV_GLOBAL, global_sym(g, s)), e->ty);
+            if (s->decl && s->decl->attr_aligned > a.align) a.align = s->decl->attr_aligned;
+            return a;
+        }
+        break;
+    }
+    case E_UNARY:
+        if (e->op == OP_DEREF) {
+            LV p = gen_val(g, e->a);
+            return la(g, p.v, e->ty);
+        }
+        break;
+    case E_INDEX: {
+        LV p = gen_val(g, e->a);
+        LV i = gen_val(g, e->b);
+        ZV idx = to_ip(g, i);
+        return la(g, ptr_index(g, p.v, idx, e->a->ty), e->ty);
+    }
+    case E_MEMBER:
+        return member_addr(g, e);
+    case E_STRING:
+        return la(g, string_global(g, e), e->ty);
+    case E_COMPOUND: {
+        if (e->extra == (void *)1) return la(g, vptr(g, ZV_GLOBAL, anon_global(g, e)), e->ty);
+        ZV slot = new_alloca(g, e->ty);
+        init_local(g, slot, e->ty, e->a);
+        return la(g, slot, e->ty);
+    }
+    case E_TEMP: {
+        LV v = gen_val(g, e->a);
+        ZV slot = new_alloca(g, e->ty);
+        if (tcat(g, e->ty) == LCAT_AGG) emit_memcpy(g, slot, v.v, tsize(g, e->ty), talign(g, e->ty));
+        else zstore(g, zty(g, e->ty), slot, convert(g, v.v, v.t, e->ty), talign(g, e->ty), 0);
+        return la(g, slot, e->ty);
+    }
+    }
+    if (tcat(g, e->ty) == LCAT_AGG) {
+        LV v = gen_val(g, e);
+        return la(g, v.v, e->ty);
+    }
+    lg_error(g, e->loc, "expression is not addressable");
+    return la(g, vptr(g, ZV_NULL, 0), e->ty);
+}
+
+static int cmp_pred(int op, int is_float, int is_signed) {
+    if (is_float) {
+        switch (op) {
+        case OP_EQ: return ZC_OEQ;
+        case OP_NE: return ZC_UNE;
+        case OP_LT: return ZC_OLT;
+        case OP_LE: return ZC_OLE;
+        case OP_GT: return ZC_OGT;
+        }
+        return ZC_OGE;
+    }
+    switch (op) {
+    case OP_EQ: return ZC_EQ;
+    case OP_NE: return ZC_NE;
+    case OP_LT: return is_signed ? ZC_SLT : ZC_ULT;
+    case OP_LE: return is_signed ? ZC_SLE : ZC_ULE;
+    case OP_GT: return is_signed ? ZC_SGT : ZC_UGT;
+    }
+    return is_signed ? ZC_SGE : ZC_UGE;
+}
+
+static ZV arith(LG *g, int op, Type *t, ZV a, ZV b) {
+    int ty = zty(g, t);
+    int fl = tcat(g, t) == LCAT_FLOAT;
+    int sg = tsigned(g, t);
+    int zop = ZB_ADD;
+    switch (op) {
+    case OP_ADD: zop = fl ? ZB_FADD : ZB_ADD; break;
+    case OP_SUB: zop = fl ? ZB_FSUB : ZB_SUB; break;
+    case OP_MUL: zop = fl ? ZB_FMUL : ZB_MUL; break;
+    case OP_DIV: zop = fl ? ZB_FDIV : sg ? ZB_SDIV : ZB_UDIV; break;
+    case OP_MOD: zop = sg ? ZB_SREM : ZB_UREM; break;
+    case OP_AND: zop = ZB_AND; break;
+    case OP_OR: zop = ZB_OR; break;
+    case OP_XOR: zop = ZB_XOR; break;
+    case OP_SHL: zop = ZB_SHL; break;
+    case OP_SHR: zop = sg ? ZB_ASHR : ZB_LSHR; break;
+    }
+    return zbin(g, zop, ty, a, b);
+}
+
+static ZV pointer_add(LG *g, ZV p, Type *pt, LV idx, int neg) {
+    ZV i = to_ip(g, idx);
+    if (neg) i = zbin(g, ZB_SUB, zt_iptr(g->m), vip(g, 0), i);
+    return ptr_index(g, p, i, pt);
+}
+
+// Shift: the count is resized to the width of the shifted value.
+static ZV shift(LG *g, int op, Type *t, ZV a, LV cnt) {
+    ZV c0 = cnt.v;
+    long long cb = tcat(g, cnt.t) == LCAT_BOOL ? 8 : tbits(g, cnt.t);
+    c0 = int_resize(g, c0, cb, tbits(g, t), 0);
+    return arith(g, op, t, a, c0);
+}
+
+static int is_cmp(int op) {
+    return op >= OP_EQ && op <= OP_GE;
+}
+
+static LV gen_binary(LG *g, Expr *e) {
+    Type *at = e->a->ty;
+    Type *bt = e->b->ty;
+    int ap = tcat(g, at) == LCAT_PTR;
+    int bp = tcat(g, bt) == LCAT_PTR;
+    if (is_cmp(e->op)) {
+        LV a = gen_val(g, e->a);
+        LV b = gen_val(g, e->b);
+        ZV bit;
+        if (ap || bp) {
+            ZV x = ap ? a.v : convert(g, a.v, at, bt);
+            ZV y = bp ? b.v : convert(g, b.v, bt, at);
+            bit = zcmp(g, cmp_pred(e->op, 0, 0), x, y);
+        } else {
+            int fl = tcat(g, at) == LCAT_FLOAT;
+            bit = zcmp(g, cmp_pred(e->op, fl, tsigned(g, at)), a.v, b.v);
+        }
+        return lv(bool_to(g, bit, e->ty), e->ty);
+    }
+    if (ap && bp && e->op == OP_SUB) {
+        LV a = gen_val(g, e->a);
+        LV b = gen_val(g, e->b);
+        int i64 = zt_iptr(g->m);
+        ZV x = zcast(g, ZK_PTRTOINT, i64, a.v);
+        ZV y = zcast(g, ZK_PTRTOINT, i64, b.v);
+        ZV d = zbin(g, ZB_SUB, i64, x, y);
+        if (ty_is_vm(ty_elem(at))) {
+            d = zbin(g, ZB_SDIV, i64, d, vla_size(g, ty_elem(at)));
+        } else {
+            long long es = elem_size(g, at);
+            if (es != 1) d = zbin(g, ZB_SDIV, i64, d, vip(g, es));
+        }
+        return lv(int_resize(g, d, pbits(g), tbits(g, e->ty), 1), e->ty);
+    }
+    if (ap || bp) {
+        LV a = gen_val(g, e->a);
+        LV b = gen_val(g, e->b);
+        if (ap) return lv(pointer_add(g, a.v, at, b, e->op == OP_SUB), e->ty);
+        return lv(pointer_add(g, b.v, bt, a, 0), e->ty);
+    }
+    LV a = gen_val(g, e->a);
+    LV b = gen_val(g, e->b);
+    if (e->op == OP_SHL || e->op == OP_SHR) {
+        ZV x = convert(g, a.v, at, e->ty);
+        return lv(shift(g, e->op, e->ty, x, b), e->ty);
+    }
+    ZV x = convert(g, a.v, at, e->ty);
+    ZV y = convert(g, b.v, bt, e->ty);
+    return lv(arith(g, e->op, e->ty, x, y), e->ty);
+}
+
+static LV gen_logical(LG *g, Expr *e) {
+    int i8 = zt_int(g->m, 8);
+    ZV slot = new_alloca_bytes(g, 1, 1);
+    int is_and = e->kind == E_LOGAND;
+    LV a = gen_val(g, e->a);
+    ZV abit = to_i1(g, a);
+    zstore(g, i8, slot, vint(g, i8, is_and ? 0 : 1), 1, 0);
+    int rhs = new_block(g);
+    int end = new_block(g);
+    if (is_and) condbr(g, abit, rhs, end);
+    else condbr(g, abit, end, rhs);
+    emit_label(g, rhs);
+    LV b = gen_val(g, e->b);
+    ZV bbit = to_i1(g, b);
+    zstore(g, i8, slot, zcast(g, ZK_ZEXT, i8, bbit), 1, 0);
+    start_block(g, end);
+    ZV r = zload(g, i8, slot, 1, 0);
+    ZV bit = zcast(g, ZK_TRUNC, zt_int(g->m, 1), r);
+    return lv(bool_to(g, bit, e->ty), e->ty);
+}
+
+static LV gen_assign(LG *g, Expr *e) {
+    Type *lt = e->a->ty;
+    if (e->op == 0) {
+        LV v = gen_val(g, e->b);
+        LA a = gen_addr(g, e->a);
+        ZV cv = convert(g, v.v, v.t, lt);
+        store(g, a, cv);
+        if (tcat(g, lt) == LCAT_AGG) return lv(a.p, e->ty);
+        if (a.is_bf) return lv(load(g, a).v, e->ty);
+        return lv(cv, e->ty);
+    }
+    LA a = gen_addr(g, e->a);
+    if (e->c) {
+        // overloaded `a op= b`: a = operator op(a, b)
+        ZV saved = g->oplhs;
+        g->oplhs = load(g, a).v;
+        LV r = gen_val(g, e->c);
+        g->oplhs = saved;
+        store(g, a, r.v);
+        if (tcat(g, lt) == LCAT_AGG) return lv(a.p, e->ty);
+        return lv(r.v, e->ty);
+    }
+    LV rhs = gen_val(g, e->b);
+    LV old = load(g, a);
+    ZV res;
+    if (tcat(g, lt) == LCAT_PTR) {
+        res = pointer_add(g, old.v, lt, rhs, e->op == OP_SUB);
+    } else {
+        Type *ot = e->opty ? e->opty : lt;
+        ZV x = convert(g, old.v, lt, ot);
+        ZV r;
+        if (e->op == OP_SHL || e->op == OP_SHR) r = shift(g, e->op, ot, x, rhs);
+        else r = arith(g, e->op, ot, x, convert(g, rhs.v, rhs.t, ot));
+        res = convert(g, r, ot, lt);
+    }
+    store(g, a, res);
+    if (a.is_bf) return lv(load(g, a).v, e->ty);
+    return lv(res, e->ty);
+}
+
+static LV gen_incdec(LG *g, Expr *e) {
+    LA a = gen_addr(g, e->a);
+    LV old = load(g, a);
+    Type *t = e->a->ty;
+    int inc = e->kind == E_PREINC || e->kind == E_POSTINC;
+    int cat = tcat(g, t);
+    ZV nv;
+    if (cat == LCAT_PTR) {
+        nv = ptr_index(g, old.v, vip(g, inc ? 1 : -1), t);
+    } else if (cat == LCAT_FLOAT) {
+        nv = zbin(g, inc ? ZB_FADD : ZB_FSUB, zty(g, t), old.v, float_const(g, 1.0, t));
+    } else if (cat == LCAT_BOOL) {
+        int i8 = zt_int(g->m, 8);
+        nv = inc ? vint(g, i8, 1) : zbin(g, ZB_XOR, i8, old.v, vint(g, i8, 1));
+    } else {
+        int ty = zty(g, t);
+        nv = zbin(g, inc ? ZB_ADD : ZB_SUB, ty, old.v, vint(g, ty, 1));
+    }
+    store(g, a, nv);
+    if (e->kind == E_POSTINC || e->kind == E_POSTDEC) return lv(old.v, e->ty);
+    if (a.is_bf) return lv(load(g, a).v, e->ty);
+    return lv(nv, e->ty);
+}
+
+static LV gen_unary(LG *g, Expr *e) {
+    switch (e->op) {
+    case OP_ADDR: {
+        LA a = gen_addr(g, e->a);
+        return lv(a.p, e->ty);
+    }
+    case OP_DEREF:
+        return load(g, gen_addr(g, e));
+    case OP_POS: {
+        LV v = gen_val(g, e->a);
+        return lv(convert(g, v.v, v.t, e->ty), e->ty);
+    }
+    case OP_NEG: {
+        LV v = gen_val(g, e->a);
+        ZV x = convert(g, v.v, v.t, e->ty);
+        if (tcat(g, e->ty) == LCAT_FLOAT) {
+            ZInst *in = emit_inst(g, ZI_FNEG);
+            in->a = x;
+            return lv(set_dst(g, in, zty(g, e->ty)), e->ty);
+        }
+        int ty = zty(g, e->ty);
+        return lv(zbin(g, ZB_SUB, ty, vint(g, ty, 0), x), e->ty);
+    }
+    case OP_BITNOT: {
+        LV v = gen_val(g, e->a);
+        ZV x = convert(g, v.v, v.t, e->ty);
+        int ty = zty(g, e->ty);
+        return lv(zbin(g, ZB_XOR, ty, x, vint(g, ty, -1)), e->ty);
+    }
+    case OP_NOT: {
+        LV v = gen_val(g, e->a);
+        ZV bit = to_i1(g, v);
+        int i1 = zt_int(g->m, 1);
+        ZV inv = zbin(g, ZB_XOR, i1, bit, vint(g, i1, 1));
+        return lv(bool_to(g, inv, e->ty), e->ty);
+    }
+    }
+    lg_error(g, e->loc, "unsupported unary operator");
+    return lnone(e->ty);
+}
+
+// Slot type for values merged across branches.
+static int merge_ty(LG *g, Type *t) {
+    int cat = tcat(g, t);
+    if (cat == LCAT_AGG || cat == LCAT_FUNC) return zt_ptr(g->m);
+    return zty(g, t);
+}
+
+static LV gen_cond(LG *g, Expr *e) {
+    Type *rt = e->ty;
+    int is_void = tcat(g, rt) == LCAT_VOID;
+    int sty = is_void ? -1 : merge_ty(g, rt);
+    ZV slot = zv_none();
+    if (!is_void) slot = new_alloca_bytes(g, 16, 16);
+    LV c0 = gen_val(g, e->a);
+    ZV bit = to_i1(g, c0);
+    int tb = new_block(g);
+    int fb = new_block(g);
+    int end = new_block(g);
+    condbr(g, bit, tb, fb);
+    emit_label(g, tb);
+    if (e->b) {
+        LV v = gen_val(g, e->b);
+        if (!is_void) zstore(g, sty, slot, convert(g, v.v, v.t, rt), 1, 0);
+    } else if (!is_void) {
+        zstore(g, sty, slot, convert(g, c0.v, c0.t, rt), 1, 0);
+    }
+    jump(g, end);
+    emit_label(g, fb);
+    LV w = gen_val(g, e->c);
+    if (!is_void) zstore(g, sty, slot, convert(g, w.v, w.t, rt), 1, 0);
+    start_block(g, end);
+    if (is_void) return lnone(rt);
+    return lv(zload(g, sty, slot, 1, 0), rt);
+}
+
+static ZInst *emit_call(LG *g, int sig, ZV callee, ZV *args, int *argty, int nargs) {
+    ZInst *in = emit_inst(g, ZI_CALL);
+    in->sig = sig;
+    in->a = callee;
+    in->nargs = nargs;
+    in->args = args;
+    in->argty = argty;
+    return in;
+}
+
+static LV gen_call(LG *g, Expr *e) {
+    Expr *callee = e->a;
+    Type *fnty = null;
+    ZV cv;
+    if (callee->kind == E_NAME && callee->sym && callee->sym->kind == SY_FUNC && callee->sym->is_c && e->args.n == 1 &&
+        callee->sym->link && c::strcmp(callee->sym->link, "alloca") == 0) {
+        // `alloca` is a compiler builtin, not a library function.
+        LV n = gen_val(g, (Expr *)e->args.v[0]);
+        ZV size = to_ip(g, n);
+        ZInst *in = emit_inst(g, ZI_DYNALLOCA);
+        in->a = size;
+        in->imm = 16;
+        return lv(set_dst(g, in, zt_ptr(g->m)), e->ty);
+    }
+    if (callee->kind == E_NAME && callee->sym && callee->sym->kind == SY_FUNC) {
+        fnty = ty_func_of(callee->sym->ty);
+        cv = vptr(g, ZV_GLOBAL, global_sym(g, callee->sym));
+    } else {
+        fnty = ty_func_of(callee->ty);
+        cv = gen_val(g, callee).v;
+    }
+    if (!fnty) {
+        lg_error(g, e->loc, "called object is not a function");
+        return lnone(e->ty);
+    }
+    int n = e->args.n;
+    ZV *vals = (ZV *)zir_alloc(g->m, (size_t)(n + 1) * sizeof(ZV));
+    int *tys = (int *)zir_alloc(g->m, (size_t)(n + 1) * sizeof(int));
+    int *exts = (int *)fa_alloc(g->a, (size_t)(n + 1) * sizeof(int));
+    int nfixed = fnty->noproto ? 0 : fnty->nparams;
+    for (int i = 0; i < n; i++) {
+        Expr *arg = (Expr *)e->args.v[i];
+        Type *at = i < nfixed ? fnty->params[i] : arg->ty;
+        LV v = gen_val(g, arg);
+        vals[i] = convert(g, v.v, v.t, at);
+        tys[i] = sig_type(g, at, &exts[i]);
+    }
+    int sig;
+    if (!fnty->noproto) {
+        sig = fn_sig(g, fnty);
+    } else {
+        int ret_ext;
+        int ret = sig_type(g, fnty->base, &ret_ext);
+        sig = zir_sig(g->m, ret, ret_ext, tys, exts, n, 0, 1);
+    }
+    Type *rt = fnty->base;
+    int rcat = tcat(g, rt);
+    if (rcat == LCAT_AGG) {
+        ZV dst = new_alloca(g, rt);
+        ZInst *in = emit_call(g, sig, cv, vals, tys, n);
+        in->ty = zt_void(g->m);
+        in->c = dst;
+        return lv(dst, e->ty);
+    }
+    ZInst *in = emit_call(g, sig, cv, vals, tys, n);
+    if (rcat == LCAT_VOID) {
+        in->ty = zt_void(g->m);
+        return lnone(e->ty);
+    }
+    return lv(set_dst(g, in, zty(g, rt)), e->ty);
+}
+
+// Address of a va_list operand. Array va_lists (SysV) and struct ones
+// (AAPCS64) are addressed objects; a va_list parameter arrives as a pointer
+// to its element; `char *` / `void *` va_lists need their address taken.
+static ZV va_list_addr(LG *g, Expr *x) {
+    while ((x->kind == E_CONV || x->kind == E_CAST) && ty_kind(x->ty) == ty_kind(x->a->ty)) x = x->a;
+    if (x->kind == E_DECAY) return gen_addr(g, x->a).p;
+    Type *u = ty_unq(x->ty);
+    if (u->kind == TY_PTR) {
+        Type *b = ty_unq(u->base);
+        int pk = b ? b->kind : TY_VOID;
+        if (pk != TY_CHAR && pk != TY_SCHAR && pk != TY_UCHAR && pk != TY_VOID) return gen_val(g, x).v;
+    }
+    if (u->kind == TY_ARRAY || u->kind == TY_RECORD || x->lvalue) return gen_addr(g, x).p;
+    return gen_val(g, x).v;
+}
+
+static int text_global(LG *g, const char *text);
+
+// `v.name()` on an enum class: a switch storing the variant's name (or null).
+static LV gen_enum_name(LG *g, Expr *e) {
+    LV v = gen_val(g, e->a);
+    EnumT *en = ty_unq(e->a->ty)->en;
+    ZV slot = new_alloca_bytes(g, 8, 8);
+    zstore(g, zt_ptr(g->m), slot, vptr(g, ZV_NULL, 0), 8, 0);
+    int n = en ? en->nitems : 0;
+    int end = new_block(g);
+    long long *vals = (long long *)zir_alloc(g->m, (size_t)(n + 1) * sizeof(long long));
+    int *blocks = (int *)zir_alloc(g->m, (size_t)(n + 1) * sizeof(int));
+    int bits = g->m->types[v.v.ty].bits;
+    int k = 0;
+    for (int i = 0; i < n; i++) {
+        long long x = zir_wrap(en->items[i].value, bits);
+        int dup = 0;
+        for (int j = 0; j < k; j++) if (vals[j] == x) dup = 1;
+        if (dup) continue;
+        vals[k] = x;
+        blocks[k] = new_block(g);
+        k++;
+    }
+    ZInst *in = emit_inst(g, ZI_SWITCH);
+    in->a = v.v;
+    in->t1 = end;
+    in->case_vals = vals;
+    in->case_blocks = blocks;
+    in->ncases = k;
+    g->terminated = 1;
+    k = 0;
+    for (int i = 0; i < n; i++) {
+        int dup = 0;
+        for (int j = 0; j < i; j++) if (en->items[j].value == en->items[i].value) dup = 1;
+        if (dup) continue;
+        emit_label(g, blocks[k]);
+        zstore(g, zt_ptr(g->m), slot, vptr(g, ZV_GLOBAL, text_global(g, en->items[i].name)), 8, 0);
+        jump(g, end);
+        k++;
+    }
+    start_block(g, end);
+    return lv(zload(g, zt_ptr(g->m), slot, 8, 0), e->ty);
+}
+
+// __atomic_* / __sync_*: one ZI_ATOMIC (AO_*/MO_* equal ZA_*/ZO_*).
+static LV gen_atomic(LG *g, Expr *e) {
+    AtomicInfo *ai = (AtomicInfo *)e->extra;
+    if (ai->aop == AO_FENCE) {
+        ZInst *in = emit_inst(g, ZI_ATOMIC);
+        in->sub = ZA_FENCE;
+        in->ty = zt_void(g->m);
+        in->imm = ai->order;
+        return lnone(e->ty);
+    }
+    Type *t = ty_unq(e->a->ty)->base;
+    int ty = zty(g, t);
+    long long al = talign(g, t);
+    ZV p = gen_val(g, e->a).v;
+    ZV v = zv_make(ZV_NONE, -1, 0);
+    ZV d = zv_make(ZV_NONE, -1, 0);
+    ZV ep = zv_make(ZV_NONE, -1, 0);
+    if (ai->form == AF_CAS_PTR) {
+        ep = gen_val(g, e->b).v;
+        v = zload(g, ty, ep, al, 0);
+    } else if (e->b) {
+        v = gen_val(g, e->b).v;
+    }
+    if (e->c) d = gen_val(g, e->c).v;
+    if (g->error) return lnone(e->ty);
+    ZInst *in = emit_inst(g, ZI_ATOMIC);
+    in->sub = ai->aop;
+    in->ty = ty;
+    in->a = p;
+    in->b = v;
+    in->c = d;
+    in->imm = ai->order;
+    in->imm2 = ai->fail | (ai->weak << 8);
+    if (ai->aop == AO_STORE) return lnone(e->ty);
+    ZV old = set_dst(g, in, ty);
+    int i8 = zt_int(g->m, 8);
+    if (ai->form == AF_TEST_SET) return lv(zcast(g, ZK_ZEXT, i8, zcmp(g, ZC_NE, old, vint(g, ty, 0))), e->ty);
+    if (ai->form == AF_CAS_BOOL || ai->form == AF_CAS_PTR) {
+        ZV ok = zcmp(g, ZC_EQ, old, v);
+        // On failure the expected value becomes the current one; on success it already is.
+        if (ai->form == AF_CAS_PTR) zstore(g, ty, ep, old, al, 0);
+        return lv(zcast(g, ZK_ZEXT, i8, ok), e->ty);
+    }
+    if (!ai->post) return lv(old, e->ty);
+    static const int bins[] = {ZB_ADD, ZB_SUB, ZB_AND, ZB_OR, ZB_XOR, ZB_AND};
+    ZV r = zbin(g, bins[ai->aop - AO_ADD], ty, old, v);
+    if (ai->aop == AO_NAND) r = zbin(g, ZB_XOR, ty, r, vint(g, ty, -1));
+    return lv(r, e->ty);
+}
+
+static LV gen_builtin(LG *g, Expr *e) {
+    switch (e->op) {
+    case BI_ENUM_NAME: return gen_enum_name(g, e);
+    case BI_VLA_SIZEOF:
+        return lv(int_resize(g, vla_size(g, e->opty), pbits(g), tbits(g, e->ty), 0), e->ty);
+    case BI_VA_START: {
+        ZV ap = va_list_addr(g, e->a);
+        ZInst *in = emit_inst(g, ZI_VASTART);
+        in->a = ap;
+        return lnone(e->ty);
+    }
+    case BI_VA_END: {
+        ZV ap = va_list_addr(g, e->a);
+        ZInst *in = emit_inst(g, ZI_VAEND);
+        in->a = ap;
+        return lnone(e->ty);
+    }
+    case BI_VA_COPY: {
+        ZV dst = va_list_addr(g, e->a);
+        ZV src = va_list_addr(g, e->b);
+        ZInst *in = emit_inst(g, ZI_VACOPY);
+        in->a = dst;
+        in->b = src;
+        return lnone(e->ty);
+    }
+    case BI_VA_ARG: {
+        int cat = tcat(g, e->ty);
+        if (cat == LCAT_AGG || ty_kind(e->ty) == TY_LDOUBLE) {
+            lg_error(g, e->loc, "va_arg of this type is not supported");
+            return lv(zero_value(g, e->ty), e->ty);
+        }
+        ZV list = va_list_addr(g, e->a);
+        ZInst *in = emit_inst(g, ZI_VAARG);
+        in->a = list;
+        return lv(set_dst(g, in, zty(g, e->ty)), e->ty);
+    }
+    case BI_UNREACHABLE:
+        emit_inst(g, ZI_UNREACHABLE);
+        return lnone(e->ty);
+    case BI_TRAP: {
+        ZInst *in = emit_inst(g, ZI_INTRIN);
+        in->sub = ZN_TRAP;
+        in->ty = zt_void(g->m);
+        emit_inst(g, ZI_UNREACHABLE);
+        return lnone(e->ty);
+    }
+    case BI_ASSUME:
+        if (e->a) gen_val(g, e->a);
+        return lnone(e->ty);
+    case BI_EXPECT: {
+        LV v = gen_val(g, e->a);
+        if (e->b) gen_val(g, e->b);
+        return lv(convert(g, v.v, v.t, e->ty), e->ty);
+    }
+    case BI_ALLOCA: {
+        LV n = gen_val(g, e->a);
+        ZV size = to_ip(g, n);
+        ZInst *in = emit_inst(g, ZI_DYNALLOCA);
+        in->a = size;
+        in->imm = 16;
+        return lv(set_dst(g, in, zt_ptr(g->m)), e->ty);
+    }
+    case BI_BSWAP:
+    case BI_CLZ:
+    case BI_CTZ:
+    case BI_POPCOUNT: {
+        LV v = gen_val(g, e->a);
+        int op = e->op == BI_BSWAP ? ZN_BSWAP : e->op == BI_CLZ ? ZN_CTLZ : e->op == BI_CTZ ? ZN_CTTZ : ZN_CTPOP;
+        int ty = zty(g, v.t);
+        if (op == ZN_BSWAP && g->m->types[ty].bits == 8) return lv(convert(g, v.v, v.t, e->ty), e->ty);
+        ZInst *in = emit_inst(g, ZI_INTRIN);
+        in->sub = op;
+        in->a = v.v;
+        ZV r = set_dst(g, in, ty);
+        return lv(int_resize(g, r, tbits(g, v.t), tbits(g, e->ty), 0), e->ty);
+    }
+    case BI_ATOMIC:
+        return gen_atomic(g, e);
+    }
+    lg_unsupported(g, e->loc, "this builtin");
+    return lnone(e->ty);
+}
+
+// A z::reflect::Args {items, count} over per-call copies of the arguments.
+// Layouts must match zstd/src/reflect.z and docs/abi.md.
+static LV gen_pack(LG *g, Expr *e) {
+    Type *t = e->ty;
+    if (tcat(g, t) != LCAT_AGG || tsize(g, t) != 2 * g->m->ptr_size) {
+        lg_error(g, e->loc, "typed variadic packs need z::reflect::Args (a {items, count} record)");
+        return lnone(t);
+    }
+    int n = e->args.n;
+    long long ps = g->m->ptr_size;
+    ZV items = n ? new_alloca_bytes(g, (long long)n * 2 * ps, ps) : vptr(g, ZV_NULL, 0);
+    for (int i = 0; i < n; i++) {
+        Expr *arg = (Expr *)e->args.v[i];
+        Type *at = ty_unqualified(g->tc, arg->ty);
+        Type *au = ty_unq(at);
+        ZV entry = gep_bytes(g, items, (long long)i * 2 * ps);
+        if (au->kind == TY_RECORD && tsize(g, at) == 2 * ps && c::strcmp(record_link_tag(g->tc, au->rec), "_ZN1z7reflect_S3AnyE") == 0) {
+            LV any = gen_val(g, arg);
+            emit_memcpy(g, entry, any.v, 2 * ps, ps);
+            continue;
+        }
+        LV v;
+        if (au->kind == TY_ARRAY) {
+            // a string literal passes its address
+            v = lv(gen_addr(g, arg).p, ty_ptr(g->tc, au->base));
+            at = v.t;
+        } else {
+            v = gen_val(g, arg);
+        }
+        int info = type_info(g, at, 1);
+        ZV slot = new_alloca(g, at);
+        if (tcat(g, at) == LCAT_AGG) {
+            emit_memcpy(g, slot, v.v, tsize(g, at), talign(g, at));
+        } else {
+            ZV value = convert(g, v.v, v.t, at);
+            zstore(g, zty(g, at), slot, value, talign(g, at), 0);
+        }
+        g->m->syms[info].referenced = 1;
+        zstore(g, zt_ptr(g->m), entry, vptr(g, ZV_GLOBAL, info), ps, 0);
+        ZV data = gep_bytes(g, items, (long long)i * 2 * ps + ps);
+        zstore(g, zt_ptr(g->m), data, slot, ps, 0);
+    }
+    ZV dst = new_alloca(g, t);
+    zstore(g, zt_ptr(g->m), dst, items, ps, 0);
+    ZV count = gep_bytes(g, dst, ps);
+    zstore(g, zt_iptr(g->m), count, vip(g, n), ps, 0);
+    return lv(dst, t);
+}
+
+static void store_field(LG *g, ZV base, Field *f, Expr *v) {
+    LV x = gen_val(g, v);
+    LA a = la(g, gep_bytes(g, base, f->off), f->ty);
+    store(g, a, convert(g, x.v, x.t, f->ty));
+}
+
+static void store_field_int(LG *g, ZV base, Field *f, long long n) {
+    LA a = la(g, gep_bytes(g, base, f->off), f->ty);
+    store(g, a, vint(g, zty(g, f->ty), n));
+}
+
+static LV gen_ctor(LG *g, Expr *e) {
+    Type *t = e->ty;
+    Record *r = ty_unq(t)->rec;
+    ZV dst = new_alloca(g, t);
+    emit_memset(g, dst, tsize(g, t), talign(g, t));
+    int has_val = e->a && !ty_is_void(e->a->ty);
+    if (e->a && !has_val) gen_val(g, e->a);
+    switch (e->op) {
+    case CTOR_OK:
+        if (has_val && r->nfields >= 3) store_field(g, dst, &r->fields[2], e->a);
+        break;
+    case CTOR_ERR:
+        store_field_int(g, dst, &r->fields[0], 1);
+        if (has_val) store_field(g, dst, &r->fields[1], e->a);
+        break;
+    case CTOR_SOME:
+        store_field_int(g, dst, &r->fields[0], 1);
+        if (has_val && r->nfields >= 2) store_field(g, dst, &r->fields[1], e->a);
+        break;
+    }
+    return lv(dst, t);
+}
+
+static LV gen_unwrap_or(LG *g, Expr *e) {
+    LV s = gen_val(g, e->a);
+    Record *r = ty_unq(e->a->ty)->rec;
+    record_layout(g->tc, r);
+    Field *flag = &r->fields[0];
+    Field *val = &r->fields[r->sum == 1 ? 2 : 1];
+    LV fl = load(g, la(g, gep_bytes(g, s.v, flag->off), flag->ty));
+    ZV bit = to_i1(g, fl);
+    Type *rt = e->ty;
+    int sty = merge_ty(g, rt);
+    ZV slot = new_alloca_bytes(g, 16, 16);
+    int has = new_block(g);
+    int other = new_block(g);
+    int end = new_block(g);
+    if (r->sum == 1) condbr(g, bit, other, has);
+    else condbr(g, bit, has, other);
+    emit_label(g, has);
+    LA va = la(g, gep_bytes(g, s.v, val->off), val->ty);
+    LV v = load(g, va);
+    zstore(g, sty, slot, convert(g, v.v, v.t, rt), 1, 0);
+    jump(g, end);
+    emit_label(g, other);
+    LV d = gen_val(g, e->b);
+    zstore(g, sty, slot, convert(g, d.v, d.t, rt), 1, 0);
+    start_block(g, end);
+    return lv(zload(g, sty, slot, 1, 0), rt);
+}
+
+static LV gen_stmtexpr(LG *g, Expr *e) {
+    Stmt *body = e->body;
+    LV out = lnone(e->ty);
+    int base = g->defers.n;
+    for (int i = 0; i < body->items.n && !g->error; i++) {
+        Stmt *s = (Stmt *)body->items.v[i];
+        if (s->kind == S_EXPR && s->extra == (void *)s) {
+            g->loc = s->loc;
+            out = gen_val(g, s->e);
+            continue;
+        }
+        gen_stmt(g, s);
+    }
+    close_scope(g, base);
+    if (tcat(g, e->ty) == LCAT_VOID) return lnone(e->ty);
+    return out;
+}
+
+// `a[lo:hi]` (and array/slice conversions to a slice type): builds the
+// { ptr, len } pair. The base and both bounds are evaluated once.
+// The length of the C text at `p`: bytes before the first NUL, scanning at
+// most `max` bytes when `bounded`; 0 for a null `p` when `nullable`.
+static ZV text_len(LG *g, ZV p, int szty, Type *st, int nullable, int bounded, ZV max) {
+    ZV slot = new_alloca(g, st);
+    zstore(g, szty, slot, vint(g, szty, 0), talign(g, st), 0);
+    int loop = new_block(g);
+    int test = new_block(g);
+    int inc = new_block(g);
+    int end = new_block(g);
+    if (nullable) condbr(g, zcmp(g, ZC_EQ, p, vptr(g, ZV_NULL, 0)), end, loop);
+    else br(g, loop);
+    emit_label(g, loop);
+    ZV n = zload(g, szty, slot, talign(g, st), 0);
+    if (bounded) condbr(g, zcmp(g, ZC_ULT, n, max), test, end);
+    else br(g, test);
+    emit_label(g, test);
+    int i8 = zt_int(g->m, 8);
+    ZV ch = zload(g, i8, ptr_offset(g, p, int_resize(g, n, tbits(g, st), pbits(g), 0), 1), 1, 0);
+    condbr(g, zcmp(g, ZC_NE, ch, vint(g, i8, 0)), inc, end);
+    emit_label(g, inc);
+    zstore(g, szty, slot, zbin(g, ZB_ADD, szty, n, vint(g, szty, 1)), talign(g, st), 0);
+    br(g, loop);
+    emit_label(g, end);
+    g->terminated = 0;
+    return zload(g, szty, slot, talign(g, st), 0);
+}
+
+static LV gen_slice(LG *g, Expr *e) {
+    Record *r = ty_unq(e->ty)->rec;
+    talign(g, e->ty);   // lays the record out
+    Type *pt = r->fields[0].ty;
+    Type *st = r->fields[1].ty;
+    int szty = zty(g, st);
+    Expr *a = e->a;
+    Type *au = ty_unq(a->ty);
+    ZV base;
+    ZV len = vint(g, szty, 0);
+    if (au->kind == TY_ARRAY) {
+        base = gen_addr(g, a).p;
+        len = vint(g, szty, au->count - (e->op == SL_LIT ? 1 : 0));
+        if (e->op == SL_CARRAY) len = text_len(g, base, szty, st, 0, 1, len);
+    } else if (au->kind == TY_PTR) {
+        base = gen_val(g, a).v;
+        if (e->op == SL_CSTR) len = text_len(g, base, szty, st, 1, 0, len);
+    } else {
+        Record *sr = au->rec;
+        talign(g, a->ty);
+        ZV sv = gen_val(g, a).v;
+        base = zload(g, zty(g, sr->fields[0].ty), gep_bytes(g, sv, sr->fields[0].off), talign(g, pt), 0);
+        len = zload(g, szty, gep_bytes(g, sv, sr->fields[1].off), talign(g, st), 0);
+    }
+    LV lo = e->b ? gen_val(g, e->b) : lv(vint(g, szty, 0), st);
+    ZV hi = e->c ? gen_val(g, e->c).v : len;
+    ZV p = base;
+    if (e->b) p = ptr_offset(g, base, to_ip(g, lo), elem_size(g, pt));
+    ZV n = e->b ? zbin(g, ZB_SUB, szty, hi, lo.v) : hi;
+    ZV slot = new_alloca(g, e->ty);
+    zstore(g, zty(g, pt), gep_bytes(g, slot, r->fields[0].off), p, talign(g, pt), 0);
+    zstore(g, szty, gep_bytes(g, slot, r->fields[1].off), n, talign(g, st), 0);
+    return lv(slot, e->ty);
+}
+
+static LV gen_val(LG *g, Expr *e) {
+    if (g->error || !e) return lnone(e ? e->ty : null);
+    switch (e->kind) {
+    case E_LABELADDR:
+        return lv(zcast(g, ZK_INTTOPTR, zt_ptr(g->m), vip(g, e->ival)), e->ty);
+    case E_INT: {
+        int cat = tcat(g, e->ty);
+        if (cat == LCAT_PTR) {
+            if (e->ival == 0) return lv(vptr(g, ZV_NULL, 0), e->ty);
+            return lv(zcast(g, ZK_INTTOPTR, zt_ptr(g->m), vip(g, e->ival)), e->ty);
+        }
+        if (cat == LCAT_FLOAT) return lv(float_const(g, (double)e->ival, e->ty), e->ty);
+        if (cat == LCAT_BOOL) return lv(vint(g, zt_int(g->m, 8), e->ival != 0), e->ty);
+        return lv(vint(g, zty(g, e->ty), e->ival), e->ty);
+    }
+    case E_FLOAT:
+        if (tcat(g, e->ty) != LCAT_FLOAT) return lv(vint(g, zty(g, e->ty), (long long)e->fval), e->ty);
+        return lv(float_const(g, e->fval, e->ty), e->ty);
+    case E_STRING:
+    case E_NAME:
+    case E_INDEX:
+    case E_MEMBER:
+    case E_COMPOUND:
+    case E_TEMP:
+        return load(g, gen_addr(g, e));
+    case E_UNARY:
+        return gen_unary(g, e);
+    case E_PREINC:
+    case E_PREDEC:
+    case E_POSTINC:
+    case E_POSTDEC:
+        return gen_incdec(g, e);
+    case E_BINARY:
+        return gen_binary(g, e);
+    case E_LOGAND:
+    case E_LOGOR:
+        return gen_logical(g, e);
+    case E_ASSIGN:
+        return gen_assign(g, e);
+    case E_COND:
+        return gen_cond(g, e);
+    case E_COMMA:
+        gen_val(g, e->a);
+        return gen_val(g, e->b);
+    case E_CALL:
+        return gen_call(g, e);
+    case E_CAST:
+    case E_CONV: {
+        LV v = gen_val(g, e->a);
+        int cat = tcat(g, e->ty);
+        if (cat == LCAT_VOID) return lnone(e->ty);
+        if (cat == LCAT_AGG) return lv(v.v, e->ty);
+        return lv(convert(g, v.v, v.t, e->ty), e->ty);
+    }
+    case E_DECAY: {
+        LA a = gen_addr(g, e->a);
+        return lv(a.p, e->ty);
+    }
+    case E_INIT: {
+        ZV slot = new_alloca(g, e->ty);
+        init_local(g, slot, e->ty, e);
+        return lv(slot, e->ty);
+    }
+    case E_RESULT_CTOR:
+        return gen_ctor(g, e);
+    case E_UNWRAP_OR:
+        return gen_unwrap_or(g, e);
+    case E_STMTEXPR:
+        return gen_stmtexpr(g, e);
+    case E_BUILTIN:
+        return gen_builtin(g, e);
+    case E_PACK:
+        return gen_pack(g, e);
+    case E_SLICE:
+        return gen_slice(g, e);
+    case E_OPLHS:
+        return lv(g->oplhs, e->ty);
+    }
+    lg_unsupported(g, e->loc, "this expression");
+    return lnone(e->ty);
+}
+
+// ---- Initializers ----
+
+// Fills a zeroed local object at `base` from a checked initializer: a
+// single value or an E_INIT with flattened leaves.
+static void init_leaf_local(LG *g, ZV base, long long off, Type *t, Field *bf, Expr *v) {
+    Type *u = ty_unq(t);
+    ZV p = gep_bytes(g, base, off);
+    if (u->kind == TY_ARRAY && v->kind == E_STRING) {
+        long long n = string_bytes(g, v);
+        long long size = tsize(g, t);
+        if (n > size) n = size;
+        ZV src = string_global(g, v);
+        emit_memcpy(g, p, src, n, 1);
+        return;
+    }
+    if (u->kind == TY_RECORD || u->kind == TY_ARRAY) {
+        if (v->kind == E_INIT) {
+            init_local(g, p, t, v);
+            return;
+        }
+        LV x = gen_val(g, v);
+        emit_memcpy(g, p, x.v, tsize(g, t), talign(g, t));
+        return;
+    }
+    LV x = gen_val(g, v);
+    LA a = la(g, p, t);
+    if (bf) {
+        a.is_bf = 1;
+        a.bit_off = bf->bit_off;
+        a.bit_width = bf->bit_width;
+    }
+    store(g, a, convert(g, x.v, x.t, t));
+}
+
+static void init_local(LG *g, ZV base, Type *t, Expr *init) {
+    if (!init) return;
+    if (init->kind == E_INIT) {
+        emit_memset(g, base, tsize(g, t), talign(g, t));
+        PList *leaves = (PList *)init->extra;
+        if (!leaves) return;
+        for (int i = 0; i < leaves->n && !g->error; i++) {
+            InitLeaf *lf = (InitLeaf *)leaves->v[i];
+            init_leaf_local(g, base, lf->off, lf->ty, lf->bf, lf->value);
+        }
+        return;
+    }
+    init_leaf_local(g, base, 0, t, null, init);
+}
+
+// ---- Static initializers ----
+
+static int lw_const_float(LG *g, Expr *e, double *out) {
+    if (!e) return 0;
+    long long k = 0;
+    switch (e->kind) {
+    case E_FLOAT:
+        *out = e->fval;
+        return 1;
+    case E_INT:
+        *out = (double)e->ival;
+        return 1;
+    case E_CONV:
+    case E_CAST:
+        if (ty_is_float(e->a->ty)) {
+            if (!lw_const_float(g, e->a, out)) return 0;
+            if (ty_kind(e->ty) == TY_FLOAT) *out = (double)(float)*out;
+            return 1;
+        }
+        if (!const_int(g->ck, e->a, &k)) return 0;
+        *out = tsigned(g, e->a->ty) ? (double)k : (double)(unsigned long long)k;
+        return 1;
+    case E_UNARY:
+        if (e->op != OP_NEG && e->op != OP_POS) return 0;
+        if (!lw_const_float(g, e->a, out)) return 0;
+        if (e->op == OP_NEG) *out = -*out;
+        return 1;
+    case E_BINARY: {
+        double a = 0;
+        double b = 0;
+        if (!ty_is_float(e->ty)) return 0;
+        if (!lw_const_float(g, e->a, &a) || !lw_const_float(g, e->b, &b)) return 0;
+        switch (e->op) {
+        case OP_ADD: *out = a + b; break;
+        case OP_SUB: *out = a - b; break;
+        case OP_MUL: *out = a * b; break;
+        case OP_DIV: *out = a / b; break;
+        default: return 0;
+        }
+        if (ty_kind(e->ty) == TY_FLOAT) *out = (double)(float)*out;
+        return 1;
+    }
+    case E_COND:
+        if (!const_int(g->ck, e->a, &k)) return 0;
+        return lw_const_float(g, k ? (e->b ? e->b : e->a) : e->c, out);
+    }
+    return 0;
+}
+
+static const char *const_addr(LG *g, Expr *e, LK *k);
+
+static const char *const_lvalue(LG *g, Expr *e, LK *k) {
+    k->sym = -1;
+    k->off = 0;
+    k->is_int = 0;
+    k->ival = 0;
+    switch (e->kind) {
+    case E_NAME:
+        if (e->sym && (e->sym->kind == SY_VAR || e->sym->kind == SY_FUNC)) {
+            k->sym = global_sym(g, e->sym);
+            return null;
+        }
+        break;
+    case E_STRING:
+        k->sym = (int)string_global(g, e).n;
+        return null;
+    case E_COMPOUND:
+        if (e->extra == (void *)1) {
+            k->sym = anon_global(g, e);
+            return null;
+        }
+        break;
+    case E_MEMBER: {
+        const char *bad = e->arrow ? const_addr(g, e->a, k) : const_lvalue(g, e->a, k);
+        if (bad) return bad;
+        k->off += e->field->off;
+        if (k->is_int) k->ival += e->field->off;
+        return null;
+    }
+    case E_INDEX: {
+        long long idx = 0;
+        if (!const_int(g->ck, e->b, &idx)) return "array index is not a constant";
+        const char *bad = const_addr(g, e->a, k);
+        if (bad) return bad;
+        long long d = idx * elem_size(g, e->a->ty);
+        k->off += d;
+        if (k->is_int) k->ival += d;
+        return null;
+    }
+    case E_UNARY:
+        if (e->op == OP_DEREF) return const_addr(g, e->a, k);
+        break;
+    }
+    return "initializer element is not a compile-time constant";
+}
+
+static const char *const_addr(LG *g, Expr *e, LK *k) {
+    k->sym = -1;
+    k->off = 0;
+    k->is_int = 0;
+    k->ival = 0;
+    long long v = 0;
+    switch (e->kind) {
+    case E_CONV:
+    case E_CAST:
+        if (ty_is_ptr(e->a->ty) || ty_is_integer(e->a->ty)) {
+            if (const_int(g->ck, e->a, &v)) break;
+            return const_addr(g, e->a, k);
+        }
+        break;
+    case E_DECAY:
+        return const_lvalue(g, e->a, k);
+    case E_UNARY:
+        if (e->op == OP_ADDR) return const_lvalue(g, e->a, k);
+        break;
+    case E_BINARY:
+        if ((e->op == OP_ADD || e->op == OP_SUB) && ty_is_ptr(e->ty)) {
+            Expr *pe = ty_is_ptr(e->a->ty) ? e->a : e->b;
+            Expr *ie = pe == e->a ? e->b : e->a;
+            long long idx = 0;
+            if (!const_int(g->ck, ie, &idx)) return "initializer element is not a compile-time constant";
+            const char *bad = const_addr(g, pe, k);
+            if (bad) return bad;
+            long long d = (e->op == OP_SUB ? -idx : idx) * elem_size(g, pe->ty);
+            k->off += d;
+            if (k->is_int) k->ival += d;
+            return null;
+        }
+        break;
+    case E_NAME:
+        if (e->sym && e->sym->kind == SY_FUNC) return const_lvalue(g, e, k);
+        break;
+    case E_LABELADDR:
+        k->is_int = 1;
+        k->ival = e->ival;
+        return null;
+    }
+    if (const_int(g->ck, e, &v)) {
+        k->is_int = 1;
+        k->ival = v;
+        return null;
+    }
+    return "initializer element is not a compile-time constant";
+}
+
+static void init_static(LG *g, int sym, long long off, Type *t, Expr *init);
+
+static void static_field_int(LG *g, int sym, long long off, Field *f, long long v) {
+    gi_write(g, sym, off + f->off, (unsigned long long)v, tsize(g, f->ty));
+}
+
+static void static_leaf(LG *g, int sym, long long off, Type *t, Field *bf, Expr *v) {
+    if (g->error) return;
+    Type *u = ty_unq(t);
+    int cat = tcat(g, t);
+    if (v->kind == E_COMPOUND && !bf && tcat(g, v->ty) == LCAT_AGG) {
+        init_static(g, sym, off, t, v->a);
+        return;
+    }
+    if (u->kind == TY_ARRAY) {
+        if (v->kind == E_STRING) {
+            long long n = string_bytes(g, v);
+            long long size = tsize(g, t);
+            if (n > size) n = size;
+            ZSym *zs = &g->m->syms[sym];
+            long long have = v->slen * (v->char_width ? v->char_width : 1);
+            for (long long i = 0; i < n && off + i < zs->size; i++) zs->bytes[off + i] = i < have ? (unsigned char)v->str[i] : 0;
+            return;
+        }
+        if (v->kind == E_INIT) {
+            init_static(g, sym, off, t, v);
+            return;
+        }
+    }
+    if (u->kind == TY_RECORD) {
+        if (v->kind == E_INIT) {
+            init_static(g, sym, off, t, v);
+            return;
+        }
+        if (v->kind == E_SLICE && ty_kind(v->a->ty) == TY_ARRAY) {
+            Record *r = u->rec;
+            record_layout(g->tc, r);
+            LK k;
+            long long lo = 0;
+            long long hi = ty_unq(v->a->ty)->count - (v->op == SL_LIT ? 1 : 0);
+            const char *bad = const_lvalue(g, v->a, &k);
+            if (!bad && v->b && !const_int(g->ck, v->b, &lo)) bad = "slice bound is not a constant";
+            if (!bad && v->c && !const_int(g->ck, v->c, &hi)) bad = "slice bound is not a constant";
+            if (bad || k.is_int) {
+                lg_error(g, v->loc, bad ? bad : "initializer element is not a compile-time constant");
+                return;
+            }
+            zir_var_reloc(g->m, sym, off + r->fields[0].off, k.sym, k.off + lo * elem_size(g, r->fields[0].ty));
+            gi_write(g, sym, off + r->fields[1].off, (unsigned long long)(hi - lo), tsize(g, r->fields[1].ty));
+            return;
+        }
+        if (v->kind == E_RESULT_CTOR) {
+            Record *r = u->rec;
+            record_layout(g->tc, r);
+            int has_val = v->a && !ty_is_void(v->a->ty);
+            switch (v->op) {
+            case CTOR_OK:
+                if (has_val && r->nfields >= 3) static_leaf(g, sym, off + r->fields[2].off, r->fields[2].ty, null, v->a);
+                break;
+            case CTOR_ERR:
+                static_field_int(g, sym, off, &r->fields[0], 1);
+                if (has_val) static_leaf(g, sym, off + r->fields[1].off, r->fields[1].ty, null, v->a);
+                break;
+            case CTOR_SOME:
+                static_field_int(g, sym, off, &r->fields[0], 1);
+                if (has_val && r->nfields >= 2) static_leaf(g, sym, off + r->fields[1].off, r->fields[1].ty, null, v->a);
+                break;
+            }
+            return;
+        }
+        lg_error(g, v->loc, "initializer element is not a compile-time constant");
+        return;
+    }
+    if (cat == LCAT_INT || cat == LCAT_BOOL) {
+        long long x = 0;
+        if (!const_int(g->ck, v, &x)) {
+            LK k;
+            const char *bad = const_addr(g, v, &k);
+            if (!bad && !k.is_int && tsize(g, t) == 8 && !bf) {
+                zir_var_reloc(g->m, sym, off, k.sym, k.off);
+                return;
+            }
+            if (!bad && k.is_int) {
+                x = k.ival;
+            } else {
+                lg_error(g, v->loc, "initializer element is not a compile-time constant");
+                return;
+            }
+        }
+        if (cat == LCAT_BOOL) x = x != 0;
+        if (bf) {
+            long long bit_off = bf->bit_off;
+            long long bit_width = bf->bit_width;
+            unsigned long long mask = bit_width >= 64 ? ~0ULL : ((1ULL << bit_width) - 1);
+            unsigned long long bits = ((unsigned long long)x & mask) << bit_off;
+            long long nbytes = (bit_off + bit_width + 7) / 8;
+            ZSym *zs = &g->m->syms[sym];
+            for (long long i = 0; i < nbytes && i < 8; i++) {
+                unsigned char keep = 0xFF;
+                long long lo = i * 8;
+                long long hi = lo + 8;
+                for (long long b = lo; b < hi; b++) {
+                    if (b >= bit_off && b < bit_off + bit_width) keep &= (unsigned char)~(1u << (b - lo));
+                }
+                zs->bytes[off + i] = (unsigned char)((zs->bytes[off + i] & keep) | (unsigned char)(bits >> (8 * i)));
+            }
+            return;
+        }
+        gi_write(g, sym, off, (unsigned long long)x, tsize(g, t));
+        if (tsize(g, t) == 16) gi_write(g, sym, off + 8, x < 0 && tsigned(g, t) ? ~0ULL : 0, 8);
+        return;
+    }
+    if (cat == LCAT_FLOAT) {
+        double d = 0;
+        if (!lw_const_float(g, v, &d)) {
+            lg_error(g, v->loc, "initializer element is not a compile-time constant");
+            return;
+        }
+        int zt = zty(g, t);   // may grow g->m->types, so index it afterwards
+        int bits = g->m->types[zt].bits;
+        if (bits == 32) {
+            float f = (float)d;
+            unsigned int u32;
+            c::memcpy(&u32, &f, 4);
+            gi_write(g, sym, off, u32, 4);
+        } else if (bits == 64) {
+            unsigned long long u64;
+            c::memcpy(&u64, &d, 8);
+            gi_write(g, sym, off, u64, 8);
+        } else if (bits == 80) {
+            unsigned long long mant;
+            unsigned int se;
+            fp80_bits(d, &mant, &se);
+            gi_write(g, sym, off, mant, 8);
+            gi_write(g, sym, off + 8, se, 2);
+        } else {
+            unsigned long long lo;
+            unsigned long long hi;
+            fp128_bits(d, &lo, &hi);
+            gi_write(g, sym, off, lo, 8);
+            gi_write(g, sym, off + 8, hi, 8);
+        }
+        return;
+    }
+    if (cat == LCAT_PTR) {
+        LK k;
+        const char *bad = const_addr(g, v, &k);
+        if (bad) {
+            lg_error(g, v->loc, "%s", bad);
+            return;
+        }
+        if (k.is_int) gi_write(g, sym, off, (unsigned long long)k.ival, tsize(g, t));
+        else zir_var_reloc(g->m, sym, off, k.sym, k.off);
+        return;
+    }
+    lg_error(g, v->loc, "unsupported initializer");
+}
+
+static void init_static(LG *g, int sym, long long off, Type *t, Expr *init) {
+    if (!init) return;
+    if (init->kind == E_INIT) {
+        PList *leaves = (PList *)init->extra;
+        if (!leaves) return;
+        for (int i = 0; i < leaves->n && !g->error; i++) {
+            InitLeaf *lf = (InitLeaf *)leaves->v[i];
+            static_leaf(g, sym, off + lf->off, lf->ty, lf->bf, lf->value);
+        }
+        return;
+    }
+    static_leaf(g, sym, off, t, null, init);
+}
+
+// Defines the object of a file-scope compound literal.
+static int anon_global(LG *g, Expr *e) {
+    if (e->sym && e->sym->zsym >= 0) return e->sym->zsym;
+    int sym = internal_sym(g, "lit", null);
+    g->m->syms[sym].linkage = ZL_INTERNAL;
+    g->m->syms[sym].referenced = 1;
+    zir_var_init(g->m, sym, tsize(g, e->ty), talign(g, e->ty));
+    Sym *holder = sym_new(g->a, SY_VAR, "__zlit");
+    holder->zsym = sym;
+    e->sym = holder;
+    init_static(g, sym, 0, e->ty, e->a);
+    zir_var_finish(g->m, sym);
+    zir_sym_define(g->m, sym);
+    return sym;
+}
+
+// ---- Runtime type information ----
+
+static int text_global(LG *g, const char *text) {
+    long long n = (long long)c::strlen(text) + 1;
+    int sym = internal_sym(g, "tn", null);
+    ZSym *s = &g->m->syms[sym];
+    s->linkage = ZL_PRIVATE;
+    s->is_const = 1;
+    zir_var_init(g->m, sym, n, 1);
+    c::memcpy(g->m->syms[sym].bytes, text, (size_t)n);
+    zir_sym_define(g->m, sym);
+    return sym;
+}
+
+static void tdisplay(LG *g, Type *t, StrBuf *out);
+
+// `N1z4main_S3Vec` -> `z::main::Vec`; generic arguments stay mangled.
+static void display_z_path(const char *path, StrBuf *out) {
+    const char *p = path;
+    int first = 1;
+    if (*p == 'N') {
+        p++;
+        while (*p >= '0' && *p <= '9') {
+            long n = c::strtol(p, (char **)&p, 10);
+            if (!first) out->push("::");
+            for (long i = 0; i < n && *p; i++) out->push_char(*p++);
+            first = 0;
+        }
+        if (*p == '_') p++;
+    }
+    if (*p == 'S' || *p == 'T') p++;
+    long n = c::strtol(p, (char **)&p, 10);
+    if (!first) out->push("::");
+    for (long i = 0; i < n && *p; i++) out->push_char(*p++);
+}
+
+static void display_params(LG *g, Type *fn, StrBuf *out, int dots) {
+    for (int i = 0; i < fn->nparams; i++) {
+        if (i) out->push(", ");
+        tdisplay(g, fn->params[i], out);
+    }
+    if (dots && (fn->noproto || fn->variadic)) out->push(fn->nparams ? ", ..." : "...");
+}
+
+static void tdisplay(LG *g, Type *t, StrBuf *out) {
+    Type *u = ty_unq(t);
+    int q = ty_quals(t);
+    if (!u) {
+        out->push("void");
+        return;
+    }
+    if (u->kind == TY_PTR) {
+        Type *pu = ty_unq(u->base);
+        if (pu && pu->kind == TY_FUNC) {
+            tdisplay(g, pu->base, out);
+            out->push(" (*)(");
+            display_params(g, pu, out, 1);
+            out->push(")");
+        } else {
+            tdisplay(g, u->base, out);
+            out->push(" *");
+        }
+        if (q & Q_CONST) out->push(" const");
+        return;
+    }
+    if (u->kind == TY_ARRAY) {
+        tdisplay(g, u->base, out);
+        if (u->count >= 0) zir_buf_fmt(out, "[%lld]", u->count);
+        else out->push("[]");
+        return;
+    }
+    if (q & Q_CONST) out->push("const ");
+    if (q & Q_VOLATILE) out->push("volatile ");
+    if (u->kind == TY_RECORD && u->rec->slice) {
+        tdisplay(g, u->rec->sum_val, out);
+        out->push("[:]");
+        return;
+    }
+    if (u->kind == TY_RECORD && u->rec->tuple) {
+        out->push("(");
+        for (int i = 0; i < u->rec->nfields; i++) {
+            if (i) out->push(", ");
+            tdisplay(g, u->rec->fields[i].ty, out);
+        }
+        out->push(")");
+        return;
+    }
+    if (u->kind == TY_RECORD && u->rec->fnval) {
+        Type *sig = u->rec->sum_val;
+        out->push("fn<");
+        if (sig->base && ty_unq(sig->base)->kind != TY_VOID) tdisplay(g, sig->base, out);
+        else out->push("void");
+        out->push("(");
+        for (int i = 0; i < sig->nparams; i++) {
+            if (i) out->push(", ");
+            tdisplay(g, sig->params[i], out);
+        }
+        out->push(")>");
+        return;
+    }
+    if (u->kind == TY_RECORD && u->rec->gname) {
+        // A generic instance: `geo::Box<int>`.
+        StrBuf ns; ns.init();
+        if (u->rec->ns) {
+            for (size_t i = 0; i < u->rec->ns->num_parts; i++) {
+                ns.push(u->rec->ns->parts[i]);
+                ns.push("::");
+            }
+        }
+        out->push(ns.as_str());
+        ns.drop();
+        out->push(u->rec->gname);
+        out->push("<");
+        for (int i = 0; i < u->rec->ngargs; i++) {
+            if (i) out->push(", ");
+            tdisplay(g, u->rec->gargs[i], out);
+        }
+        out->push(">");
+        return;
+    }
+    if (u->kind == TY_RECORD || u->kind == TY_ENUM) {
+        StrBuf path; path.init();
+        int z_type = ty_record_path(g->tc, u, &path);
+        const char *tag = path.as_str();
+        if (z_type) {
+            display_z_path(tag, out);
+        } else {
+            size_t n = c::strlen(tag);
+            for (size_t i = 0; i < n; i++) {
+                int keyword = (i == 6 && c::strncmp(tag, "struct_", 7) == 0) ||
+                              (i == 5 && c::strncmp(tag, "union_", 6) == 0) ||
+                              (i == 4 && c::strncmp(tag, "enum_", 5) == 0);
+                out->push_char(keyword ? ' ' : tag[i]);
+            }
+        }
+        path.drop();
+        return;
+    }
+    if (u->kind == TY_FUNC) {
+        tdisplay(g, u->base, out);
+        out->push(" (");
+        display_params(g, u, out, 0);
+        out->push(")");
+        return;
+    }
+    out->push(ty_str(g->tc, ty_unqualified(g->tc, u)));
+}
+
+static int type_kind(LG *g, Type *t, unsigned int *flags) {
+    Type *u = ty_unq(t);
+    switch (u->kind) {
+    case TY_VOID: return ZTI_VOID;
+    case TY_BOOL: return ZTI_BOOL;
+    case TY_CHAR:
+        *flags |= ZTI_CHAR;
+        return g->tc->tg.char_signed ? ZTI_INT : ZTI_UINT;
+    case TY_FLOAT: case TY_DOUBLE: case TY_LDOUBLE: return ZTI_FLOAT;
+    case TY_PTR: return ZTI_POINTER;
+    case TY_ARRAY: return ZTI_ARRAY;
+    case TY_RECORD:
+        if (!u->rec->complete) return ZTI_OPAQUE;
+        return u->rec->is_union ? ZTI_UNION : ZTI_STRUCT;
+    case TY_ENUM: return ZTI_ENUM;
+    case TY_FUNC: return ZTI_FUNCTION;
+    }
+    if (ty_is_integer(u)) return tsigned(g, u) ? ZTI_INT : ZTI_UINT;
+    return ZTI_OPAQUE;
+}
+
+// A TypeInfo-relative field table: {name, type, offset, bit_offset, bit_width}.
+// z::reflect::TypeInfo and Field layouts for pointer size P (bytes):
+// TypeInfo { name, display, size_t size, u32 align, kind, flags, count, elem, fields }
+// Field { name, type, size_t offset, u32 bit_offset, bit_width, tag }
+static long long ZTI_SIZE(long long P) { return 5 * P + 16; }
+static long long ZTI_ALIGN(long long P) { return 3 * P; }
+static long long ZTI_ELEM(long long P) { return 3 * P + 16; }
+static long long ZTI_FIELDS(long long P) { return 4 * P + 16; }
+static long long ZTF_SIZE(long long P) { return 4 * P + 8; }
+static long long ZTF_TAG(long long P) { return 3 * P + 8; }
+
+static int field_table(LG *g, const char *code, int count) {
+    StrBuf name; name.init();
+    name.push("__ztf_");
+    name.push(code);
+    int sym = zir_sym_get(g->m, name.as_str(), 0);
+    name.drop();
+    g->m->syms[sym].linkage = ZL_INTERNAL;
+    g->m->syms[sym].is_const = 1;
+    zir_var_init(g->m, sym, (long long)count * ZTF_SIZE(g->m->ptr_size), g->m->ptr_size);
+    zir_sym_define(g->m, sym);
+    return sym;
+}
+
+static int is_z_type(LG *g, Type *u) {
+    StrBuf path; path.init();
+    int z = ty_record_path(g->tc, u, &path);
+    path.drop();
+    return z;
+}
+
+// Emits (once per module) the TypeInfo of `t`. Records are always complete,
+// even behind a pointer: the symbol is defined before its fields are visited,
+// so self-referential types terminate. `deep` is kept for the call sites.
+static int type_info(LG *g, Type *t, int deep) {
+    char *code = ty_type_code(g->tc, t);
+    unsigned int flags = 0;
+    int kind = type_kind(g, t, &flags);
+    Type *base = ty_unq(t);
+    while (base && base->kind == TY_ARRAY) base = ty_unq(base->base);
+    int shallow = 0;
+    StrBuf name; name.init();
+    name.push(shallow ? "__zts_" : "__zti_");
+    name.push(code);
+    int found = zir_sym_find(g->m, name.as_str());
+    if (found >= 0) {
+        name.drop();
+        return found;
+    }
+    int sym = zir_sym_get(g->m, name.as_str(), 0);
+    name.drop();
+    g->m->syms[sym].linkage = ZL_INTERNAL;
+    g->m->syms[sym].is_const = 1;
+    long long P = g->m->ptr_size;
+    zir_var_init(g->m, sym, ZTI_SIZE(P), P);
+    zir_sym_define(g->m, sym);
+
+    StrBuf display; display.init();
+    tdisplay(g, t, &display);
+    zir_var_reloc(g->m, sym, 0, text_global(g, code), 0);
+    zir_var_reloc(g->m, sym, P, text_global(g, display.as_str()), 0);
+    display.drop();
+
+    int q = ty_quals(t);
+    if (q & Q_CONST) flags |= ZTI_CONST;
+    if (q & Q_VOLATILE) flags |= ZTI_VOLATILE;
+    Type *u = ty_unq(t);
+    int sized = !(kind == ZTI_FUNCTION || kind == ZTI_VOID || kind == ZTI_OPAQUE);
+    long long size = sized ? tsize(g, u) : 0;
+    long long align = sized ? talign(g, u) : 1;
+    unsigned long long count = 0;
+    int elem = -1;
+    int fields = -1;
+    if (kind == ZTI_STRUCT || kind == ZTI_UNION) {
+        Record *r = u->rec;
+        if (r->tuple) flags |= ZTI_TUPLE;
+        else if (r->slice) flags |= ZTI_SLICE;
+        else if (!is_z_type(g, u)) flags |= ZTI_C_TYPE;
+        if (shallow) {
+            flags |= ZTI_SHALLOW;
+        } else if (r->nfields) {
+            fields = field_table(g, code, r->nfields);
+            for (int i = 0; i < r->nfields; i++) {
+                Field *f = &r->fields[i];
+                long long off = (long long)i * ZTF_SIZE(P);
+                zir_var_reloc(g->m, fields, off, text_global(g, f->name ? f->name : ""), 0);
+                zir_var_reloc(g->m, fields, off + P, type_info(g, f->ty, 1), 0);
+                gi_write(g, fields, off + 2 * P, (unsigned long long)f->off, P);
+                if (f->bit_width > 0 || f->line < 0) {
+                    gi_write(g, fields, off + 3 * P, (unsigned long long)f->bit_off, 4);
+                    gi_write(g, fields, off + 3 * P + 4, (unsigned long long)(f->bit_width > 0 ? f->bit_width : 0), 4);
+                }
+                if (f->tag) zir_var_reloc(g->m, fields, off + ZTF_TAG(P), text_global(g, f->tag), 0);
+            }
+            zir_var_finish(g->m, fields);
+            count = (unsigned long long)r->nfields;
+        }
+    } else if (kind == ZTI_ENUM) {
+        if (!is_z_type(g, u)) flags |= ZTI_C_TYPE;
+        elem = type_info(g, ty_enum_base(g->tc, u), 0);
+        EnumT *en = u->en;
+        int n = en ? en->nitems : 0;
+        if (n) {
+            fields = field_table(g, code, n);
+            for (int i = 0; i < n; i++) {
+                long long off = (long long)i * ZTF_SIZE(P);
+                zir_var_reloc(g->m, fields, off, text_global(g, en->items[i].name), 0);
+                gi_write(g, fields, off + 2 * P, (unsigned long long)en->items[i].value, P);
+            }
+            zir_var_finish(g->m, fields);
+            count = (unsigned long long)n;
+        }
+    } else if (kind == ZTI_POINTER) {
+        elem = type_info(g, u->base, 0);
+    } else if (kind == ZTI_ARRAY) {
+        elem = type_info(g, u->base, deep);
+        if (u->count >= 0) count = (unsigned long long)u->count;
+    } else if (kind == ZTI_FUNCTION) {
+        elem = type_info(g, u->base, 0);
+        if (u->noproto || u->variadic) flags |= ZTI_VARIADIC;
+        int n = u->noproto ? 0 : u->nparams;
+        if (n > 0) {
+            fields = field_table(g, code, n);
+            for (int i = 0; i < n; i++) {
+                long long off = (long long)i * ZTF_SIZE(P);
+                zir_var_reloc(g->m, fields, off, text_global(g, ""), 0);
+                zir_var_reloc(g->m, fields, off + P, type_info(g, u->params[i], 0), 0);
+            }
+            zir_var_finish(g->m, fields);
+            count = (unsigned long long)n;
+        }
+    }
+    gi_write(g, sym, 2 * P, (unsigned long long)size, P);
+    gi_write(g, sym, ZTI_ALIGN(P), (unsigned long long)align, 4);
+    gi_write(g, sym, ZTI_ALIGN(P) + 4, (unsigned long long)kind, 4);
+    gi_write(g, sym, ZTI_ALIGN(P) + 8, (unsigned long long)flags, 4);
+    gi_write(g, sym, ZTI_ALIGN(P) + 12, count, 4);
+    if (elem >= 0) zir_var_reloc(g->m, sym, ZTI_ELEM(P), elem, 0);
+    if (fields >= 0) zir_var_reloc(g->m, sym, ZTI_FIELDS(P), fields, 0);
+    zir_var_finish(g->m, sym);
+    return sym;
+}
+
+// ---- Statements ----
+
+static void push_int(LG *g, PList *l, int v) {
+    pl_push(g->a, l, (void *)(long)v);
+}
+
+static int top_int(PList *l) {
+    return l->n ? (int)(long)l->v[l->n - 1] : -1;
+}
+
+static int label_block(LG *g, const char *name) {
+    void *b = smap_get(&g->labels, name);
+    if (b) return (int)(long)b;
+    int block = new_block(g);
+    smap_put(&g->labels, fa_str(g->a, name), (void *)(long)block);
+    return block;
+}
+
+static void emit_default_return(LG *g) {
+    Type *rt = g->fn_ret;
+    int cat = tcat(g, rt);
+    if (cat == LCAT_VOID) {
+        emit_inst(g, ZI_RET);
+        return;
+    }
+    if (cat == LCAT_AGG) {
+        ZV tmp = new_alloca(g, rt);
+        emit_memset(g, tmp, tsize(g, rt), talign(g, rt));
+        int ty = zmem(g, rt);
+        ZInst *in = emit_inst(g, ZI_RETAGG);
+        in->ty = ty;
+        in->a = tmp;
+        return;
+    }
+    ZV zero = zero_value(g, rt);
+    ZInst *in = emit_inst(g, ZI_RET);
+    in->a = zero;
+}
+
+static void gen_return(LG *g, Stmt *s) {
+    if (!s->e) {
+        run_defers(g, 0);
+        emit_default_return(g);
+        return;
+    }
+    LV v = gen_val(g, s->e);
+    Type *rt = g->fn_ret;
+    int cat = tcat(g, rt);
+    if (cat == LCAT_VOID) {
+        run_defers(g, 0);
+        emit_inst(g, ZI_RET);
+        return;
+    }
+    if (cat == LCAT_AGG) {
+        if (g->defers.n) {
+            // The returned value is fixed before the deferred statements run.
+            ZV tmp = new_alloca(g, rt);
+            emit_memcpy(g, tmp, v.v, tsize(g, rt), talign(g, rt));
+            v.v = tmp;
+            run_defers(g, 0);
+        }
+        int ty = zmem(g, rt);
+        ZInst *in = emit_inst(g, ZI_RETAGG);
+        in->ty = ty;
+        in->a = v.v;
+        return;
+    }
+    ZV cv = convert(g, v.v, v.t, rt);
+    run_defers(g, 0);
+    ZInst *in = emit_inst(g, ZI_RET);
+    in->a = cv;
+}
+
+static void gen_cond_branch(LG *g, Expr *cond, int t, int f) {
+    LV v = gen_val(g, cond);
+    ZV bit = to_i1(g, v);
+    condbr(g, bit, t, f);
+}
+
+static void gen_local_decl(LG *g, Decl *d) {
+    Sym *s = d->sym;
+    if (s && d->kind == D_TYPEDEF) {
+        if (s->ty && s->ty->kind == TY_TYPEDEF) vla_eval(g, s->ty->base);
+        return;
+    }
+    if (!s || d->kind != D_VAR || s->kind != SY_LOCAL) return;
+    vla_eval(g, s->ty);
+    if (is_vla_object(s->ty)) {
+        // Save the stack pointer, allocate, and restore it when the scope ends.
+        int save = zir_new_alloca(g->m, g->f, 8, 8);
+        ZInst *sv = emit_inst(g, ZI_INTRIN);
+        sv->sub = ZN_STACKSAVE;
+        zstore(g, zt_ptr(g->m), vptr(g, ZV_ALLOCA, save), set_dst(g, sv, zt_ptr(g->m)), 8, 0);
+        Stmt *rs = (Stmt *)fa_alloc(g->a, sizeof(Stmt));
+        c::memset(rs, 0, sizeof(Stmt));
+        rs->kind = S_VLARESTORE;
+        rs->loc = d->loc;
+        rs->cval = save;
+        pl_push(g->a, &g->defers, rs);
+        long long al = talign(g, s->ty);
+        if (d->attr_aligned > al) al = d->attr_aligned;
+        if (al < 16) al = 16;
+        ZV size = vla_size(g, s->ty);
+        ZInst *in = emit_inst(g, ZI_DYNALLOCA);
+        in->a = size;
+        in->imm = al;
+        ZV p = set_dst(g, in, zt_ptr(g->m));
+        s->slot = zir_new_alloca(g->m, g->f, 8, 8);
+        zstore(g, zt_ptr(g->m), vptr(g, ZV_ALLOCA, s->slot), p, 8, 0);
+        return;
+    }
+    ZV slot = local_slot(g, s);
+    if (d->init) init_local(g, slot, s->ty, d->init);
+}
+
+static void gen_switch(LG *g, Stmt *s) {
+    LV v = gen_val(g, s->cond);
+    PList *cases = (PList *)s->extra;
+    int end = new_block(g);
+    int dflt = end;
+    int n = 0;
+    int ncase = cases ? cases->n : 0;
+    for (int i = 0; i < ncase; i++) {
+        Stmt *cs = (Stmt *)cases->v[i];
+        if (cs->kind == S_CASE) {
+            unsigned long long span = (unsigned long long)(cs->cval_hi - cs->cval);
+            if (span <= 64) n += (int)span + 1;
+        }
+    }
+    long long *vals = (long long *)zir_alloc(g->m, (size_t)(n + 1) * sizeof(long long));
+    int *blocks = (int *)zir_alloc(g->m, (size_t)(n + 1) * sizeof(int));
+    int bits = g->m->types[v.v.ty].bits;
+    int k = 0;
+    for (int i = 0; i < ncase; i++) {
+        Stmt *cs = (Stmt *)cases->v[i];
+        int block = new_block(g);
+        cs->extra = (void *)(long)block;
+        if (cs->kind == S_DEFAULT) {
+            dflt = block;
+            continue;
+        }
+        if ((unsigned long long)(cs->cval_hi - cs->cval) > 64) continue;
+        for (long long x = cs->cval; x <= cs->cval_hi; x++) {
+            vals[k] = zir_wrap(x, bits);
+            blocks[k] = block;
+            k++;
+        }
+    }
+    // Wide case ranges are tested on the switch's default path:
+    // (unsigned)(v - lo) <= hi - lo.
+    int miss = dflt;
+    int range_entry = -1;
+    for (int i = 0; i < ncase; i++) {
+        Stmt *cs = (Stmt *)cases->v[i];
+        if (cs->kind != S_CASE || (unsigned long long)(cs->cval_hi - cs->cval) <= 64) continue;
+        if (range_entry < 0) range_entry = new_block(g);
+    }
+    ZInst *in = emit_inst(g, ZI_SWITCH);
+    in->a = v.v;
+    in->t1 = range_entry >= 0 ? range_entry : dflt;
+    in->case_vals = vals;
+    in->case_blocks = blocks;
+    in->ncases = k;
+    if (range_entry >= 0) {
+        emit_label(g, range_entry);
+        g->terminated = 0;
+        for (int i = 0; i < ncase; i++) {
+            Stmt *cs = (Stmt *)cases->v[i];
+            if (cs->kind != S_CASE || (unsigned long long)(cs->cval_hi - cs->cval) <= 64) continue;
+            int ty = v.v.ty;
+            ZV off = zbin(g, ZB_SUB, ty, v.v, vint(g, ty, zir_wrap(cs->cval, bits)));
+            ZV hit = zcmp(g, ZC_ULE, off, vint(g, ty, zir_wrap(cs->cval_hi - cs->cval, bits)));
+            int next = new_block(g);
+            condbr(g, hit, (int)(long)cs->extra, next);
+            emit_label(g, next);
+            g->terminated = 0;
+        }
+        br(g, miss);
+    }
+    push_int(g, &g->brk, end);
+    push_int(g, &g->cont, top_int(&g->cont));
+    push_int(g, &g->brk_d, g->defers.n);
+    push_int(g, &g->cont_d, g->cont_d.n ? top_int(&g->cont_d) : 0);
+    push_int(g, &g->case_d, g->defers.n);
+    gen_scoped(g, s->body);
+    g->brk.n--;
+    g->cont.n--;
+    g->brk_d.n--;
+    g->cont_d.n--;
+    g->case_d.n--;
+    start_block(g, end);
+}
+
+// Runs the active defers above `base`, innermost first, leaving them active.
+static void run_defers(LG *g, int base) {
+    int n = g->defers.n;
+    if (n <= base) return;
+    Stmt **saved = (Stmt **)fa_alloc(g->a, (size_t)n * sizeof(Stmt *));
+    for (int i = 0; i < n; i++) saved[i] = (Stmt *)g->defers.v[i];
+    for (int i = n - 1; i >= base && !g->error; i--) {
+        g->defers.n = i;
+        gen_stmt(g, saved[i]);
+    }
+    g->defers.n = 0;
+    for (int i = 0; i < n; i++) pl_push(g->a, &g->defers, saved[i]);
+}
+
+// Leaves a scope that started with `base` active defers.
+static void close_scope(LG *g, int base) {
+    if (!g->terminated) run_defers(g, base);
+    g->defers.n = base;
+}
+
+// A sub-statement that forms its own scope (loop and `if` bodies).
+static void gen_scoped(LG *g, Stmt *s) {
+    int base = g->defers.n;
+    gen_stmt(g, s);
+    close_scope(g, base);
+}
+
+static void push_loop(LG *g, int brk, int cont) {
+    push_int(g, &g->brk, brk);
+    push_int(g, &g->cont, cont);
+    push_int(g, &g->brk_d, g->defers.n);
+    push_int(g, &g->cont_d, g->defers.n);
+}
+
+static void pop_loop(LG *g) {
+    g->brk.n--;
+    g->cont.n--;
+    g->brk_d.n--;
+    g->cont_d.n--;
+}
+
+// The VLA scopes active at this point (their S_VLARESTORE entries).
+static PList *vla_scopes(LG *g) {
+    PList *out = (PList *)fa_alloc(g->a, sizeof(PList));
+    c::memset(out, 0, sizeof(PList));
+    for (int i = 0; i < g->defers.n; i++) {
+        if (((Stmt *)g->defers.v[i])->kind == S_VLARESTORE) pl_push(g->a, out, g->defers.v[i]);
+    }
+    return out;
+}
+
+static void gen_stmt(LG *g, Stmt *s) {
+    if (!s || g->error) return;
+    g->loc = s->loc;
+    switch (s->kind) {
+    case S_BLOCK: {
+        int base = g->defers.n;
+        for (int i = 0; i < s->items.n && !g->error; i++) gen_stmt(g, (Stmt *)s->items.v[i]);
+        close_scope(g, base);
+        return;
+    }
+    case S_DEFER:
+        pl_push(g->a, &g->defers, s->body);
+        return;
+    case S_VLARESTORE: {
+        ZV sp = zload(g, zt_ptr(g->m), vptr(g, ZV_ALLOCA, s->cval), 8, 0);
+        ZInst *in = emit_inst(g, ZI_INTRIN);
+        in->sub = ZN_STACKRESTORE;
+        in->ty = zt_ptr(g->m);
+        in->a = sp;
+        return;
+    }
+    case S_EMPTY:
+        return;
+    case S_EXPR:
+        if (s->e) gen_val(g, s->e);
+        return;
+    case S_DECL:
+        for (int i = 0; i < s->decls.n && !g->error; i++) gen_local_decl(g, (Decl *)s->decls.v[i]);
+        return;
+    case S_IF: {
+        int tb = new_block(g);
+        int fb = new_block(g);
+        int end = s->els ? new_block(g) : fb;
+        gen_cond_branch(g, s->cond, tb, fb);
+        emit_label(g, tb);
+        gen_scoped(g, s->body);
+        if (s->els) {
+            jump(g, end);
+            emit_label(g, fb);
+            gen_scoped(g, s->els);
+        }
+        start_block(g, end);
+        return;
+    }
+    case S_WHILE: {
+        int cond = new_block(g);
+        int body = new_block(g);
+        int end = new_block(g);
+        start_block(g, cond);
+        gen_cond_branch(g, s->cond, body, end);
+        emit_label(g, body);
+        push_loop(g, end, cond);
+        gen_scoped(g, s->body);
+        pop_loop(g);
+        jump(g, cond);
+        emit_label(g, end);
+        return;
+    }
+    case S_DO: {
+        int body = new_block(g);
+        int cond = new_block(g);
+        int end = new_block(g);
+        start_block(g, body);
+        push_loop(g, end, cond);
+        gen_scoped(g, s->body);
+        pop_loop(g);
+        start_block(g, cond);
+        gen_cond_branch(g, s->cond, body, end);
+        emit_label(g, end);
+        return;
+    }
+    case S_FOR: {
+        int for_base = g->defers.n;
+        if (s->init) gen_stmt(g, s->init);
+        int cond = new_block(g);
+        int body = new_block(g);
+        int inc = new_block(g);
+        int end = new_block(g);
+        start_block(g, cond);
+        if (s->cond) gen_cond_branch(g, s->cond, body, end);
+        start_block(g, body);
+        push_loop(g, end, inc);
+        gen_scoped(g, s->body);
+        pop_loop(g);
+        start_block(g, inc);
+        if (s->step) gen_val(g, s->step);
+        br(g, cond);
+        start_block(g, end);
+        close_scope(g, for_base);
+        return;
+    }
+    case S_SWITCH:
+        gen_switch(g, s);
+        return;
+    case S_CASE:
+    case S_DEFAULT: {
+        int block = (int)(long)s->extra;
+        if (block <= 0) {
+            lg_error(g, s->loc, "case label outside of a switch");
+            return;
+        }
+        if (g->case_d.n && g->defers.n > top_int(&g->case_d)) {
+            for (int i = top_int(&g->case_d); i < g->defers.n; i++) {
+                if (((Stmt *)g->defers.v[i])->kind != S_VLARESTORE) continue;
+                lg_error(g, s->loc, "this %s label jumps into the scope of a variable length array"
+                         "\x1fhelp: put the array in a block inside the case",
+                         s->kind == S_CASE ? "`case`" : "`default`");
+                return;
+            }
+            lg_error(g, s->loc, "this %s label jumps past an active `defer`"
+                     "\x1fhelp: put the deferred statement in a block inside the case",
+                     s->kind == S_CASE ? "`case`" : "`default`");
+            return;
+        }
+        start_block(g, block);
+        gen_stmt(g, s->body);
+        return;
+    }
+    case S_BREAK:
+        if (!g->brk.n) {
+            lg_error(g, s->loc, "`break` outside of a loop or switch");
+            return;
+        }
+        run_defers(g, top_int(&g->brk_d));
+        br(g, top_int(&g->brk));
+        return;
+    case S_CONTINUE: {
+        int target = top_int(&g->cont);
+        if (target < 0) {
+            lg_error(g, s->loc, "`continue` outside of a loop");
+            return;
+        }
+        run_defers(g, top_int(&g->cont_d));
+        br(g, target);
+        return;
+    }
+    case S_RETURN:
+        gen_return(g, s);
+        return;
+    case S_GOTO:
+        pl_push(g->a, &g->gotos, s);
+        pl_push(g->a, &g->gotos, vla_scopes(g));
+        if (!s->label) {
+            // Computed goto: store the label token and jump to the function's dispatch switch.
+            ZV v = gen_val(g, s->e).v;
+            if (g->error) return;
+            int i64 = zt_iptr(g->m);
+            if (g->dispatch < 0) {
+                g->dispatch = new_block(g);
+                g->dispatch_slot = zir_new_alloca(g->m, g->f, 8, 8);
+            }
+            zstore(g, i64, vptr(g, ZV_ALLOCA, g->dispatch_slot), zcast(g, ZK_PTRTOINT, i64, v), 8, 0);
+            br(g, g->dispatch);
+            return;
+        }
+        br(g, label_block(g, s->label));
+        return;
+    case S_LABEL:
+        smap_put(&g->label_vlas, fa_str(g->a, s->label), vla_scopes(g));
+        start_block(g, label_block(g, s->label));
+        gen_stmt(g, s->body);
+        return;
+    }
+    lg_unsupported(g, s->loc, "this statement");
+}
+
+// ---- Functions and globals ----
+
+// A `goto` may not enter the scope of a variable length array: its storage
+// would never be allocated.
+static int goto_enters_vla(LG *g, PList *from, const char *label) {
+    PList *to = (PList *)smap_get(&g->label_vlas, label);
+    for (int k = 0; to && k < to->n; k++) {
+        int inside = 0;
+        for (int j = 0; j < from->n; j++) if (from->v[j] == to->v[k]) inside = 1;
+        if (!inside) return 1;
+    }
+    return 0;
+}
+
+static void check_goto_vlas(LG *g) {
+    for (int i = 0; i + 1 < g->gotos.n && !g->error; i += 2) {
+        Stmt *jump = (Stmt *)g->gotos.v[i];
+        PList *from = (PList *)g->gotos.v[i + 1];
+        int bad = 0;
+        if (jump->label) bad = goto_enters_vla(g, from, jump->label);
+        for (int k = 0; !jump->label && g->taken && k < g->taken->n && !bad; k++)
+            bad = goto_enters_vla(g, from, (char *)g->taken->v[k]);
+        if (bad) {
+            lg_error(g, jump->loc, "this `goto` jumps into the scope of a variable length array");
+            return;
+        }
+    }
+}
+
+// Dispatches computed `goto`s: a switch over the tokens of the address-taken labels.
+// A value that is not a label of this function is undefined behavior.
+static void emit_dispatch(LG *g) {
+    if (g->dispatch < 0) return;
+    emit_label(g, g->dispatch);
+    g->terminated = 0;
+    int i64 = zt_iptr(g->m);
+    ZV v = zload(g, i64, vptr(g, ZV_ALLOCA, g->dispatch_slot), 8, 0);
+    int n = g->taken ? g->taken->n : 0;
+    long long *vals = (long long *)zir_alloc(g->m, (size_t)(n + 1) * sizeof(long long));
+    int *blocks = (int *)zir_alloc(g->m, (size_t)(n + 1) * sizeof(int));
+    for (int i = 0; i < n; i++) {
+        vals[i] = i + 1;
+        blocks[i] = label_block(g, (char *)g->taken->v[i]);
+    }
+    int bad = new_block(g);
+    ZInst *in = emit_inst(g, ZI_SWITCH);
+    in->a = v;
+    in->t1 = bad;
+    in->case_vals = vals;
+    in->case_blocks = blocks;
+    in->ncases = n;
+    g->terminated = 1;
+    emit_label(g, bad);
+    g->terminated = 0;
+    emit_inst(g, ZI_UNREACHABLE);
+    g->terminated = 1;
+}
+
+static void gen_function(LG *g, Decl *d) {
+    Sym *s = d->sym;
+    int sym = global_sym(g, s);
+    ZSym *zs = &g->m->syms[sym];
+    if (zs->defined) return;
+    if (s->storage & SC_STATIC) zs->linkage = ZL_INTERNAL;
+    zir_sym_define(g->m, sym);
+    ZFunc *f = zir_func_new(g->m);
+    g->f = f;
+    g->terminated = 0;
+    g->cur_block = 0;
+    g->brk.n = 0;
+    g->cont.n = 0;
+    g->defers.n = 0;
+    g->brk_d.n = 0;
+    g->cont_d.n = 0;
+    g->case_d.n = 0;
+    smap_init(&g->labels, g->a);
+    smap_init(&g->vlas, g->a);
+    smap_init(&g->label_vlas, g->a);
+    g->gotos.n = 0;
+    g->taken = d->labels_taken;
+    g->dispatch = -1;
+    Type *ft = ty_func_of(s->ty);
+    g->fn_ret = ft->base;
+    g->loc = d->loc;
+    int sig = g->m->syms[sym].sig;
+    emit_label(g, new_block(g));
+    PList *params = (PList *)d->extra;
+    int np = params ? params->n : 0;
+    if (np != g->m->sigs[sig].nparams) {
+        lg_error(g, d->loc, "parameter count does not match the function type");
+        return;
+    }
+    for (int i = 0; i < np; i++) {
+        Sym *ps = (Sym *)params->v[i];
+        int ty = g->m->sigs[sig].params[i];
+        if (zt_is_agg(g->m, ty)) {
+            ps->slot = -2 - i;
+            continue;
+        }
+        long long al = talign(g, ps->ty);
+        ps->slot = zir_new_alloca(g->m, f, tsize(g, ps->ty), al);
+        zstore(g, ty, vptr(g, ZV_ALLOCA, ps->slot), zv_make(ZV_PARAM, ty, i), al, 0);
+    }
+    for (int i = 0; i < np; i++) vla_eval(g, ((Sym *)params->v[i])->ty);
+    gen_stmt(g, d->body);
+    check_goto_vlas(g);
+    if (!g->terminated) emit_default_return(g);
+    emit_dispatch(g);
+    g->m->syms[sym].fn = f;
+    g->f = null;
+}
+
+static void gen_global(LG *g, Sym *s) {
+    int sym = global_sym(g, s);
+    if (g->m->syms[sym].defined) return;
+    Type *t = s->ty;
+    Type *u = ty_unq(t);
+    long long size = tsize(g, t);
+    if (u->kind == TY_ARRAY && u->count < 0) size = tsize(g, u->base);   // tentative `T x[];`
+    long long align = talign(g, t);
+    Decl *d = s->decl;
+    if (d && d->attr_aligned > align) align = d->attr_aligned;
+    ZSym *zs = &g->m->syms[sym];
+    if (s->storage & SC_STATIC) zs->linkage = ZL_INTERNAL;
+    zs->tls = (s->storage & SC_THREAD) != 0;
+    if (!zs->tls) {
+        // Defined const objects (including arrays of const) are read-only:
+        // they go to .rodata and their loads can be folded.
+        int q = 0;
+        Type *e = t;
+        while (e) {
+            q |= ty_quals(e);
+            Type *eu = ty_unq(e);
+            if (!eu || eu->kind != TY_ARRAY) break;
+            e = eu->base;
+        }
+        zs->is_const = (q & Q_CONST) != 0 && (q & Q_VOLATILE) == 0;
+    }
+    zir_var_init(g->m, sym, size, align);
+    if (d && d->init) init_static(g, sym, 0, t, d->init);
+    zir_var_finish(g->m, sym);
+    zir_sym_define(g->m, sym);
+}
+
+static void gen_metadata(LG *g, const char *name, const char *payload) {
+    if (!name || !*name || !payload) return;
+    long long n = (long long)c::strlen(payload) + 1;
+    int sym = zir_sym_get(g->m, name, 0);
+    ZSym *s = &g->m->syms[sym];
+    s->linkage = ZL_INTERNAL;
+    s->is_const = 1;
+    s->referenced = 1;
+    zir_var_init(g->m, sym, n, 1);
+    c::memcpy(g->m->syms[sym].bytes, payload, (size_t)n);
+    zir_sym_define(g->m, sym);
+}
+
+// Lowers a checked unit. Returns the verified module, or null with *err set
+// to "line:col: message" (heap allocated) and *unsupported set when the
+// failure is a construct the typed front end does not handle yet.
+ZMod *lower_unit(Checker *ck, const char *triple, const char *source_name, const char *meta_name, const char *meta,
+                 char **err, int *unsupported) {
+    *err = null;
+    *unsupported = 0;
+    LG gen;
+    c::memset(&gen, 0, sizeof(LG));
+    LG *g = &gen;
+    g->ck = ck;
+    g->tc = ck->tc;
+    g->a = ck->a;
+    smap_init(&g->recs, g->a);
+    smap_init(&g->labels, g->a);
+    g->m = zir_module_new(triple, source_name);
+    g->m->darwin = g->tc->tg.darwin;
+    for (int i = 0; i < ck->globals.n && !g->error; i++) {
+        Sym *s = (Sym *)ck->globals.v[i];
+        if (s->decl) g->loc = s->decl->loc;
+        gen_global(g, s);
+    }
+    for (int i = 0; i < ck->funcs.n && !g->error; i++) gen_function(g, (Decl *)ck->funcs.v[i]);
+    if (!g->error) gen_metadata(g, meta_name, meta);
+    ZMod *out = g->m;
+    if (g->error) {
+        *err = string::dup(g->error);
+        *unsupported = g->unsupported;
+        zir_module_free(out);
+        return null;
+    }
+    const char *check = c::getenv("ZC_ZIR_VERIFY");
+    char *bad = check && *check ? zir_verify(out) : null;
+    if (bad) {
+        *err = bad;
+        zir_module_free(out);
+        return null;
+    }
+    return out;
+}

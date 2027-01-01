@@ -1,0 +1,688 @@
+// TOML (v1.0) for Z values and serial::Node trees.
+//
+//     char *text = toml::encode(config);
+//     Config back = {};
+//     if (!toml::decode(text, &back)) io::eprintf("%s\n", serial::last_error());
+//
+// Struct fields use their `toml:"..."` tags. The top-level value must be a
+// struct (a table). TOML has no null: null pointers are left out when
+// encoding. Dates and times are read as strings.
+ns z::toml;
+
+import z;
+import z::reflect;
+import z::serial;
+import z::string;
+import cstring;
+import cstdio;
+import cstdlib;
+
+// ---- Writing ----
+
+static int is_bare_key(const char *k) {
+    if (!k[0]) return 0;
+    for (const char *p = k; *p; p++) {
+        char c = *p;
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) return 0;
+    }
+    return 1;
+}
+
+static void write_string(string::String *out, const char *s, size_t n) {
+    out->push_char('"');
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"') out->push("\\\"");
+        else if (c == '\\') out->push("\\\\");
+        else if (c == '\n') out->push("\\n");
+        else if (c == '\r') out->push("\\r");
+        else if (c == '\t') out->push("\\t");
+        else if (c == '\b') out->push("\\b");
+        else if (c == '\f') out->push("\\f");
+        else if (c < 0x20 || c == 0x7f) {
+            char tmp[8];
+            cstdio::snprintf(tmp, sizeof(tmp), "\\u%04X", (unsigned int)c);
+            out->push(tmp);
+        } else {
+            out->push_char((char)c);
+        }
+    }
+    out->push_char('"');
+}
+
+static void write_key(string::String *out, const char *k) {
+    if (is_bare_key(k)) out->push(k);
+    else write_string(out, k, cstring::strlen(k));
+}
+
+static int is_table_array(const serial::Node *n) {
+    if (n->kind != serial::SERIAL_ARRAY || !n->count) return 0;
+    for (size_t i = 0; i < n->count; i++) {
+        if (n->items[i]->kind != serial::SERIAL_OBJECT) return 0;
+    }
+    return 1;
+}
+
+static int write_inline(string::String *out, const serial::Node *n) {
+    switch (n->kind) {
+    case serial::SERIAL_NULL:
+        return serial::fail("toml: null cannot be written inside an array");
+    case serial::SERIAL_BOOL:
+        out->push(n->b ? "true" : "false");
+        return 1;
+    case serial::SERIAL_INT: {
+        char tmp[32];
+        if (n->is_unsigned) return serial::fail("toml: {} does not fit in a TOML integer", (unsigned long long)n->i);
+        cstdio::snprintf(tmp, sizeof(tmp), "%lld", n->i);
+        out->push(tmp);
+        return 1;
+    }
+    case serial::SERIAL_FLOAT: {
+        char tmp[40];
+        if (n->f != n->f) out->push("nan");
+        else if (serial::format_float(n->f, tmp, sizeof(tmp))) out->push(tmp);
+        else out->push(n->f > 0 ? "inf" : "-inf");
+        return 1;
+    }
+    case serial::SERIAL_STRING:
+        write_string(out, n->s, n->len);
+        return 1;
+    case serial::SERIAL_ARRAY:
+        out->push_char('[');
+        for (size_t i = 0; i < n->count; i++) {
+            if (i) out->push(", ");
+            if (!write_inline(out, n->items[i])) return 0;
+        }
+        out->push_char(']');
+        return 1;
+    case serial::SERIAL_OBJECT: {
+        out->push_char('{');
+        int first = 1;
+        for (size_t i = 0; i < n->count; i++) {
+            if (n->items[i]->kind == serial::SERIAL_NULL) continue;
+            out->push(first ? " " : ", ");
+            first = 0;
+            write_key(out, n->keys[i]);
+            out->push(" = ");
+            if (!write_inline(out, n->items[i])) return 0;
+        }
+        out->push(first ? "}" : " }");
+        return 1;
+    }
+    }
+    return 0;
+}
+
+static void push_path(string::String *path, const char *key, size_t *mark) {
+    *mark = path->len;
+    if (path->len) path->push_char('.');
+    if (is_bare_key(key)) {
+        path->push(key);
+    } else {
+        string::String q = string::new();
+        write_string(&q, key, cstring::strlen(key));
+        path->push(q.cstr());
+        q.free();
+    }
+}
+
+static int write_table(string::String *out, const serial::Node *t, string::String *path) {
+    for (size_t i = 0; i < t->count; i++) {
+        const serial::Node *v = t->items[i];
+        if (v->kind == serial::SERIAL_NULL || v->kind == serial::SERIAL_OBJECT || is_table_array(v)) continue;
+        write_key(out, t->keys[i]);
+        out->push(" = ");
+        if (!write_inline(out, v)) return 0;
+        out->push_char('\n');
+    }
+    for (size_t i = 0; i < t->count; i++) {
+        const serial::Node *v = t->items[i];
+        if (v->kind != serial::SERIAL_OBJECT) continue;
+        size_t mark;
+        push_path(path, t->keys[i], &mark);
+        if (out->len) out->push_char('\n');
+        out->push_char('[');
+        out->push(path->cstr());
+        out->push("]\n");
+        int ok = write_table(out, v, path);
+        path->truncate(mark);
+        if (!ok) return 0;
+    }
+    for (size_t i = 0; i < t->count; i++) {
+        const serial::Node *v = t->items[i];
+        if (!is_table_array(v)) continue;
+        size_t mark;
+        push_path(path, t->keys[i], &mark);
+        for (size_t k = 0; k < v->count; k++) {
+            if (out->len) out->push_char('\n');
+            out->push("[[");
+            out->push(path->cstr());
+            out->push("]]\n");
+            if (!write_table(out, v->items[k], path)) {
+                path->truncate(mark);
+                return 0;
+            }
+        }
+        path->truncate(mark);
+    }
+    return 1;
+}
+
+// The TOML document for a node tree whose root is an object; null on error.
+char *write(const serial::Node *n) {
+    if (!n || n->kind != serial::SERIAL_OBJECT) {
+        serial::fail("toml: the top-level value must be a table (a struct)");
+        return null;
+    }
+    string::String out = string::new();
+    string::String path = string::new();
+    int ok = write_table(&out, n, &path);
+    path.free();
+    if (!ok) {
+        out.free();
+        return null;
+    }
+    if (!out.data) out.push("");
+    return out.take();
+}
+
+// The TOML text of the first argument (a struct), or null on error.
+char *encode(...args) {
+    if (!args.count) {
+        serial::clear_error();
+        serial::fail("toml: no value to encode");
+        return null;
+    }
+    serial::Node *n = serial::to_node(args.items[0], "toml");
+    if (!n) return null;
+    char *text = write(n);
+    n->free();
+    return text;
+}
+
+// ---- Parsing ----
+
+struct Parser {
+    const char *src;
+    size_t pos;
+    size_t len;
+    int depth;
+};
+
+static int fail_at(Parser *p, const char *what) {
+    size_t line = 1;
+    for (size_t i = 0; i < p->pos && i < p->len; i++) {
+        if (p->src[i] == '\n') line++;
+    }
+    return serial::fail("toml: {} on line {}", what, line);
+}
+
+static char peek(Parser *p, size_t ahead) {
+    return p->pos + ahead < p->len ? p->src[p->pos + ahead] : 0;
+}
+
+static int starts(Parser *p, const char *s) {
+    size_t n = cstring::strlen(s);
+    return p->pos + n <= p->len && cstring::strncmp(p->src + p->pos, s, n) == 0;
+}
+
+static void skip_ws(Parser *p) {
+    while (peek(p, 0) == ' ' || peek(p, 0) == '\t') p->pos++;
+}
+
+static void skip_comment(Parser *p) {
+    if (peek(p, 0) != '#') return;
+    while (p->pos < p->len && p->src[p->pos] != '\n') p->pos++;
+}
+
+// Whitespace, newlines and comments (inside arrays).
+static void skip_all(Parser *p) {
+    while (p->pos < p->len) {
+        char c = p->src[p->pos];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') p->pos++;
+        else if (c == '#') skip_comment(p);
+        else break;
+    }
+}
+
+static int end_of_line(Parser *p) {
+    skip_ws(p);
+    skip_comment(p);
+    if (peek(p, 0) == '\r') p->pos++;
+    if (p->pos >= p->len) return 1;
+    if (peek(p, 0) != '\n') return fail_at(p, "expected the end of the line");
+    p->pos++;
+    return 1;
+}
+
+static int hexn(Parser *p, int n, unsigned int *out) {
+    unsigned int v = 0;
+    for (int i = 0; i < n; i++) {
+        char c = peek(p, 0);
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= (unsigned int)(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= (unsigned int)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= (unsigned int)(c - 'A' + 10);
+        else return 0;
+        p->pos++;
+    }
+    *out = v;
+    return 1;
+}
+
+// A basic ("...") or multi-line basic ("""...""") string; the opening quotes
+// have been consumed.
+static int basic_string(Parser *p, string::String *out, int multi) {
+    if (multi) {
+        if (peek(p, 0) == '\r') p->pos++;
+        if (peek(p, 0) == '\n') p->pos++;
+    }
+    while (1) {
+        if (p->pos >= p->len) return fail_at(p, "unterminated string");
+        char c = p->src[p->pos];
+        if (multi && starts(p, "\"\"\"")) {
+            // Up to two quotes may directly precede the closing delimiter.
+            while (starts(p, "\"\"\"\"")) {
+                out->push_char('"');
+                p->pos++;
+            }
+            p->pos += 3;
+            return 1;
+        }
+        if (!multi && c == '"') {
+            p->pos++;
+            return 1;
+        }
+        if (c == '\n' && !multi) return fail_at(p, "newline in a single-line string");
+        if (c != '\\') {
+            out->push_char(c);
+            p->pos++;
+            continue;
+        }
+        p->pos++;
+        char e = peek(p, 0);
+        p->pos++;
+        if (e == '"') out->push_char('"');
+        else if (e == '\\') out->push_char('\\');
+        else if (e == 'b') out->push_char('\b');
+        else if (e == 'f') out->push_char('\f');
+        else if (e == 'n') out->push_char('\n');
+        else if (e == 'r') out->push_char('\r');
+        else if (e == 't') out->push_char('\t');
+        else if (e == 'e') out->push_char('\x1b');
+        else if (e == 'u' || e == 'U') {
+            unsigned int cp;
+            if (!hexn(p, e == 'u' ? 4 : 8, &cp)) return fail_at(p, "invalid unicode escape");
+            char buf[4];
+            int n = serial::utf8_encode(cp, buf);
+            out->push_n(buf, (size_t)n);
+        } else if (multi && (e == ' ' || e == '\t' || e == '\n' || e == '\r')) {
+            // A line-ending backslash trims the newline and following whitespace.
+            p->pos--;
+            while (peek(p, 0) == ' ' || peek(p, 0) == '\t') p->pos++;
+            if (peek(p, 0) != '\n' && peek(p, 0) != '\r') return fail_at(p, "invalid escape");
+            while (peek(p, 0) == ' ' || peek(p, 0) == '\t' || peek(p, 0) == '\n' || peek(p, 0) == '\r') p->pos++;
+        } else {
+            return fail_at(p, "invalid escape");
+        }
+    }
+}
+
+static int literal_string(Parser *p, string::String *out, int multi) {
+    if (multi) {
+        if (peek(p, 0) == '\r') p->pos++;
+        if (peek(p, 0) == '\n') p->pos++;
+    }
+    while (1) {
+        if (p->pos >= p->len) return fail_at(p, "unterminated string");
+        if (multi && starts(p, "'''")) {
+            while (starts(p, "''''")) {
+                out->push_char('\'');
+                p->pos++;
+            }
+            p->pos += 3;
+            return 1;
+        }
+        char c = p->src[p->pos];
+        if (!multi && c == '\'') {
+            p->pos++;
+            return 1;
+        }
+        if (c == '\n' && !multi) return fail_at(p, "newline in a single-line string");
+        out->push_char(c);
+        p->pos++;
+    }
+}
+
+static int is_bare_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+}
+
+// One key segment into `out`.
+static int key_part(Parser *p, string::String *out) {
+    char c = peek(p, 0);
+    if (c == '"') {
+        p->pos++;
+        return basic_string(p, out, 0);
+    }
+    if (c == '\'') {
+        p->pos++;
+        return literal_string(p, out, 0);
+    }
+    if (!is_bare_char(c)) return fail_at(p, "expected a key");
+    while (is_bare_char(peek(p, 0))) {
+        out->push_char(peek(p, 0));
+        p->pos++;
+    }
+    return 1;
+}
+
+#define MAX_KEY_PARTS 32
+
+struct Key {
+    char *parts[MAX_KEY_PARTS];
+    int count;
+};
+
+static void key_free(Key *k) {
+    for (int i = 0; i < k->count; i++) z::free(k->parts[i]);
+    k->count = 0;
+}
+
+// A dotted key: `a."b c".d`.
+static int parse_key(Parser *p, Key *k) {
+    k->count = 0;
+    while (1) {
+        skip_ws(p);
+        if (k->count == MAX_KEY_PARTS) return fail_at(p, "key has too many parts");
+        string::String part = string::new();
+        if (!key_part(p, &part)) {
+            part.free();
+            return 0;
+        }
+        if (!part.data) part.push("");
+        k->parts[k->count++] = part.take();
+        skip_ws(p);
+        if (peek(p, 0) != '.') return 1;
+        p->pos++;
+    }
+}
+
+static serial::Node *parse_value(Parser *p);
+
+static int set_new(Parser *p, serial::Node *table, const char *key, serial::Node *value) {
+    if (table->get(key)) {
+        value->free();
+        return fail_at(p, "duplicate key");
+    }
+    table->set(key, value);
+    return 1;
+}
+
+// Walks `parts[0..n)` from `table`, creating tables; arrays of tables resolve
+// to their last element.
+static serial::Node *descend(Parser *p, serial::Node *table, Key *k, int n) {
+    for (int i = 0; i < n; i++) {
+        serial::Node *next = table->get(k->parts[i]);
+        if (!next) {
+            next = serial::new_object();
+            table->set(k->parts[i], next);
+        } else if (next->kind == serial::SERIAL_ARRAY && next->count && next->items[next->count - 1]->kind == serial::SERIAL_OBJECT) {
+            next = next->items[next->count - 1];
+        } else if (next->kind != serial::SERIAL_OBJECT) {
+            fail_at(p, "key is already defined as a value, not a table");
+            return null;
+        }
+        table = next;
+    }
+    return table;
+}
+
+// `key = value` into `table` (dotted keys create sub-tables).
+static int key_value(Parser *p, serial::Node *table) {
+    Key k;
+    if (!parse_key(p, &k)) {
+        key_free(&k);
+        return 0;
+    }
+    skip_ws(p);
+    if (peek(p, 0) != '=') {
+        key_free(&k);
+        return fail_at(p, "expected `=` after the key");
+    }
+    p->pos++;
+    skip_ws(p);
+    serial::Node *value = parse_value(p);
+    if (!value) {
+        key_free(&k);
+        return 0;
+    }
+    serial::Node *dest = descend(p, table, &k, k.count - 1);
+    int ok = dest && set_new(p, dest, k.parts[k.count - 1], value);
+    if (!dest) value->free();
+    key_free(&k);
+    return ok;
+}
+
+static int is_digit(char c) {
+    return c >= '0' && c <= '9';
+}
+
+static serial::Node *parse_scalar(Parser *p) {
+    size_t start = p->pos;
+    while (p->pos < p->len) {
+        char c = p->src[p->pos];
+        if (is_bare_char(c) || c == '+' || c == '.' || c == ':') {
+            p->pos++;
+        } else if (c == ' ' && p->pos - start == 10 && p->src[start + 4] == '-' && is_digit(peek(p, 1))) {
+            p->pos++;   // `1979-05-27 07:32:00`
+        } else {
+            break;
+        }
+    }
+    size_t n = p->pos - start;
+    const char *t = p->src + start;
+    if (!n) {
+        fail_at(p, "expected a value");
+        return null;
+    }
+    if (n == 4 && cstring::strncmp(t, "true", 4) == 0) return serial::new_bool(1);
+    if (n == 5 && cstring::strncmp(t, "false", 5) == 0) return serial::new_bool(0);
+    const char *u = t;
+    size_t un = n;
+    if (un && (u[0] == '+' || u[0] == '-')) { u++; un--; }
+    if (un == 3 && cstring::strncmp(u, "inf", 3) == 0) return serial::new_float(t[0] == '-' ? -1.0 / 0.0 : 1.0 / 0.0);
+    if (un == 3 && cstring::strncmp(u, "nan", 3) == 0) return serial::new_float(0.0 / 0.0);
+    // Dates and times: `1979-05-27`, `07:32:00`, `1979-05-27T07:32:00Z`.
+    if ((n >= 10 && is_digit(t[0]) && t[4] == '-') || (n >= 5 && is_digit(t[0]) && t[2] == ':')) {
+        return serial::new_string_n(t, n);
+    }
+    long long v;
+    int uns;
+    if (serial::parse_integer(t, n, 1, &v, &uns)) {
+        if (uns) {
+            fail_at(p, "integer out of range");
+            return null;
+        }
+        return serial::new_int(v);
+    }
+    char tmp[128];
+    size_t k = 0;
+    for (size_t i = 0; i < n && k + 1 < sizeof(tmp); i++) {
+        if (t[i] != '_') tmp[k++] = t[i];
+    }
+    tmp[k] = 0;
+    char *end;
+    double d = cstdlib::strtod(tmp, &end);
+    if (*end || !k || !(is_digit(tmp[0]) || ((tmp[0] == '-' || tmp[0] == '+') && is_digit(tmp[1])))) {
+        p->pos = start;
+        fail_at(p, "invalid value");
+        return null;
+    }
+    return serial::new_float(d);
+}
+
+static serial::Node *parse_value(Parser *p) {
+    if (++p->depth > 256) {
+        fail_at(p, "nesting too deep");
+        return null;
+    }
+    serial::Node *out = null;
+    char c = peek(p, 0);
+    if (c == '"' || c == '\'') {
+        int multi = starts(p, c == '"' ? "\"\"\"" : "'''");
+        p->pos += multi ? 3 : 1;
+        string::String s = string::new();
+        int ok = c == '"' ? basic_string(p, &s, multi) : literal_string(p, &s, multi);
+        if (ok) out = serial::new_string_n(s.data ? s.data : "", s.len);
+        s.free();
+    } else if (c == '[') {
+        p->pos++;
+        out = serial::new_array();
+        while (1) {
+            skip_all(p);
+            if (peek(p, 0) == ']') {
+                p->pos++;
+                break;
+            }
+            serial::Node *item = parse_value(p);
+            if (!item) {
+                out->free();
+                return null;
+            }
+            out->push(item);
+            skip_all(p);
+            if (peek(p, 0) == ',') {
+                p->pos++;
+                continue;
+            }
+            if (peek(p, 0) == ']') {
+                p->pos++;
+                break;
+            }
+            fail_at(p, "expected `,` or `]` in array");
+            out->free();
+            return null;
+        }
+    } else if (c == '{') {
+        p->pos++;
+        out = serial::new_object();
+        skip_ws(p);
+        if (peek(p, 0) == '}') {
+            p->pos++;
+        } else {
+            while (1) {
+                if (!key_value(p, out)) {
+                    out->free();
+                    return null;
+                }
+                skip_ws(p);
+                if (peek(p, 0) == ',') {
+                    p->pos++;
+                    skip_ws(p);
+                    continue;
+                }
+                if (peek(p, 0) == '}') {
+                    p->pos++;
+                    break;
+                }
+                fail_at(p, "expected `,` or `}` in inline table");
+                out->free();
+                return null;
+            }
+        }
+    } else {
+        out = parse_scalar(p);
+    }
+    p->depth--;
+    return out;
+}
+
+static int header(Parser *p, serial::Node *root, serial::Node **current) {
+    int array = starts(p, "[[");
+    p->pos += array ? 2 : 1;
+    Key k;
+    if (!parse_key(p, &k)) {
+        key_free(&k);
+        return 0;
+    }
+    if (!(array ? starts(p, "]]") : peek(p, 0) == ']')) {
+        key_free(&k);
+        return fail_at(p, array ? "expected `]]`" : "expected `]`");
+    }
+    p->pos += array ? 2 : 1;
+    serial::Node *parent = descend(p, root, &k, k.count - 1);
+    if (!parent) {
+        key_free(&k);
+        return 0;
+    }
+    const char *last = k.parts[k.count - 1];
+    serial::Node *node = parent->get(last);
+    if (array) {
+        if (!node) {
+            node = serial::new_array();
+            parent->set(last, node);
+        } else if (node->kind != serial::SERIAL_ARRAY) {
+            key_free(&k);
+            return fail_at(p, "key is already defined, not as an array of tables");
+        }
+        serial::Node *table = serial::new_object();
+        node->push(table);
+        *current = table;
+    } else {
+        if (!node) {
+            node = serial::new_object();
+            parent->set(last, node);
+        } else if (node->kind != serial::SERIAL_OBJECT) {
+            key_free(&k);
+            return fail_at(p, "key is already defined as a value, not a table");
+        }
+        *current = node;
+    }
+    key_free(&k);
+    return 1;
+}
+
+// Parses `len` bytes of TOML into an object node. Null on error.
+serial::Node *parse_n(const char *text, size_t len) {
+    serial::clear_error();
+    Parser p;
+    p.src = text;
+    p.pos = 0;
+    p.len = len;
+    p.depth = 0;
+    serial::Node *root = serial::new_object();
+    serial::Node *current = root;
+    while (1) {
+        skip_all(&p);
+        if (p.pos >= p.len) break;
+        int ok;
+        if (peek(&p, 0) == '[') ok = header(&p, root, &current);
+        else ok = key_value(&p, current);
+        if (!ok || !end_of_line(&p)) {
+            root->free();
+            return null;
+        }
+    }
+    return root;
+}
+
+serial::Node *parse(const char *text) {
+    if (!text) {
+        serial::clear_error();
+        serial::fail("toml: no input");
+        return null;
+    }
+    return parse_n(text, cstring::strlen(text));
+}
+
+// Parses `text` and stores it into `*args[0]`: `toml::decode(text, &config)`.
+int decode(const char *text, ...args) {
+    reflect::Any target;
+    if (!serial::target_of(args, &target)) return 0;
+    serial::Node *n = parse(text);
+    if (!n) return 0;
+    int ok = serial::from_node(n, target, "toml");
+    n->free();
+    return ok;
+}

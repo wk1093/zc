@@ -1,0 +1,11 @@
+ns remote;
+
+// exported leaf: same C and fast ABI, so the fast entry aliases the C body
+long scale(long x) {
+    return x * 5 + 1;
+}
+
+// seven integer args: the fast entry passes the seventh in a register
+long spread(long a, long b, long c, long d, long e, long f, long g) {
+    return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7;
+}

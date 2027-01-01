@@ -1,0 +1,15 @@
+import z::io;
+import z::reflect;
+import geo;
+
+int c::main() {
+    auto (q, r) = geo::divmod(17, 5);
+    io::printf("%d %d\n", q, r);
+    geo::Point p = {2, 3};
+    auto (s, k) = geo::scaled(p, 2.0);
+    io::printf("%d %d %.1f\n", s.x, s.y, k);
+    io::printf("%d\n", geo::dot((1, 2), (3, 4)));
+    (int, int) t = geo::swap((5, 6));
+    io::println("{} {}", t, geo::scaled(p, 0.5));
+    return 0;
+}

@@ -1,0 +1,4 @@
+error: no overload of `f` accepts 3 arguments
+ --> ./src/main.z:4:24
+note: candidate `int (int)` takes 1 argument
+note: candidate `int (int, int)` takes 2 arguments

@@ -1,0 +1,8 @@
+[project]
+name   = mylib
+target = dylib
+output = mylib
+
+[build]
+src = src
+out = build

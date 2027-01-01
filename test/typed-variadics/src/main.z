@@ -1,0 +1,43 @@
+import z::io;
+import z::reflect;
+import shapes;
+
+enum Color { RED, GREEN = 5, BLUE };
+
+void describe(...args) {
+    for (size_t i = 0; i < args.count; i++) {
+        reflect::Any a = args.items[i];
+        io::println("{}: {:t} = {:?} (code {}, size {})", i, a, a, a.type->name, a.type->size);
+    }
+}
+
+int c::main() {
+    char c = 'z';
+    short s = -3;
+    float f = 1.5f;
+    unsigned char uc = 200;
+    long long big = -9000000000LL;
+    bool flag = true;
+    const char *str = "hi\n";
+    int arr[3] = {1, 2, 3};
+    shapes::Point p = {3, 4};
+    shapes::Shape sh = {"box", {{0, 0}, {2, 2}}, 0.5, 1, -3};
+    Color col = Color::GREEN;
+    describe(c, s, f, uc, big, flag, str, p, col, &p);
+    io::println("{} + {} = {}", 2, 40, 2 + 40);
+    io::println("{1} {0} {{literal}} {2:x}", "world", "hello", 255);
+    io::println("{}", sh);
+    io::println("arr={} first={}", arr, arr[0]);
+    shapes::log("info", "point {} has x={}", p, p.x);
+    io::println("count={} none={}", shapes::count(1, "two", 3.0), shapes::count());
+    char buf[64];
+    size_t n = reflect::format(buf, sizeof(buf), "{}-{}", 'a', 7);
+    io::println("formatted '{}' ({} bytes)", buf, n);
+    char name[128];
+    reflect::demangle("_ZN1z7reflect_F6formatYN6size_tPQcYN6size_tQKcTN_S4ArgsE", name, sizeof(name));
+    io::println("{}", name);
+    reflect::demangle("QKc", name, sizeof(name));
+    io::println("{}", name);
+    io::println("kinds {} {}", reflect::Z_KIND_STRUCT, reflect::Z_FLAG_CHAR);
+    return 0;
+}

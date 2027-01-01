@@ -1,0 +1,13 @@
+[bindgen]
+module = z::cstdlib
+headers = stdlib.h
+
+include_dirs =
+
+defines =
+
+allow =
+
+deny = ultoa
+
+prepend_comment = true

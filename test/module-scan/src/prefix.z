@@ -1,0 +1,11 @@
+ns modulescan_helper;
+
+/*
+export cdep "not_a_real_header.h";
+*/
+export cdep
+    "stddef.h";
+
+int extra() {
+    return 1;
+}

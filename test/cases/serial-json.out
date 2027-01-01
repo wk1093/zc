@@ -1,0 +1,16 @@
+{"id":7,"name":"ada","score":1.5,"role":"Guest","home":{"city":"Paris","zip":75000},"tags":[1,2,3],"nicks":["a","b \"q\"\n"],"pair":[4,"four"],"flags":5,"nums":[10,20]}
+{
+  "city": "Paris",
+  "zip": 75000
+}
+7 ada null 1.5 Guest Paris 3 2 (4, "four") 5
+b "q"
+ [10, 20]
+0 id: expected an integer for `int`, found a string
+0 home.city: expected a string for `char[16]`, found an integer
+0 role: `Boss` is not an enumerator of `t::main::Role`
+0 json: unexpected character at line 2, column 10
+1 
+99
+[1,-2,3.25,1000.0,"é😀",true,null,18446744073709551615]
+0 300 is out of range for `unsigned char`

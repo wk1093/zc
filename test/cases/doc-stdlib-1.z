@@ -1,0 +1,21 @@
+// From docs/stdlib.md, example 1.
+import z;
+import z::io;
+import z::string;
+import z::vec;
+
+int c::main() {
+    char *greeting = string::concat("hello, ", "world");
+    io::println("{}", greeting);                       // hello, world
+    option<int> at = string::contains(greeting, "world");
+    if (at.has) io::println("{}", at.val);             // 7
+    z::free(greeting);
+
+    vec::Vec<const char *> names = vec::Vec<const char *>::new();
+    names.push("ada");
+    names.push("grace");
+    names.insert(0, "alan");
+    for (size_t i = 0; i < names.length; i++) io::println("{}", names.get(i));
+    names.free();
+    return 0;
+}

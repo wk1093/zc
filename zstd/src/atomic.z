@@ -1,0 +1,146 @@
+// Atomic operations and memory ordering.
+//
+// `Atomic<T>` wraps an integer or pointer of 1, 2, 4 or 8 bytes. Its methods are
+// sequentially consistent unless their name says otherwise (`_relaxed`, `_acquire`,
+// `_release`). The arithmetic methods need an integer `T`; like every generic method,
+// they are only instantiated when used, so `Atomic<char *>` works for loads, stores,
+// swap and cas. Spinlock is a minimal test-and-set lock, and `fence()` is a full
+// memory barrier.
+//
+// Everything here lowers to the compiler's atomic builtins (`__atomic_*`), which the
+// LLVM backend emits as native atomic instructions and the C backend as GNU C
+// `__atomic_*` calls.
+ns z::atomic;
+
+// Memory orders for the `__atomic_*` builtins (equal to `__ATOMIC_*`).
+#Xdefine RELAXED 0
+#Xdefine CONSUME 1
+#Xdefine ACQUIRE 2
+#Xdefine RELEASE 3
+#Xdefine ACQ_REL 4
+#Xdefine SEQ_CST 5
+
+generic<T: scalar> {
+
+struct Atomic {
+    T value;
+};
+
+T Atomic::load() {
+    return __atomic_load_n(&self->value, __ATOMIC_SEQ_CST);
+}
+
+T Atomic::load_relaxed() {
+    return __atomic_load_n(&self->value, __ATOMIC_RELAXED);
+}
+
+T Atomic::load_acquire() {
+    return __atomic_load_n(&self->value, __ATOMIC_ACQUIRE);
+}
+
+void Atomic::store(T v) {
+    __atomic_store_n(&self->value, v, __ATOMIC_SEQ_CST);
+}
+
+void Atomic::store_relaxed(T v) {
+    __atomic_store_n(&self->value, v, __ATOMIC_RELAXED);
+}
+
+void Atomic::store_release(T v) {
+    __atomic_store_n(&self->value, v, __ATOMIC_RELEASE);
+}
+
+// Stores `v` and returns the previous value.
+T Atomic::swap(T v) {
+    return __atomic_exchange_n(&self->value, v, __ATOMIC_SEQ_CST);
+}
+
+// If the value equals `*expected`, replaces it with `desired` and returns true.
+// Otherwise stores the current value in `*expected` and returns false.
+bool Atomic::compare_exchange(T *expected, T desired) {
+    return __atomic_compare_exchange_n(&self->value, expected, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+// Like compare_exchange, but may fail spuriously; for retry loops.
+bool Atomic::compare_exchange_weak(T *expected, T desired) {
+    return __atomic_compare_exchange_n(&self->value, expected, desired, true, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+// Replaces `expected` with `desired`; true when it did.
+bool Atomic::cas(T expected, T desired) {
+    return __atomic_compare_exchange_n(&self->value, &expected, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+// The fetch_ methods return the previous value.
+T Atomic::fetch_add(T v) {
+    return __atomic_fetch_add(&self->value, v, __ATOMIC_SEQ_CST);
+}
+
+T Atomic::fetch_add_relaxed(T v) {
+    return __atomic_fetch_add(&self->value, v, __ATOMIC_RELAXED);
+}
+
+T Atomic::fetch_sub(T v) {
+    return __atomic_fetch_sub(&self->value, v, __ATOMIC_SEQ_CST);
+}
+
+T Atomic::fetch_and(T v) {
+    return __atomic_fetch_and(&self->value, v, __ATOMIC_SEQ_CST);
+}
+
+T Atomic::fetch_or(T v) {
+    return __atomic_fetch_or(&self->value, v, __ATOMIC_SEQ_CST);
+}
+
+T Atomic::fetch_xor(T v) {
+    return __atomic_fetch_xor(&self->value, v, __ATOMIC_SEQ_CST);
+}
+
+// Adds one and returns the new value.
+T Atomic::inc() {
+    return __atomic_add_fetch(&self->value, 1, __ATOMIC_SEQ_CST);
+}
+
+// Subtracts one and returns the new value.
+T Atomic::dec() {
+    return __atomic_sub_fetch(&self->value, 1, __ATOMIC_SEQ_CST);
+}
+
+}
+
+// A test-and-set spin lock; zero-initialize (`Spinlock l = {0};`).
+struct Spinlock {
+    unsigned char locked;
+};
+
+void Spinlock::lock() {
+    while (__atomic_test_and_set(&self->locked, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&self->locked, __ATOMIC_RELAXED)) {}
+    }
+}
+
+bool Spinlock::try_lock() {
+    return !__atomic_test_and_set(&self->locked, __ATOMIC_ACQUIRE);
+}
+
+void Spinlock::unlock() {
+    __atomic_clear(&self->locked, __ATOMIC_RELEASE);
+}
+
+// Full (sequentially consistent) memory barrier.
+void fence() {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+void fence_acquire() {
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+}
+
+void fence_release() {
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+}
+
+// Orders against signal handlers on the same thread.
+void signal_fence() {
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+}

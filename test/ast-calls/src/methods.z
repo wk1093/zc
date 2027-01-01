@@ -1,0 +1,32 @@
+ns methods;
+export cdep "unistd.h";
+
+# Xdefine twice(x) \
+    ((x) + (x))
+#Xdefine field(obj, suffix) ((obj).to ## suffix)
+#Xdefine label(x) #x
+
+extern int
+    c::optind;
+
+struct Counter {
+    int total;
+    int history[2];
+    int generation;
+};
+
+int shared_total = 10;
+
+int Counter::
+    add(int amount) {
+    self->total += amount;
+    return self->total;
+}
+
+int Counter::double_add(int amount) {
+    return self.add(amount) + amount;
+}
+
+option<Counter> sample(int amount) {
+    return some((Counter){.total = amount});
+}

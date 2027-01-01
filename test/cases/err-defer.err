@@ -1,0 +1,2 @@
+error: `return` is not allowed inside a `defer`
+error: could not compile `t` due to 1 previous error

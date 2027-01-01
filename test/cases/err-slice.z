@@ -1,0 +1,20 @@
+// @error
+// @backends: llvm c native
+int arr[4];
+int c::main() {
+    int *p = arr;
+    int a[:] = p;
+    int b[:] = p[1:];
+    double d[:] = arr;
+    int x = 5;
+    int c2[:] = x[0:1];
+    int f[:] = arr[3:1];
+    int g[:] = arr[0:9];
+    int h[:] = arr[1.5:2];
+    void v[:];
+    const int ci[3] = {1, 2, 3};
+    int k[:] = ci;
+    int ok[:] = arr;
+    int l = ok;
+    return 0;
+}

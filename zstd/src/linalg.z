@@ -1,0 +1,818 @@
+// Linear algebra for graphics and geometry, GLSL style.
+//
+// Vectors: `vec2`..`vec4` (float), `dvec2`..`dvec4` (double), `ivec2`..`ivec4` (int),
+// built with `vec3::new(x, y, z)` and so on, or a compound literal.
+// Matrices: `mat2`..`mat4` (float) and `dmat2`..`dmat4` (double), column-major:
+// `m[c]` is column `c` and `m[c][r]` the element in row `r`, so `m * v` transforms
+// a column vector and `a * b` applies `b` first.
+//
+// The arithmetic operators work component-wise on vectors (`a + b`, `a * b`,
+// `v * 2.0f`, `-v`, `a == b`), and `m * m`, `m * v`, `m * s`, `m + m` on
+// matrices. Compound assignment (`v += w`) and indexing (`v[i]`, `m[c][r]`)
+// work as well. This module enables `operators = true`; code that imports it
+// uses its operators without enabling anything.
+ns z::linalg;
+
+cdep "math.h";
+
+// ---- Types ----
+
+struct vec2 { float x; float y; };
+struct vec3 { float x; float y; float z; };
+struct vec4 { float x; float y; float z; float w; };
+struct dvec2 { double x; double y; };
+struct dvec3 { double x; double y; double z; };
+struct dvec4 { double x; double y; double z; double w; };
+struct ivec2 { int x; int y; };
+struct ivec3 { int x; int y; int z; };
+struct ivec4 { int x; int y; int z; int w; };
+
+struct mat2 { vec2 c[2]; };   // columns
+struct mat3 { vec3 c[3]; };   // columns
+struct mat4 { vec4 c[4]; };   // columns
+struct dmat2 { dvec2 c[2]; };   // columns
+struct dmat3 { dvec3 c[3]; };   // columns
+struct dmat4 { dvec4 c[4]; };   // columns
+
+// ---- Constructors ----
+
+static vec2 vec2::new(float x, float y) { return (vec2){x, y}; }
+static vec3 vec3::new(float x, float y, float z) { return (vec3){x, y, z}; }
+static vec4 vec4::new(float x, float y, float z, float w) { return (vec4){x, y, z, w}; }
+static dvec2 dvec2::new(double x, double y) { return (dvec2){x, y}; }
+static dvec3 dvec3::new(double x, double y, double z) { return (dvec3){x, y, z}; }
+static dvec4 dvec4::new(double x, double y, double z, double w) { return (dvec4){x, y, z, w}; }
+static ivec2 ivec2::new(int x, int y) { return (ivec2){x, y}; }
+static ivec3 ivec3::new(int x, int y, int z) { return (ivec3){x, y, z}; }
+static ivec4 ivec4::new(int x, int y, int z, int w) { return (ivec4){x, y, z, w}; }
+
+// ---- vec2 ----
+
+vec2 operator+(vec2 a, vec2 b) { return (vec2){a.x + b.x, a.y + b.y}; }
+vec2 operator-(vec2 a, vec2 b) { return (vec2){a.x - b.x, a.y - b.y}; }
+vec2 operator*(vec2 a, vec2 b) { return (vec2){a.x * b.x, a.y * b.y}; }
+vec2 operator/(vec2 a, vec2 b) { return (vec2){a.x / b.x, a.y / b.y}; }
+vec2 operator*(vec2 a, float s) { return (vec2){a.x * s, a.y * s}; }
+vec2 operator*(float s, vec2 a) { return (vec2){s * a.x, s * a.y}; }
+vec2 operator/(vec2 a, float s) { return (vec2){a.x / s, a.y / s}; }
+vec2 operator-(vec2 a) { return (vec2){-a.x, -a.y}; }
+int operator==(vec2 a, vec2 b) { return a.x == b.x && a.y == b.y; }
+float *operator[](vec2 *v, int i) { return &(&v->x)[i]; }
+float operator[](vec2 v, int i) { return (&v.x)[i]; }
+
+float dot(vec2 a, vec2 b) { return a.x * b.x + a.y * b.y; }
+vec2 min(vec2 a, vec2 b) { return (vec2){a.x < b.x ? a.x : b.x, a.y < b.y ? a.y : b.y}; }
+vec2 max(vec2 a, vec2 b) { return (vec2){a.x > b.x ? a.x : b.x, a.y > b.y ? a.y : b.y}; }
+vec2 clamp(vec2 v, vec2 lo, vec2 hi) { return min(max(v, lo), hi); }
+vec2 abs(vec2 a) { return (vec2){a.x < 0 ? -a.x : a.x, a.y < 0 ? -a.y : a.y}; }
+vec2 splat_vec2(float s) { return (vec2){s, s}; }
+float length_sq(vec2 a) { return dot(a, a); }
+float length(vec2 a) { return c::sqrtf(dot(a, a)); }
+float distance(vec2 a, vec2 b) { return length(a - b); }
+vec2 normalize(vec2 a) {
+    float l = length(a);
+    return l == 0 ? a : a / l;
+}
+vec2 lerp(vec2 a, vec2 b, float t) { return a + (b - a) * t; }
+// `i` reflected about the plane with normal `n` (`n` normalized).
+vec2 reflect(vec2 i, vec2 n) { return i - n * (2 * dot(n, i)); }
+int approx_eq(vec2 a, vec2 b, float eps) { return c::fabsf(a.x - b.x) <= eps && c::fabsf(a.y - b.y) <= eps; }
+float cross(vec2 a, vec2 b) { return a.x * b.y - a.y * b.x; }   // z of the 3D cross product
+
+// ---- vec3 ----
+
+vec3 operator+(vec3 a, vec3 b) { return (vec3){a.x + b.x, a.y + b.y, a.z + b.z}; }
+vec3 operator-(vec3 a, vec3 b) { return (vec3){a.x - b.x, a.y - b.y, a.z - b.z}; }
+vec3 operator*(vec3 a, vec3 b) { return (vec3){a.x * b.x, a.y * b.y, a.z * b.z}; }
+vec3 operator/(vec3 a, vec3 b) { return (vec3){a.x / b.x, a.y / b.y, a.z / b.z}; }
+vec3 operator*(vec3 a, float s) { return (vec3){a.x * s, a.y * s, a.z * s}; }
+vec3 operator*(float s, vec3 a) { return (vec3){s * a.x, s * a.y, s * a.z}; }
+vec3 operator/(vec3 a, float s) { return (vec3){a.x / s, a.y / s, a.z / s}; }
+vec3 operator-(vec3 a) { return (vec3){-a.x, -a.y, -a.z}; }
+int operator==(vec3 a, vec3 b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
+float *operator[](vec3 *v, int i) { return &(&v->x)[i]; }
+float operator[](vec3 v, int i) { return (&v.x)[i]; }
+
+float dot(vec3 a, vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+vec3 min(vec3 a, vec3 b) { return (vec3){a.x < b.x ? a.x : b.x, a.y < b.y ? a.y : b.y, a.z < b.z ? a.z : b.z}; }
+vec3 max(vec3 a, vec3 b) { return (vec3){a.x > b.x ? a.x : b.x, a.y > b.y ? a.y : b.y, a.z > b.z ? a.z : b.z}; }
+vec3 clamp(vec3 v, vec3 lo, vec3 hi) { return min(max(v, lo), hi); }
+vec3 abs(vec3 a) { return (vec3){a.x < 0 ? -a.x : a.x, a.y < 0 ? -a.y : a.y, a.z < 0 ? -a.z : a.z}; }
+vec3 splat_vec3(float s) { return (vec3){s, s, s}; }
+float length_sq(vec3 a) { return dot(a, a); }
+float length(vec3 a) { return c::sqrtf(dot(a, a)); }
+float distance(vec3 a, vec3 b) { return length(a - b); }
+vec3 normalize(vec3 a) {
+    float l = length(a);
+    return l == 0 ? a : a / l;
+}
+vec3 lerp(vec3 a, vec3 b, float t) { return a + (b - a) * t; }
+// `i` reflected about the plane with normal `n` (`n` normalized).
+vec3 reflect(vec3 i, vec3 n) { return i - n * (2 * dot(n, i)); }
+int approx_eq(vec3 a, vec3 b, float eps) { return c::fabsf(a.x - b.x) <= eps && c::fabsf(a.y - b.y) <= eps && c::fabsf(a.z - b.z) <= eps; }
+vec3 cross(vec3 a, vec3 b) {
+    return (vec3){a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+
+// ---- vec4 ----
+
+vec4 operator+(vec4 a, vec4 b) { return (vec4){a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w}; }
+vec4 operator-(vec4 a, vec4 b) { return (vec4){a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w}; }
+vec4 operator*(vec4 a, vec4 b) { return (vec4){a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w}; }
+vec4 operator/(vec4 a, vec4 b) { return (vec4){a.x / b.x, a.y / b.y, a.z / b.z, a.w / b.w}; }
+vec4 operator*(vec4 a, float s) { return (vec4){a.x * s, a.y * s, a.z * s, a.w * s}; }
+vec4 operator*(float s, vec4 a) { return (vec4){s * a.x, s * a.y, s * a.z, s * a.w}; }
+vec4 operator/(vec4 a, float s) { return (vec4){a.x / s, a.y / s, a.z / s, a.w / s}; }
+vec4 operator-(vec4 a) { return (vec4){-a.x, -a.y, -a.z, -a.w}; }
+int operator==(vec4 a, vec4 b) { return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w; }
+float *operator[](vec4 *v, int i) { return &(&v->x)[i]; }
+float operator[](vec4 v, int i) { return (&v.x)[i]; }
+
+float dot(vec4 a, vec4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
+vec4 min(vec4 a, vec4 b) { return (vec4){a.x < b.x ? a.x : b.x, a.y < b.y ? a.y : b.y, a.z < b.z ? a.z : b.z, a.w < b.w ? a.w : b.w}; }
+vec4 max(vec4 a, vec4 b) { return (vec4){a.x > b.x ? a.x : b.x, a.y > b.y ? a.y : b.y, a.z > b.z ? a.z : b.z, a.w > b.w ? a.w : b.w}; }
+vec4 clamp(vec4 v, vec4 lo, vec4 hi) { return min(max(v, lo), hi); }
+vec4 abs(vec4 a) { return (vec4){a.x < 0 ? -a.x : a.x, a.y < 0 ? -a.y : a.y, a.z < 0 ? -a.z : a.z, a.w < 0 ? -a.w : a.w}; }
+vec4 splat_vec4(float s) { return (vec4){s, s, s, s}; }
+float length_sq(vec4 a) { return dot(a, a); }
+float length(vec4 a) { return c::sqrtf(dot(a, a)); }
+float distance(vec4 a, vec4 b) { return length(a - b); }
+vec4 normalize(vec4 a) {
+    float l = length(a);
+    return l == 0 ? a : a / l;
+}
+vec4 lerp(vec4 a, vec4 b, float t) { return a + (b - a) * t; }
+// `i` reflected about the plane with normal `n` (`n` normalized).
+vec4 reflect(vec4 i, vec4 n) { return i - n * (2 * dot(n, i)); }
+int approx_eq(vec4 a, vec4 b, float eps) { return c::fabsf(a.x - b.x) <= eps && c::fabsf(a.y - b.y) <= eps && c::fabsf(a.z - b.z) <= eps && c::fabsf(a.w - b.w) <= eps; }
+
+// ---- dvec2 ----
+
+dvec2 operator+(dvec2 a, dvec2 b) { return (dvec2){a.x + b.x, a.y + b.y}; }
+dvec2 operator-(dvec2 a, dvec2 b) { return (dvec2){a.x - b.x, a.y - b.y}; }
+dvec2 operator*(dvec2 a, dvec2 b) { return (dvec2){a.x * b.x, a.y * b.y}; }
+dvec2 operator/(dvec2 a, dvec2 b) { return (dvec2){a.x / b.x, a.y / b.y}; }
+dvec2 operator*(dvec2 a, double s) { return (dvec2){a.x * s, a.y * s}; }
+dvec2 operator*(double s, dvec2 a) { return (dvec2){s * a.x, s * a.y}; }
+dvec2 operator/(dvec2 a, double s) { return (dvec2){a.x / s, a.y / s}; }
+dvec2 operator-(dvec2 a) { return (dvec2){-a.x, -a.y}; }
+int operator==(dvec2 a, dvec2 b) { return a.x == b.x && a.y == b.y; }
+double *operator[](dvec2 *v, int i) { return &(&v->x)[i]; }
+double operator[](dvec2 v, int i) { return (&v.x)[i]; }
+
+double dot(dvec2 a, dvec2 b) { return a.x * b.x + a.y * b.y; }
+dvec2 min(dvec2 a, dvec2 b) { return (dvec2){a.x < b.x ? a.x : b.x, a.y < b.y ? a.y : b.y}; }
+dvec2 max(dvec2 a, dvec2 b) { return (dvec2){a.x > b.x ? a.x : b.x, a.y > b.y ? a.y : b.y}; }
+dvec2 clamp(dvec2 v, dvec2 lo, dvec2 hi) { return min(max(v, lo), hi); }
+dvec2 abs(dvec2 a) { return (dvec2){a.x < 0 ? -a.x : a.x, a.y < 0 ? -a.y : a.y}; }
+dvec2 splat_dvec2(double s) { return (dvec2){s, s}; }
+double length_sq(dvec2 a) { return dot(a, a); }
+double length(dvec2 a) { return c::sqrt(dot(a, a)); }
+double distance(dvec2 a, dvec2 b) { return length(a - b); }
+dvec2 normalize(dvec2 a) {
+    double l = length(a);
+    return l == 0 ? a : a / l;
+}
+dvec2 lerp(dvec2 a, dvec2 b, double t) { return a + (b - a) * t; }
+// `i` reflected about the plane with normal `n` (`n` normalized).
+dvec2 reflect(dvec2 i, dvec2 n) { return i - n * (2 * dot(n, i)); }
+int approx_eq(dvec2 a, dvec2 b, double eps) { return c::fabs(a.x - b.x) <= eps && c::fabs(a.y - b.y) <= eps; }
+double cross(dvec2 a, dvec2 b) { return a.x * b.y - a.y * b.x; }   // z of the 3D cross product
+
+// ---- dvec3 ----
+
+dvec3 operator+(dvec3 a, dvec3 b) { return (dvec3){a.x + b.x, a.y + b.y, a.z + b.z}; }
+dvec3 operator-(dvec3 a, dvec3 b) { return (dvec3){a.x - b.x, a.y - b.y, a.z - b.z}; }
+dvec3 operator*(dvec3 a, dvec3 b) { return (dvec3){a.x * b.x, a.y * b.y, a.z * b.z}; }
+dvec3 operator/(dvec3 a, dvec3 b) { return (dvec3){a.x / b.x, a.y / b.y, a.z / b.z}; }
+dvec3 operator*(dvec3 a, double s) { return (dvec3){a.x * s, a.y * s, a.z * s}; }
+dvec3 operator*(double s, dvec3 a) { return (dvec3){s * a.x, s * a.y, s * a.z}; }
+dvec3 operator/(dvec3 a, double s) { return (dvec3){a.x / s, a.y / s, a.z / s}; }
+dvec3 operator-(dvec3 a) { return (dvec3){-a.x, -a.y, -a.z}; }
+int operator==(dvec3 a, dvec3 b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
+double *operator[](dvec3 *v, int i) { return &(&v->x)[i]; }
+double operator[](dvec3 v, int i) { return (&v.x)[i]; }
+
+double dot(dvec3 a, dvec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+dvec3 min(dvec3 a, dvec3 b) { return (dvec3){a.x < b.x ? a.x : b.x, a.y < b.y ? a.y : b.y, a.z < b.z ? a.z : b.z}; }
+dvec3 max(dvec3 a, dvec3 b) { return (dvec3){a.x > b.x ? a.x : b.x, a.y > b.y ? a.y : b.y, a.z > b.z ? a.z : b.z}; }
+dvec3 clamp(dvec3 v, dvec3 lo, dvec3 hi) { return min(max(v, lo), hi); }
+dvec3 abs(dvec3 a) { return (dvec3){a.x < 0 ? -a.x : a.x, a.y < 0 ? -a.y : a.y, a.z < 0 ? -a.z : a.z}; }
+dvec3 splat_dvec3(double s) { return (dvec3){s, s, s}; }
+double length_sq(dvec3 a) { return dot(a, a); }
+double length(dvec3 a) { return c::sqrt(dot(a, a)); }
+double distance(dvec3 a, dvec3 b) { return length(a - b); }
+dvec3 normalize(dvec3 a) {
+    double l = length(a);
+    return l == 0 ? a : a / l;
+}
+dvec3 lerp(dvec3 a, dvec3 b, double t) { return a + (b - a) * t; }
+// `i` reflected about the plane with normal `n` (`n` normalized).
+dvec3 reflect(dvec3 i, dvec3 n) { return i - n * (2 * dot(n, i)); }
+int approx_eq(dvec3 a, dvec3 b, double eps) { return c::fabs(a.x - b.x) <= eps && c::fabs(a.y - b.y) <= eps && c::fabs(a.z - b.z) <= eps; }
+dvec3 cross(dvec3 a, dvec3 b) {
+    return (dvec3){a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+
+// ---- dvec4 ----
+
+dvec4 operator+(dvec4 a, dvec4 b) { return (dvec4){a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w}; }
+dvec4 operator-(dvec4 a, dvec4 b) { return (dvec4){a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w}; }
+dvec4 operator*(dvec4 a, dvec4 b) { return (dvec4){a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w}; }
+dvec4 operator/(dvec4 a, dvec4 b) { return (dvec4){a.x / b.x, a.y / b.y, a.z / b.z, a.w / b.w}; }
+dvec4 operator*(dvec4 a, double s) { return (dvec4){a.x * s, a.y * s, a.z * s, a.w * s}; }
+dvec4 operator*(double s, dvec4 a) { return (dvec4){s * a.x, s * a.y, s * a.z, s * a.w}; }
+dvec4 operator/(dvec4 a, double s) { return (dvec4){a.x / s, a.y / s, a.z / s, a.w / s}; }
+dvec4 operator-(dvec4 a) { return (dvec4){-a.x, -a.y, -a.z, -a.w}; }
+int operator==(dvec4 a, dvec4 b) { return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w; }
+double *operator[](dvec4 *v, int i) { return &(&v->x)[i]; }
+double operator[](dvec4 v, int i) { return (&v.x)[i]; }
+
+double dot(dvec4 a, dvec4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
+dvec4 min(dvec4 a, dvec4 b) { return (dvec4){a.x < b.x ? a.x : b.x, a.y < b.y ? a.y : b.y, a.z < b.z ? a.z : b.z, a.w < b.w ? a.w : b.w}; }
+dvec4 max(dvec4 a, dvec4 b) { return (dvec4){a.x > b.x ? a.x : b.x, a.y > b.y ? a.y : b.y, a.z > b.z ? a.z : b.z, a.w > b.w ? a.w : b.w}; }
+dvec4 clamp(dvec4 v, dvec4 lo, dvec4 hi) { return min(max(v, lo), hi); }
+dvec4 abs(dvec4 a) { return (dvec4){a.x < 0 ? -a.x : a.x, a.y < 0 ? -a.y : a.y, a.z < 0 ? -a.z : a.z, a.w < 0 ? -a.w : a.w}; }
+dvec4 splat_dvec4(double s) { return (dvec4){s, s, s, s}; }
+double length_sq(dvec4 a) { return dot(a, a); }
+double length(dvec4 a) { return c::sqrt(dot(a, a)); }
+double distance(dvec4 a, dvec4 b) { return length(a - b); }
+dvec4 normalize(dvec4 a) {
+    double l = length(a);
+    return l == 0 ? a : a / l;
+}
+dvec4 lerp(dvec4 a, dvec4 b, double t) { return a + (b - a) * t; }
+// `i` reflected about the plane with normal `n` (`n` normalized).
+dvec4 reflect(dvec4 i, dvec4 n) { return i - n * (2 * dot(n, i)); }
+int approx_eq(dvec4 a, dvec4 b, double eps) { return c::fabs(a.x - b.x) <= eps && c::fabs(a.y - b.y) <= eps && c::fabs(a.z - b.z) <= eps && c::fabs(a.w - b.w) <= eps; }
+
+// ---- ivec2 ----
+
+ivec2 operator+(ivec2 a, ivec2 b) { return (ivec2){a.x + b.x, a.y + b.y}; }
+ivec2 operator-(ivec2 a, ivec2 b) { return (ivec2){a.x - b.x, a.y - b.y}; }
+ivec2 operator*(ivec2 a, ivec2 b) { return (ivec2){a.x * b.x, a.y * b.y}; }
+ivec2 operator/(ivec2 a, ivec2 b) { return (ivec2){a.x / b.x, a.y / b.y}; }
+ivec2 operator*(ivec2 a, int s) { return (ivec2){a.x * s, a.y * s}; }
+ivec2 operator*(int s, ivec2 a) { return (ivec2){s * a.x, s * a.y}; }
+ivec2 operator/(ivec2 a, int s) { return (ivec2){a.x / s, a.y / s}; }
+ivec2 operator-(ivec2 a) { return (ivec2){-a.x, -a.y}; }
+int operator==(ivec2 a, ivec2 b) { return a.x == b.x && a.y == b.y; }
+int *operator[](ivec2 *v, int i) { return &(&v->x)[i]; }
+int operator[](ivec2 v, int i) { return (&v.x)[i]; }
+
+int dot(ivec2 a, ivec2 b) { return a.x * b.x + a.y * b.y; }
+ivec2 min(ivec2 a, ivec2 b) { return (ivec2){a.x < b.x ? a.x : b.x, a.y < b.y ? a.y : b.y}; }
+ivec2 max(ivec2 a, ivec2 b) { return (ivec2){a.x > b.x ? a.x : b.x, a.y > b.y ? a.y : b.y}; }
+ivec2 clamp(ivec2 v, ivec2 lo, ivec2 hi) { return min(max(v, lo), hi); }
+ivec2 abs(ivec2 a) { return (ivec2){a.x < 0 ? -a.x : a.x, a.y < 0 ? -a.y : a.y}; }
+ivec2 splat_ivec2(int s) { return (ivec2){s, s}; }
+int cross(ivec2 a, ivec2 b) { return a.x * b.y - a.y * b.x; }   // z of the 3D cross product
+
+// ---- ivec3 ----
+
+ivec3 operator+(ivec3 a, ivec3 b) { return (ivec3){a.x + b.x, a.y + b.y, a.z + b.z}; }
+ivec3 operator-(ivec3 a, ivec3 b) { return (ivec3){a.x - b.x, a.y - b.y, a.z - b.z}; }
+ivec3 operator*(ivec3 a, ivec3 b) { return (ivec3){a.x * b.x, a.y * b.y, a.z * b.z}; }
+ivec3 operator/(ivec3 a, ivec3 b) { return (ivec3){a.x / b.x, a.y / b.y, a.z / b.z}; }
+ivec3 operator*(ivec3 a, int s) { return (ivec3){a.x * s, a.y * s, a.z * s}; }
+ivec3 operator*(int s, ivec3 a) { return (ivec3){s * a.x, s * a.y, s * a.z}; }
+ivec3 operator/(ivec3 a, int s) { return (ivec3){a.x / s, a.y / s, a.z / s}; }
+ivec3 operator-(ivec3 a) { return (ivec3){-a.x, -a.y, -a.z}; }
+int operator==(ivec3 a, ivec3 b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
+int *operator[](ivec3 *v, int i) { return &(&v->x)[i]; }
+int operator[](ivec3 v, int i) { return (&v.x)[i]; }
+
+int dot(ivec3 a, ivec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+ivec3 min(ivec3 a, ivec3 b) { return (ivec3){a.x < b.x ? a.x : b.x, a.y < b.y ? a.y : b.y, a.z < b.z ? a.z : b.z}; }
+ivec3 max(ivec3 a, ivec3 b) { return (ivec3){a.x > b.x ? a.x : b.x, a.y > b.y ? a.y : b.y, a.z > b.z ? a.z : b.z}; }
+ivec3 clamp(ivec3 v, ivec3 lo, ivec3 hi) { return min(max(v, lo), hi); }
+ivec3 abs(ivec3 a) { return (ivec3){a.x < 0 ? -a.x : a.x, a.y < 0 ? -a.y : a.y, a.z < 0 ? -a.z : a.z}; }
+ivec3 splat_ivec3(int s) { return (ivec3){s, s, s}; }
+ivec3 cross(ivec3 a, ivec3 b) {
+    return (ivec3){a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+
+// ---- ivec4 ----
+
+ivec4 operator+(ivec4 a, ivec4 b) { return (ivec4){a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w}; }
+ivec4 operator-(ivec4 a, ivec4 b) { return (ivec4){a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w}; }
+ivec4 operator*(ivec4 a, ivec4 b) { return (ivec4){a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w}; }
+ivec4 operator/(ivec4 a, ivec4 b) { return (ivec4){a.x / b.x, a.y / b.y, a.z / b.z, a.w / b.w}; }
+ivec4 operator*(ivec4 a, int s) { return (ivec4){a.x * s, a.y * s, a.z * s, a.w * s}; }
+ivec4 operator*(int s, ivec4 a) { return (ivec4){s * a.x, s * a.y, s * a.z, s * a.w}; }
+ivec4 operator/(ivec4 a, int s) { return (ivec4){a.x / s, a.y / s, a.z / s, a.w / s}; }
+ivec4 operator-(ivec4 a) { return (ivec4){-a.x, -a.y, -a.z, -a.w}; }
+int operator==(ivec4 a, ivec4 b) { return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w; }
+int *operator[](ivec4 *v, int i) { return &(&v->x)[i]; }
+int operator[](ivec4 v, int i) { return (&v.x)[i]; }
+
+int dot(ivec4 a, ivec4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
+ivec4 min(ivec4 a, ivec4 b) { return (ivec4){a.x < b.x ? a.x : b.x, a.y < b.y ? a.y : b.y, a.z < b.z ? a.z : b.z, a.w < b.w ? a.w : b.w}; }
+ivec4 max(ivec4 a, ivec4 b) { return (ivec4){a.x > b.x ? a.x : b.x, a.y > b.y ? a.y : b.y, a.z > b.z ? a.z : b.z, a.w > b.w ? a.w : b.w}; }
+ivec4 clamp(ivec4 v, ivec4 lo, ivec4 hi) { return min(max(v, lo), hi); }
+ivec4 abs(ivec4 a) { return (ivec4){a.x < 0 ? -a.x : a.x, a.y < 0 ? -a.y : a.y, a.z < 0 ? -a.z : a.z, a.w < 0 ? -a.w : a.w}; }
+ivec4 splat_ivec4(int s) { return (ivec4){s, s, s, s}; }
+
+// ---- Conversions ----
+
+vec3 extend(vec2 v, float z) { return (vec3){v.x, v.y, z}; }
+vec4 extend(vec3 v, float w) { return (vec4){v.x, v.y, v.z, w}; }
+vec2 xy(vec3 v) { return (vec2){v.x, v.y}; }
+vec2 xy(vec4 v) { return (vec2){v.x, v.y}; }
+vec3 xyz(vec4 v) { return (vec3){v.x, v.y, v.z}; }
+dvec3 extend(dvec2 v, double z) { return (dvec3){v.x, v.y, z}; }
+dvec4 extend(dvec3 v, double w) { return (dvec4){v.x, v.y, v.z, w}; }
+dvec2 xy(dvec3 v) { return (dvec2){v.x, v.y}; }
+dvec2 xy(dvec4 v) { return (dvec2){v.x, v.y}; }
+dvec3 xyz(dvec4 v) { return (dvec3){v.x, v.y, v.z}; }
+ivec3 extend(ivec2 v, int z) { return (ivec3){v.x, v.y, z}; }
+ivec4 extend(ivec3 v, int w) { return (ivec4){v.x, v.y, v.z, w}; }
+ivec2 xy(ivec3 v) { return (ivec2){v.x, v.y}; }
+ivec2 xy(ivec4 v) { return (ivec2){v.x, v.y}; }
+ivec3 xyz(ivec4 v) { return (ivec3){v.x, v.y, v.z}; }
+vec2 to_vec2(dvec2 v) { return (vec2){(float)v.x, (float)v.y}; }
+vec2 to_vec2(ivec2 v) { return (vec2){(float)v.x, (float)v.y}; }
+dvec2 to_dvec2(vec2 v) { return (dvec2){(double)v.x, (double)v.y}; }
+dvec2 to_dvec2(ivec2 v) { return (dvec2){(double)v.x, (double)v.y}; }
+ivec2 to_ivec2(vec2 v) { return (ivec2){(int)v.x, (int)v.y}; }
+ivec2 to_ivec2(dvec2 v) { return (ivec2){(int)v.x, (int)v.y}; }
+vec3 to_vec3(dvec3 v) { return (vec3){(float)v.x, (float)v.y, (float)v.z}; }
+vec3 to_vec3(ivec3 v) { return (vec3){(float)v.x, (float)v.y, (float)v.z}; }
+dvec3 to_dvec3(vec3 v) { return (dvec3){(double)v.x, (double)v.y, (double)v.z}; }
+dvec3 to_dvec3(ivec3 v) { return (dvec3){(double)v.x, (double)v.y, (double)v.z}; }
+ivec3 to_ivec3(vec3 v) { return (ivec3){(int)v.x, (int)v.y, (int)v.z}; }
+ivec3 to_ivec3(dvec3 v) { return (ivec3){(int)v.x, (int)v.y, (int)v.z}; }
+vec4 to_vec4(dvec4 v) { return (vec4){(float)v.x, (float)v.y, (float)v.z, (float)v.w}; }
+vec4 to_vec4(ivec4 v) { return (vec4){(float)v.x, (float)v.y, (float)v.z, (float)v.w}; }
+dvec4 to_dvec4(vec4 v) { return (dvec4){(double)v.x, (double)v.y, (double)v.z, (double)v.w}; }
+dvec4 to_dvec4(ivec4 v) { return (dvec4){(double)v.x, (double)v.y, (double)v.z, (double)v.w}; }
+ivec4 to_ivec4(vec4 v) { return (ivec4){(int)v.x, (int)v.y, (int)v.z, (int)v.w}; }
+ivec4 to_ivec4(dvec4 v) { return (ivec4){(int)v.x, (int)v.y, (int)v.z, (int)v.w}; }
+
+// ---- mat2 ----
+
+vec2 *operator[](mat2 *m, int i) { return &m->c[i]; }
+vec2 operator[](mat2 m, int i) { return m.c[i]; }
+mat2 mat2_diagonal(float d) {
+    mat2 m = {};
+    for (int i = 0; i < 2; i++) m[i][i] = d;
+    return m;
+}
+mat2 mat2_identity() { return mat2_diagonal(1); }
+// A matrix from its columns.
+mat2 mat2_cols(vec2 c0, vec2 c1) { return (mat2){{c0, c1}}; }
+mat2 operator+(mat2 a, mat2 b) { return (mat2){{a.c[0] + b.c[0], a.c[1] + b.c[1]}}; }
+mat2 operator-(mat2 a, mat2 b) { return (mat2){{a.c[0] - b.c[0], a.c[1] - b.c[1]}}; }
+mat2 operator-(mat2 a) { return (mat2){{-a.c[0], -a.c[1]}}; }
+mat2 operator*(mat2 a, float s) { return (mat2){{a.c[0] * s, a.c[1] * s}}; }
+mat2 operator*(float s, mat2 a) { return a * s; }
+vec2 operator*(mat2 m, vec2 v) { return m.c[0] * v.x + m.c[1] * v.y; }
+mat2 operator*(mat2 a, mat2 b) { return (mat2){{a * b.c[0], a * b.c[1]}}; }
+int operator==(mat2 a, mat2 b) { return a.c[0] == b.c[0] && a.c[1] == b.c[1]; }
+mat2 transpose(mat2 m) {
+    mat2 t;
+    for (int i = 0; i < 2; i++) {
+        for (int j = 0; j < 2; j++) t[i][j] = m[j][i];
+    }
+    return t;
+}
+float determinant(mat2 m) { return m[0][0] * m[1][1] - m[1][0] * m[0][1]; }
+// The inverse, or none when `m` is singular (Gauss-Jordan with partial pivoting).
+option<mat2> inverse(mat2 m) {
+    mat2 r = mat2_identity();
+    for (int c = 0; c < 2; c++) {
+        int p = c;
+        for (int k = c + 1; k < 2; k++) {
+            if (c::fabsf(m[c][k]) > c::fabsf(m[c][p])) p = k;
+        }
+        if (m[c][p] == 0) return none;
+        if (p != c) {
+            for (int j = 0; j < 2; j++) {
+                float t = m[j][c]; m[j][c] = m[j][p]; m[j][p] = t;
+                t = r[j][c]; r[j][c] = r[j][p]; r[j][p] = t;
+            }
+        }
+        float inv = 1 / m[c][c];
+        for (int j = 0; j < 2; j++) {
+            m[j][c] *= inv;
+            r[j][c] *= inv;
+        }
+        for (int k = 0; k < 2; k++) {
+            if (k == c) continue;
+            float f = m[c][k];
+            if (f == 0) continue;
+            for (int j = 0; j < 2; j++) {
+                m[j][k] -= f * m[j][c];
+                r[j][k] -= f * r[j][c];
+            }
+        }
+    }
+    return some(r);
+}
+int approx_eq(mat2 a, mat2 b, float eps) { return approx_eq(a.c[0], b.c[0], eps) && approx_eq(a.c[1], b.c[1], eps); }
+
+// ---- mat3 ----
+
+vec3 *operator[](mat3 *m, int i) { return &m->c[i]; }
+vec3 operator[](mat3 m, int i) { return m.c[i]; }
+mat3 mat3_diagonal(float d) {
+    mat3 m = {};
+    for (int i = 0; i < 3; i++) m[i][i] = d;
+    return m;
+}
+mat3 mat3_identity() { return mat3_diagonal(1); }
+// A matrix from its columns.
+mat3 mat3_cols(vec3 c0, vec3 c1, vec3 c2) { return (mat3){{c0, c1, c2}}; }
+mat3 operator+(mat3 a, mat3 b) { return (mat3){{a.c[0] + b.c[0], a.c[1] + b.c[1], a.c[2] + b.c[2]}}; }
+mat3 operator-(mat3 a, mat3 b) { return (mat3){{a.c[0] - b.c[0], a.c[1] - b.c[1], a.c[2] - b.c[2]}}; }
+mat3 operator-(mat3 a) { return (mat3){{-a.c[0], -a.c[1], -a.c[2]}}; }
+mat3 operator*(mat3 a, float s) { return (mat3){{a.c[0] * s, a.c[1] * s, a.c[2] * s}}; }
+mat3 operator*(float s, mat3 a) { return a * s; }
+vec3 operator*(mat3 m, vec3 v) { return m.c[0] * v.x + m.c[1] * v.y + m.c[2] * v.z; }
+mat3 operator*(mat3 a, mat3 b) { return (mat3){{a * b.c[0], a * b.c[1], a * b.c[2]}}; }
+int operator==(mat3 a, mat3 b) { return a.c[0] == b.c[0] && a.c[1] == b.c[1] && a.c[2] == b.c[2]; }
+mat3 transpose(mat3 m) {
+    mat3 t;
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) t[i][j] = m[j][i];
+    }
+    return t;
+}
+float determinant(mat3 m) { return dot(m[0], cross(m[1], m[2])); }
+// The inverse, or none when `m` is singular (Gauss-Jordan with partial pivoting).
+option<mat3> inverse(mat3 m) {
+    mat3 r = mat3_identity();
+    for (int c = 0; c < 3; c++) {
+        int p = c;
+        for (int k = c + 1; k < 3; k++) {
+            if (c::fabsf(m[c][k]) > c::fabsf(m[c][p])) p = k;
+        }
+        if (m[c][p] == 0) return none;
+        if (p != c) {
+            for (int j = 0; j < 3; j++) {
+                float t = m[j][c]; m[j][c] = m[j][p]; m[j][p] = t;
+                t = r[j][c]; r[j][c] = r[j][p]; r[j][p] = t;
+            }
+        }
+        float inv = 1 / m[c][c];
+        for (int j = 0; j < 3; j++) {
+            m[j][c] *= inv;
+            r[j][c] *= inv;
+        }
+        for (int k = 0; k < 3; k++) {
+            if (k == c) continue;
+            float f = m[c][k];
+            if (f == 0) continue;
+            for (int j = 0; j < 3; j++) {
+                m[j][k] -= f * m[j][c];
+                r[j][k] -= f * r[j][c];
+            }
+        }
+    }
+    return some(r);
+}
+int approx_eq(mat3 a, mat3 b, float eps) { return approx_eq(a.c[0], b.c[0], eps) && approx_eq(a.c[1], b.c[1], eps) && approx_eq(a.c[2], b.c[2], eps); }
+
+// ---- mat4 ----
+
+vec4 *operator[](mat4 *m, int i) { return &m->c[i]; }
+vec4 operator[](mat4 m, int i) { return m.c[i]; }
+mat4 mat4_diagonal(float d) {
+    mat4 m = {};
+    for (int i = 0; i < 4; i++) m[i][i] = d;
+    return m;
+}
+mat4 mat4_identity() { return mat4_diagonal(1); }
+// A matrix from its columns.
+mat4 mat4_cols(vec4 c0, vec4 c1, vec4 c2, vec4 c3) { return (mat4){{c0, c1, c2, c3}}; }
+mat4 operator+(mat4 a, mat4 b) { return (mat4){{a.c[0] + b.c[0], a.c[1] + b.c[1], a.c[2] + b.c[2], a.c[3] + b.c[3]}}; }
+mat4 operator-(mat4 a, mat4 b) { return (mat4){{a.c[0] - b.c[0], a.c[1] - b.c[1], a.c[2] - b.c[2], a.c[3] - b.c[3]}}; }
+mat4 operator-(mat4 a) { return (mat4){{-a.c[0], -a.c[1], -a.c[2], -a.c[3]}}; }
+mat4 operator*(mat4 a, float s) { return (mat4){{a.c[0] * s, a.c[1] * s, a.c[2] * s, a.c[3] * s}}; }
+mat4 operator*(float s, mat4 a) { return a * s; }
+vec4 operator*(mat4 m, vec4 v) { return m.c[0] * v.x + m.c[1] * v.y + m.c[2] * v.z + m.c[3] * v.w; }
+mat4 operator*(mat4 a, mat4 b) { return (mat4){{a * b.c[0], a * b.c[1], a * b.c[2], a * b.c[3]}}; }
+int operator==(mat4 a, mat4 b) { return a.c[0] == b.c[0] && a.c[1] == b.c[1] && a.c[2] == b.c[2] && a.c[3] == b.c[3]; }
+mat4 transpose(mat4 m) {
+    mat4 t;
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) t[i][j] = m[j][i];
+    }
+    return t;
+}
+float determinant(mat4 m) {
+    float s0 = m[0][0] * m[1][1] - m[1][0] * m[0][1];
+    float s1 = m[0][0] * m[1][2] - m[1][0] * m[0][2];
+    float s2 = m[0][0] * m[1][3] - m[1][0] * m[0][3];
+    float s3 = m[0][1] * m[1][2] - m[1][1] * m[0][2];
+    float s4 = m[0][1] * m[1][3] - m[1][1] * m[0][3];
+    float s5 = m[0][2] * m[1][3] - m[1][2] * m[0][3];
+    float c5 = m[2][2] * m[3][3] - m[3][2] * m[2][3];
+    float c4 = m[2][1] * m[3][3] - m[3][1] * m[2][3];
+    float c3 = m[2][1] * m[3][2] - m[3][1] * m[2][2];
+    float c2 = m[2][0] * m[3][3] - m[3][0] * m[2][3];
+    float c1 = m[2][0] * m[3][2] - m[3][0] * m[2][2];
+    float c0 = m[2][0] * m[3][1] - m[3][0] * m[2][1];
+    return s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0;
+}
+// The inverse, or none when `m` is singular (Gauss-Jordan with partial pivoting).
+option<mat4> inverse(mat4 m) {
+    mat4 r = mat4_identity();
+    for (int c = 0; c < 4; c++) {
+        int p = c;
+        for (int k = c + 1; k < 4; k++) {
+            if (c::fabsf(m[c][k]) > c::fabsf(m[c][p])) p = k;
+        }
+        if (m[c][p] == 0) return none;
+        if (p != c) {
+            for (int j = 0; j < 4; j++) {
+                float t = m[j][c]; m[j][c] = m[j][p]; m[j][p] = t;
+                t = r[j][c]; r[j][c] = r[j][p]; r[j][p] = t;
+            }
+        }
+        float inv = 1 / m[c][c];
+        for (int j = 0; j < 4; j++) {
+            m[j][c] *= inv;
+            r[j][c] *= inv;
+        }
+        for (int k = 0; k < 4; k++) {
+            if (k == c) continue;
+            float f = m[c][k];
+            if (f == 0) continue;
+            for (int j = 0; j < 4; j++) {
+                m[j][k] -= f * m[j][c];
+                r[j][k] -= f * r[j][c];
+            }
+        }
+    }
+    return some(r);
+}
+int approx_eq(mat4 a, mat4 b, float eps) { return approx_eq(a.c[0], b.c[0], eps) && approx_eq(a.c[1], b.c[1], eps) && approx_eq(a.c[2], b.c[2], eps) && approx_eq(a.c[3], b.c[3], eps); }
+
+// ---- dmat2 ----
+
+dvec2 *operator[](dmat2 *m, int i) { return &m->c[i]; }
+dvec2 operator[](dmat2 m, int i) { return m.c[i]; }
+dmat2 dmat2_diagonal(double d) {
+    dmat2 m = {};
+    for (int i = 0; i < 2; i++) m[i][i] = d;
+    return m;
+}
+dmat2 dmat2_identity() { return dmat2_diagonal(1); }
+// A matrix from its columns.
+dmat2 dmat2_cols(dvec2 c0, dvec2 c1) { return (dmat2){{c0, c1}}; }
+dmat2 operator+(dmat2 a, dmat2 b) { return (dmat2){{a.c[0] + b.c[0], a.c[1] + b.c[1]}}; }
+dmat2 operator-(dmat2 a, dmat2 b) { return (dmat2){{a.c[0] - b.c[0], a.c[1] - b.c[1]}}; }
+dmat2 operator-(dmat2 a) { return (dmat2){{-a.c[0], -a.c[1]}}; }
+dmat2 operator*(dmat2 a, double s) { return (dmat2){{a.c[0] * s, a.c[1] * s}}; }
+dmat2 operator*(double s, dmat2 a) { return a * s; }
+dvec2 operator*(dmat2 m, dvec2 v) { return m.c[0] * v.x + m.c[1] * v.y; }
+dmat2 operator*(dmat2 a, dmat2 b) { return (dmat2){{a * b.c[0], a * b.c[1]}}; }
+int operator==(dmat2 a, dmat2 b) { return a.c[0] == b.c[0] && a.c[1] == b.c[1]; }
+dmat2 transpose(dmat2 m) {
+    dmat2 t;
+    for (int i = 0; i < 2; i++) {
+        for (int j = 0; j < 2; j++) t[i][j] = m[j][i];
+    }
+    return t;
+}
+double determinant(dmat2 m) { return m[0][0] * m[1][1] - m[1][0] * m[0][1]; }
+// The inverse, or none when `m` is singular (Gauss-Jordan with partial pivoting).
+option<dmat2> inverse(dmat2 m) {
+    dmat2 r = dmat2_identity();
+    for (int c = 0; c < 2; c++) {
+        int p = c;
+        for (int k = c + 1; k < 2; k++) {
+            if (c::fabs(m[c][k]) > c::fabs(m[c][p])) p = k;
+        }
+        if (m[c][p] == 0) return none;
+        if (p != c) {
+            for (int j = 0; j < 2; j++) {
+                double t = m[j][c]; m[j][c] = m[j][p]; m[j][p] = t;
+                t = r[j][c]; r[j][c] = r[j][p]; r[j][p] = t;
+            }
+        }
+        double inv = 1 / m[c][c];
+        for (int j = 0; j < 2; j++) {
+            m[j][c] *= inv;
+            r[j][c] *= inv;
+        }
+        for (int k = 0; k < 2; k++) {
+            if (k == c) continue;
+            double f = m[c][k];
+            if (f == 0) continue;
+            for (int j = 0; j < 2; j++) {
+                m[j][k] -= f * m[j][c];
+                r[j][k] -= f * r[j][c];
+            }
+        }
+    }
+    return some(r);
+}
+int approx_eq(dmat2 a, dmat2 b, double eps) { return approx_eq(a.c[0], b.c[0], eps) && approx_eq(a.c[1], b.c[1], eps); }
+
+// ---- dmat3 ----
+
+dvec3 *operator[](dmat3 *m, int i) { return &m->c[i]; }
+dvec3 operator[](dmat3 m, int i) { return m.c[i]; }
+dmat3 dmat3_diagonal(double d) {
+    dmat3 m = {};
+    for (int i = 0; i < 3; i++) m[i][i] = d;
+    return m;
+}
+dmat3 dmat3_identity() { return dmat3_diagonal(1); }
+// A matrix from its columns.
+dmat3 dmat3_cols(dvec3 c0, dvec3 c1, dvec3 c2) { return (dmat3){{c0, c1, c2}}; }
+dmat3 operator+(dmat3 a, dmat3 b) { return (dmat3){{a.c[0] + b.c[0], a.c[1] + b.c[1], a.c[2] + b.c[2]}}; }
+dmat3 operator-(dmat3 a, dmat3 b) { return (dmat3){{a.c[0] - b.c[0], a.c[1] - b.c[1], a.c[2] - b.c[2]}}; }
+dmat3 operator-(dmat3 a) { return (dmat3){{-a.c[0], -a.c[1], -a.c[2]}}; }
+dmat3 operator*(dmat3 a, double s) { return (dmat3){{a.c[0] * s, a.c[1] * s, a.c[2] * s}}; }
+dmat3 operator*(double s, dmat3 a) { return a * s; }
+dvec3 operator*(dmat3 m, dvec3 v) { return m.c[0] * v.x + m.c[1] * v.y + m.c[2] * v.z; }
+dmat3 operator*(dmat3 a, dmat3 b) { return (dmat3){{a * b.c[0], a * b.c[1], a * b.c[2]}}; }
+int operator==(dmat3 a, dmat3 b) { return a.c[0] == b.c[0] && a.c[1] == b.c[1] && a.c[2] == b.c[2]; }
+dmat3 transpose(dmat3 m) {
+    dmat3 t;
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) t[i][j] = m[j][i];
+    }
+    return t;
+}
+double determinant(dmat3 m) { return dot(m[0], cross(m[1], m[2])); }
+// The inverse, or none when `m` is singular (Gauss-Jordan with partial pivoting).
+option<dmat3> inverse(dmat3 m) {
+    dmat3 r = dmat3_identity();
+    for (int c = 0; c < 3; c++) {
+        int p = c;
+        for (int k = c + 1; k < 3; k++) {
+            if (c::fabs(m[c][k]) > c::fabs(m[c][p])) p = k;
+        }
+        if (m[c][p] == 0) return none;
+        if (p != c) {
+            for (int j = 0; j < 3; j++) {
+                double t = m[j][c]; m[j][c] = m[j][p]; m[j][p] = t;
+                t = r[j][c]; r[j][c] = r[j][p]; r[j][p] = t;
+            }
+        }
+        double inv = 1 / m[c][c];
+        for (int j = 0; j < 3; j++) {
+            m[j][c] *= inv;
+            r[j][c] *= inv;
+        }
+        for (int k = 0; k < 3; k++) {
+            if (k == c) continue;
+            double f = m[c][k];
+            if (f == 0) continue;
+            for (int j = 0; j < 3; j++) {
+                m[j][k] -= f * m[j][c];
+                r[j][k] -= f * r[j][c];
+            }
+        }
+    }
+    return some(r);
+}
+int approx_eq(dmat3 a, dmat3 b, double eps) { return approx_eq(a.c[0], b.c[0], eps) && approx_eq(a.c[1], b.c[1], eps) && approx_eq(a.c[2], b.c[2], eps); }
+
+// ---- dmat4 ----
+
+dvec4 *operator[](dmat4 *m, int i) { return &m->c[i]; }
+dvec4 operator[](dmat4 m, int i) { return m.c[i]; }
+dmat4 dmat4_diagonal(double d) {
+    dmat4 m = {};
+    for (int i = 0; i < 4; i++) m[i][i] = d;
+    return m;
+}
+dmat4 dmat4_identity() { return dmat4_diagonal(1); }
+// A matrix from its columns.
+dmat4 dmat4_cols(dvec4 c0, dvec4 c1, dvec4 c2, dvec4 c3) { return (dmat4){{c0, c1, c2, c3}}; }
+dmat4 operator+(dmat4 a, dmat4 b) { return (dmat4){{a.c[0] + b.c[0], a.c[1] + b.c[1], a.c[2] + b.c[2], a.c[3] + b.c[3]}}; }
+dmat4 operator-(dmat4 a, dmat4 b) { return (dmat4){{a.c[0] - b.c[0], a.c[1] - b.c[1], a.c[2] - b.c[2], a.c[3] - b.c[3]}}; }
+dmat4 operator-(dmat4 a) { return (dmat4){{-a.c[0], -a.c[1], -a.c[2], -a.c[3]}}; }
+dmat4 operator*(dmat4 a, double s) { return (dmat4){{a.c[0] * s, a.c[1] * s, a.c[2] * s, a.c[3] * s}}; }
+dmat4 operator*(double s, dmat4 a) { return a * s; }
+dvec4 operator*(dmat4 m, dvec4 v) { return m.c[0] * v.x + m.c[1] * v.y + m.c[2] * v.z + m.c[3] * v.w; }
+dmat4 operator*(dmat4 a, dmat4 b) { return (dmat4){{a * b.c[0], a * b.c[1], a * b.c[2], a * b.c[3]}}; }
+int operator==(dmat4 a, dmat4 b) { return a.c[0] == b.c[0] && a.c[1] == b.c[1] && a.c[2] == b.c[2] && a.c[3] == b.c[3]; }
+dmat4 transpose(dmat4 m) {
+    dmat4 t;
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) t[i][j] = m[j][i];
+    }
+    return t;
+}
+double determinant(dmat4 m) {
+    double s0 = m[0][0] * m[1][1] - m[1][0] * m[0][1];
+    double s1 = m[0][0] * m[1][2] - m[1][0] * m[0][2];
+    double s2 = m[0][0] * m[1][3] - m[1][0] * m[0][3];
+    double s3 = m[0][1] * m[1][2] - m[1][1] * m[0][2];
+    double s4 = m[0][1] * m[1][3] - m[1][1] * m[0][3];
+    double s5 = m[0][2] * m[1][3] - m[1][2] * m[0][3];
+    double c5 = m[2][2] * m[3][3] - m[3][2] * m[2][3];
+    double c4 = m[2][1] * m[3][3] - m[3][1] * m[2][3];
+    double c3 = m[2][1] * m[3][2] - m[3][1] * m[2][2];
+    double c2 = m[2][0] * m[3][3] - m[3][0] * m[2][3];
+    double c1 = m[2][0] * m[3][2] - m[3][0] * m[2][2];
+    double c0 = m[2][0] * m[3][1] - m[3][0] * m[2][1];
+    return s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0;
+}
+// The inverse, or none when `m` is singular (Gauss-Jordan with partial pivoting).
+option<dmat4> inverse(dmat4 m) {
+    dmat4 r = dmat4_identity();
+    for (int c = 0; c < 4; c++) {
+        int p = c;
+        for (int k = c + 1; k < 4; k++) {
+            if (c::fabs(m[c][k]) > c::fabs(m[c][p])) p = k;
+        }
+        if (m[c][p] == 0) return none;
+        if (p != c) {
+            for (int j = 0; j < 4; j++) {
+                double t = m[j][c]; m[j][c] = m[j][p]; m[j][p] = t;
+                t = r[j][c]; r[j][c] = r[j][p]; r[j][p] = t;
+            }
+        }
+        double inv = 1 / m[c][c];
+        for (int j = 0; j < 4; j++) {
+            m[j][c] *= inv;
+            r[j][c] *= inv;
+        }
+        for (int k = 0; k < 4; k++) {
+            if (k == c) continue;
+            double f = m[c][k];
+            if (f == 0) continue;
+            for (int j = 0; j < 4; j++) {
+                m[j][k] -= f * m[j][c];
+                r[j][k] -= f * r[j][c];
+            }
+        }
+    }
+    return some(r);
+}
+int approx_eq(dmat4 a, dmat4 b, double eps) { return approx_eq(a.c[0], b.c[0], eps) && approx_eq(a.c[1], b.c[1], eps) && approx_eq(a.c[2], b.c[2], eps) && approx_eq(a.c[3], b.c[3], eps); }
+
+// ---- Transforms (mat4, right-handed, OpenGL clip space) ----
+
+mat4 translate(vec3 t) {
+    mat4 m = mat4_identity();
+    m[3] = (vec4){t.x, t.y, t.z, 1};
+    return m;
+}
+
+mat4 scale(vec3 s) {
+    mat4 m = {};
+    m[0][0] = s.x;
+    m[1][1] = s.y;
+    m[2][2] = s.z;
+    m[3][3] = 1;
+    return m;
+}
+
+// Rotation by `angle` radians about `axis` (normalized here).
+mat4 rotate(float angle, vec3 axis) {
+    vec3 a = normalize(axis);
+    float c = c::cosf(angle);
+    float s = c::sinf(angle);
+    float t = 1 - c;
+    mat4 m = mat4_identity();
+    m[0] = (vec4){t * a.x * a.x + c, t * a.x * a.y + s * a.z, t * a.x * a.z - s * a.y, 0};
+    m[1] = (vec4){t * a.x * a.y - s * a.z, t * a.y * a.y + c, t * a.y * a.z + s * a.x, 0};
+    m[2] = (vec4){t * a.x * a.z + s * a.y, t * a.y * a.z - s * a.x, t * a.z * a.z + c, 0};
+    return m;
+}
+
+mat4 rotate_x(float angle) { return rotate(angle, (vec3){1, 0, 0}); }
+mat4 rotate_y(float angle) { return rotate(angle, (vec3){0, 1, 0}); }
+mat4 rotate_z(float angle) { return rotate(angle, (vec3){0, 0, 1}); }
+
+// Perspective projection; `fovy` in radians.
+mat4 perspective(float fovy, float aspect, float near, float far) {
+    float f = 1 / c::tanf(fovy / 2);
+    mat4 m = {};
+    m[0][0] = f / aspect;
+    m[1][1] = f;
+    m[2][2] = (far + near) / (near - far);
+    m[2][3] = -1;
+    m[3][2] = 2 * far * near / (near - far);
+    return m;
+}
+
+mat4 ortho(float left, float right, float bottom, float top, float near, float far) {
+    mat4 m = mat4_identity();
+    m[0][0] = 2 / (right - left);
+    m[1][1] = 2 / (top - bottom);
+    m[2][2] = -2 / (far - near);
+    m[3] = (vec4){-(right + left) / (right - left), -(top + bottom) / (top - bottom), -(far + near) / (far - near), 1};
+    return m;
+}
+
+// View matrix of a camera at `eye` looking at `center`.
+mat4 look_at(vec3 eye, vec3 center, vec3 up) {
+    vec3 f = normalize(center - eye);
+    vec3 s = normalize(cross(f, up));
+    vec3 u = cross(s, f);
+    mat4 m = mat4_identity();
+    m[0] = (vec4){s.x, u.x, -f.x, 0};
+    m[1] = (vec4){s.y, u.y, -f.y, 0};
+    m[2] = (vec4){s.z, u.z, -f.z, 0};
+    m[3] = (vec4){-dot(s, eye), -dot(u, eye), dot(f, eye), 1};
+    return m;
+}

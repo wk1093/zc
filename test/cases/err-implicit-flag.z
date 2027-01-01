@@ -1,0 +1,6 @@
+// @error
+struct Meters { double v; };
+
+implicit Meters meters(double v) { Meters m = {v}; return m; }
+
+int c::main() { return 0; }

@@ -1,0 +1,8 @@
+5 6 Green cool
+1 1 1
+Red 1
+(none)
+North -1 4
+Green Blue North
+t::main::Pixel { c: Blue, x: 3 }
+Red Blue

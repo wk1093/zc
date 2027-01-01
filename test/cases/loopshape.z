@@ -1,0 +1,115 @@
+// @cflags: -O2
+// Loop counter widening (including steps that are another loop's counter),
+// counters that must not widen because the step can wrap, latch/cold block
+// layout, constant select arms hoisted out of loops, and sign extensions of
+// clamped values.
+import z::io;
+
+// the inner step is the outer counter (j += i), as in a sieve
+static int sieve(char *f, int n) {
+    for (int i = 0; i < n; i++) f[i] = 1;
+    int cnt = 0;
+    for (int i = 2; i < n; i++) {
+        if (f[i]) {
+            cnt++;
+            for (int j = i * 2; j < n; j += i) f[j] = 0;
+        }
+    }
+    return cnt;
+}
+
+// a constant step and a counter read after the loop
+static long stepped(int *a, int n, int *last) {
+    long s = 0;
+    int i = 1;
+    for (; i < n; i += 3) s += a[i];
+    *last = i;
+    return s;
+}
+
+// a guarded, variable start
+static long from(int *a, int lo, int n) {
+    long s = 0;
+    if (lo < n) {
+        int i = lo;
+        do { s += a[i] * (long)i; i++; } while (i < n);
+    }
+    return s;
+}
+
+// 16-bit counters: the step reaches past the type's maximum, so the counter
+// wraps and the loop keeps going until it lands exactly on the bound (odd
+// steps visit every value)
+static int wraps(int start, int step) {
+    int count = 0;
+    for (short i = (short)start; i < 32767; i += (short)step) count++;
+    return count;
+}
+
+// unsigned counters near the top of their range
+static int ubytes(unsigned char start) {
+    int count = 0;
+    for (unsigned char i = start; i < 250; i += 2) count++;
+    return count;
+}
+
+// header branches straight to the latch (continue); the latch reads values
+// from before the loop only
+static long skip(int *a, int n, int k, int *out) {
+    long s = 0;
+    for (int i = 0; i < n; i++) {
+        int v = a[i];
+        if (v % k == 0) continue;
+        s += v;
+        out[i] = v * 2;
+    }
+    return s;
+}
+
+// early returns from inside a loop: cold blocks moved out of line
+static int find(int *a, int n, int x) {
+    for (int i = 0; i < n; i++) {
+        if (a[i] == x) return i;
+        if (a[i] < -1000) return -2;
+    }
+    return -1;
+}
+
+// constant select arms inside a loop, and clamped values used as indexes
+static long table(int *a, int n, int *hist) {
+    long s = 0;
+    for (int i = 0; i < n; i++) {
+        int v = a[i] > 50 ? 7 : -3;
+        s += v;
+        int c = a[i];
+        if (c < 0) c = 0;
+        if (c > 9) c = 9;
+        hist[c]++;
+        int d = a[i] < -5 ? -5 : a[i];
+        s += (long)d;
+    }
+    return s;
+}
+
+int c::main() {
+    char f[5000];
+    io::println("primes {} {} {}", sieve(f, 5000), sieve(f, 3), sieve(f, 2));
+    int a[200];
+    for (int i = 0; i < 200; i++) a[i] = (i * 37) % 101 - 30;
+    int last = 0;
+    long s1 = stepped(a, 200, &last);
+    io::println("stepped {} {}", s1, last);
+    long s2 = stepped(a, 1, &last);
+    io::println("stepped {} {}", s2, last);
+    io::println("from {} {} {}", from(a, 5, 200), from(a, 199, 200), from(a, 200, 200));
+    io::println("wraps {} {} {}", wraps(32760, 3), wraps(32760, 7), wraps(1, 4095));
+    io::println("ubytes {} {} {}", ubytes(0), ubytes(247), ubytes(251));
+    int out[200] = {};
+    long sk = skip(a, 200, 3, out);
+    io::println("skip {} {} {} {}", sk, skip(a, 0, 3, out), out[1], out[3]);
+    io::println("find {} {} {}", find(a, 200, a[77]), find(a, 200, 1000), find(a, 0, 1));
+    int hist[10] = {};
+    long s3 = table(a, 200, hist);
+    io::println("table {} {} {} {}", s3, hist[0], hist[5], hist[9]);
+    return 0;
+}

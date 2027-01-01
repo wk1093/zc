@@ -1,0 +1,44 @@
+import z::io;
+
+result<int> parse_digit(char ch) {
+    if (ch < '0' || ch > '9') return err("not a digit");
+    return ok(ch - '0');
+}
+
+result<int> parse_number(const char *s) {
+    int value = 0;
+    for (; *s; s++) {
+        result<int> d = parse_digit(*s);
+        if (d.error) return d;
+        value = value * 10 + d.val;
+    }
+    return value;
+}
+
+option<int> find(const int *xs, int n, int needle) {
+    for (int i = 0; i < n; i++)
+        if (xs[i] == needle) return some(i);
+    return none;
+}
+
+static int calls = 0;
+static int side() { calls++; return 4; }
+static int show(option<int> o) { return o.has ? o.val : -1; }
+static result<void *> nothing() { return ok(null); }
+
+int c::main() {
+    result<int> a = parse_number("1234");
+    result<int> b = parse_number("12x4");
+    io::printf("%d %d | %d %s\n", a.error, a.val, b.error, b.errmsg);
+    int xs[3] = { 5, 6, 7 };
+    option<int> at = find(xs, 3, 7);
+    io::printf("%d %d %d\n", at.has, at.val, unwrap_or(find(xs, 3, 9), -1));
+    option<int> o = some(side());
+    o = none;
+    io::printf("%d %d %d %d\n", show(some(8)), show(none), show(o), unwrap_or(find(xs, side() - 1, 6), 0));
+    result<int> r = ok(3);
+    r = err("later");
+    io::printf("%d %s %d %d\n", r.error, r.errmsg, unwrap_or(r, 11), calls);
+    io::printf("%d\n", nothing().error);
+    return 0;
+}

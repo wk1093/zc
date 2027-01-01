@@ -1,0 +1,18 @@
+ns geo;
+
+struct Point { int x; int y; };
+
+(int, int) divmod(int a, int b) {
+    return (a / b, a % b);
+}
+
+(Point, double) scaled(Point p, double k) {
+    Point q = {(int)(p.x * k), (int)(p.y * k)};
+    return (q, k);
+}
+
+int dot((int, int) a, (int, int) b) {
+    return a.0 * b.0 + a.1 * b.1;
+}
+
+inline (int, int) swap((int, int) t) { return (t.1, t.0); }

@@ -1,0 +1,15 @@
+[project]
+name   = zc
+target = exe
+output = zc
+version = 0.1.0
+
+[build]
+src      = src
+out      = build
+ldflags  = -lclang -ljson-c
+# -O1 runs as fast as -O2 here and builds the compiler noticeably faster
+cflags   = -O1
+
+[deps]
+z=path:zstd

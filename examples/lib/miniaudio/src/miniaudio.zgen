@@ -1,0 +1,10 @@
+[bindgen]
+module = miniaudio::sys
+headers = miniaudio.h
+defines = MA_NO_ENCODING, MA_NO_DECODING
+prepend_comment = true
+
+allow = ^ma_device_config_init$, ^ma_device_init$, ^ma_device_uninit$, ^ma_device_start$, ^ma_device_stop$, ^ma_device_is_started$, ^ma_result_description$
+strip_fn_prefix = ma_
+strip_type_prefix = ma_
+strip_macro_prefix = MA_

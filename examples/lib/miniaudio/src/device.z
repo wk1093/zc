@@ -1,0 +1,79 @@
+// Clean Z wrapper over the bindgen-generated `miniaudio::sys` bindings from the
+// real upstream `miniaudio.h`. All `c::` usage stays inside this binding package.
+ns ::;
+
+import miniaudio::sys;
+export cdep "miniaudio.h";
+
+typedef c::ma_device Device;
+typedef c::ma_device_config DeviceConfig;
+typedef c::ma_device_data_proc DataCallback;
+typedef c::ma_result Result;
+typedef c::ma_device_type DeviceType;
+typedef c::ma_format Format;
+
+const DeviceType DEVICE_TYPE_PLAYBACK = c::ma_device_type_playback;
+const DeviceType DEVICE_TYPE_CAPTURE  = c::ma_device_type_capture;
+const DeviceType DEVICE_TYPE_DUPLEX   = c::ma_device_type_duplex;
+const DeviceType DEVICE_TYPE_LOOPBACK = c::ma_device_type_loopback;
+
+const Format FORMAT_UNKNOWN = c::ma_format_unknown;
+const Format FORMAT_U8      = c::ma_format_u8;
+const Format FORMAT_S16     = c::ma_format_s16;
+const Format FORMAT_S24     = c::ma_format_s24;
+const Format FORMAT_S32     = c::ma_format_s32;
+const Format FORMAT_F32     = c::ma_format_f32;
+
+const Result SUCCESS = c::MA_SUCCESS;
+
+DeviceConfig device_config_init(DeviceType device_type) {
+    return sys::device_config_init(device_type);
+}
+
+void device_config_set_capture(DeviceConfig *cfg, Format format, uint32_t channels,
+                               uint32_t sample_rate, DataCallback callback) {
+    cfg->capture.format = format;
+    cfg->capture.channels = channels;
+    cfg->sampleRate = sample_rate;
+    cfg->dataCallback = callback;
+}
+
+void device_config_set_playback(DeviceConfig *cfg, Format format, uint32_t channels,
+                                uint32_t sample_rate, DataCallback callback) {
+    cfg->playback.format = format;
+    cfg->playback.channels = channels;
+    cfg->sampleRate = sample_rate;
+    cfg->dataCallback = callback;
+}
+
+Result device_init(const DeviceConfig *cfg, Device *dev) {
+    return sys::device_init(null, cfg, dev);
+}
+
+Result device_start(Device *dev) {
+    return sys::device_start(dev);
+}
+
+Result device_stop(Device *dev) {
+    return sys::device_stop(dev);
+}
+
+void device_uninit(Device *dev) {
+    sys::device_uninit(dev);
+}
+
+bool device_is_started(const Device *dev) {
+    return sys::device_is_started(dev) != 0;
+}
+
+uint32_t device_capture_channels(const Device *dev) {
+    return dev->capture.channels;
+}
+
+uint32_t device_playback_channels(const Device *dev) {
+    return dev->playback.channels;
+}
+
+const char *result_description(Result res) {
+    return sys::result_description(res);
+}

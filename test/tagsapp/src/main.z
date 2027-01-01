@@ -1,0 +1,21 @@
+import z::io;
+import z::reflect;
+import z::serial;
+import z::json;
+import z::yaml;
+import tagslib;
+
+int c::main() {
+    tagslib::User u = tagslib::make_user(3, "grace");
+    io::printf("%s\n", json::encode(u));
+    io::printf("%s", yaml::encode(u));
+    tagslib::Box<tagslib::User> box = {u, 0};
+    io::printf("%s\n", json::encode(box));
+    tagslib::User back = {};
+    if (!json::decode("{\"id\": 9, \"name\": \"linus\", \"email\": \"l@k.org\"}", &back)) {
+        io::printf("error: %s\n", serial::last_error());
+        return 1;
+    }
+    io::println("{} {} {} {}", back.id, back.name, back.secret, back.email);
+    return 0;
+}

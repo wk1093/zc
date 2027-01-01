@@ -1,0 +1,55 @@
+import z::io;
+import z::sort;
+import z::string;
+import z::vec;
+
+struct Person { const char *name; int age; };
+
+int c::main() {
+    // Long enough for quicksort partitioning, with many duplicates.
+    int xs[200];
+    unsigned s = 7;
+    for (int i = 0; i < 200; i++) { s = s * 1103515245 + 12345; xs[i] = (int)((s >> 16) % 50); }
+    sort::sort(xs);
+    io::println("sorted {} first {} last {}", sort::is_sorted(xs), xs[0], xs[199]);
+
+    // Already sorted, reversed and constant inputs.
+    int up[100];
+    for (int i = 0; i < 100; i++) up[i] = i;
+    sort::reverse(up);
+    sort::sort(up);
+    int same[64];
+    for (int i = 0; i < 64; i++) same[i] = 3;
+    sort::sort(same);
+    io::println("{} {} {}", sort::is_sorted(up), up[0], sort::is_sorted(same));
+
+    io::println("lower {} upper {}", sort::lower_bound(up, 40), sort::upper_bound(up, 40));
+    io::println("found {} missing {}", sort::search(up, 77).unwrap(), unwrap_or(sort::search(up, 500), 999));
+    io::println("min {} max {}", sort::min(xs).unwrap(), sort::max(xs).unwrap());
+    int none[:] = up[0:0];
+    io::println("empty {}", sort::max(none).errmsg);
+
+    // A closure ordering: descending, and a capture to count comparisons.
+    int compares = 0;
+    sort::sort_by(up[10:30], fn[&compares](int a, int b) { compares++; return a > b; });
+    io::println("desc {} {} {} counted {}", up[10], up[29], up[30], compares > 0);
+
+    Person people[4] = {{"ada", 36}, {"alan", 41}, {"grace", 85}, {"linus", 21}};
+    sort::sort_by(people, fn(Person a, Person b) { return a.age < b.age; });
+    for (Person p in people) io::printf("%s ", p.name);
+    io::printf("\n");
+    Person probe = {"", 85};
+    auto by_age = fn(Person a, Person b) { return a.age < b.age; };
+    io::println("age 85 at {}", sort::search_by(people, probe, by_age).unwrap());
+    io::println("oldest {}", sort::max_by(people, by_age).unwrap().name);
+
+    vec::Vec<const char *> words = vec::Vec<const char *>::new();
+    words.push("pear");
+    words.push("fig");
+    words.push("apple");
+    sort::sort_by(words.iter(), fn(const char *a, const char *b) { return string::cmp(a, b) < 0; });
+    for (const char *w in words) io::printf("%s ", w);
+    io::printf("\n");
+    words.free();
+    return 0;
+}

@@ -1,0 +1,1189 @@
+ns zc::native::ra;
+
+// Register allocation for the native backends.
+//
+// ZIR has no phis: temporaries are defined once, before their uses in
+// instruction order, and merges go through allocas. That makes a linear scan
+// over the instruction order a good fit. Every value gets one live interval
+// [first, last] in instruction positions; a backward branch (a loop) extends
+// the intervals of values live around it to the whole loop body. Values
+// allocated are:
+//
+//   * temporaries of a register class;
+//   * parameters (live from the prologue, position -1);
+//   * promoted allocas (`ZAlloca.promo`): variables only accessed as one
+//     scalar type, kept in a register for their whole interval.
+//
+// An interval that crosses a call gets a callee-saved register or a stack
+// slot, or (`caller_save`, when its loop-weighted uses outweigh the calls it
+// crosses) a caller-saved register that the code generator saves and restores
+// around each of those calls. When registers run out, the cheapest interval (by uses
+// weighted 8x per loop level, per position it covers) among the current one and the
+// active ones that outlive it is spilled, the one ending last on ties. Spilled values live in a frame slot for their whole
+// lifetime; the code generator loads them into scratch registers. A spilled value
+// used inside a loop where some register is free for the whole loop is also
+// split: it is loaded into that register once on entry to the loop (see
+// `RaResult.split_*`), so the loop body reads a register instead of the slot.
+
+cdep "stdio.h";
+cdep "stdlib.h";
+cdep "string.h";
+
+import z;
+import z::vec;
+import zc::zir as ::;
+
+using namespace z;
+using namespace zc;
+
+#Xdefine RA_NONE  -2     // not allocated (unused, folded, or memory only)
+#Xdefine RA_SPILL -1
+
+#Xdefine RC_NONE -1      // register classes
+#Xdefine RC_GP    0
+#Xdefine RC_FP    1
+
+// Registers a target offers, in preference order.
+struct RaRegs {
+    int caller[24];      // caller-saved (clobbered by calls)
+    int ncaller;
+    int callee[24];      // callee-saved
+    int ncallee;
+    // caller-saved scratch registers: only for values live across no `scr` instruction
+    int cond[8];
+    int ncond;
+};
+
+struct RaInput {
+    ZFunc *f;
+    ZSig *sig;
+    RaRegs cls[2];
+    // per value (temps, then params, then allocas): register class or RC_NONE
+    int *vcls;
+    // per temp: not materialized; each use is a use of fold_a/fold_b (value indexes or -1) instead
+    unsigned char *folded;
+    int *fold_a;
+    int *fold_b;
+    // per instruction
+    unsigned char *is_call;    // clobbers caller-saved registers after reading its operands
+    unsigned char *clob_use;   // clobbers them before all operands are read (helper calls)
+    unsigned long long *call_mask; // optional: registers clobbered by each instruction
+    unsigned char *scr;        // optional: may clobber the `cond` registers
+    // optional, per temp: the value (a promoted variable) whose home the temp shares, or -1
+    int *alias;
+    // optional, per value: preferred register or -1
+    int *hint;
+    // per class: values crossing calls may take caller-saved registers
+    unsigned char caller_save[2];
+    // optional, per value: may be split (see `RaResult.split_*`) if spilled
+    unsigned char *splittable;
+};
+
+struct RaResult {
+    int nvals;
+    int *loc;            // per value: register, RA_SPILL or RA_NONE
+    int *start;
+    int *end;
+    unsigned long long used;   // registers handed out
+    unsigned char *csave;      // per value: in a caller-saved register across calls
+    // Loop splits: spilled value split_v[i] lives in register split_reg[i]
+    // over positions [split_head[i], split_tail[i]], a single-entry loop. The
+    // code generator loads it from its slot just before the loop's label (on
+    // the entry path only) and reads the register inside; the slot stays
+    // valid, so nothing is written back.
+    int nsplit;
+    int *split_v;
+    int *split_reg;
+    int *split_head;
+    int *split_tail;
+};
+
+static void *ra_calloc(size_t n, size_t size) {
+    void *p = c::calloc(n ? n : 1, size);
+    if (!p) {
+        c::fprintf(c::stderr, "zc: out of memory\n");
+        c::abort();
+    }
+    return p;
+}
+
+// Value index of a ZIR operand, or -1.
+int ra_value(ZFunc *f, ZSig *sig, ZV v) {
+    if (v.k == ZV_TMP) return (int)v.n;
+    if (v.k == ZV_PARAM) return f->ntemps + (int)v.n;
+    if (v.k == ZV_ALLOCA) return f->ntemps + sig->nparams + (int)v.n;
+    return -1;
+}
+
+struct Live {
+    RaInput *in;
+    int *start;
+    int *end;
+    int ntemps;
+};
+
+static void touch(Live *l, int v, int k) {
+    if (v < 0) return;
+    if (v < l->ntemps && l->in->alias && l->in->alias[v] >= 0) {
+        touch(l, l->in->alias[v], k);
+        return;
+    }
+    if (v < l->ntemps && l->in->folded[v]) {
+        touch(l, l->in->fold_a[v], k);
+        touch(l, l->in->fold_b[v], k);
+        return;
+    }
+    if (l->start[v] < -1 || k < l->start[v]) l->start[v] = k;
+    if (k > l->end[v]) l->end[v] = k;
+}
+
+// Adds `w` to the use weight of v (through aliases and folds, like touch).
+static void weigh(Live *l, long long *wt, int v, long long w) {
+    if (v < 0) return;
+    if (v < l->ntemps && l->in->alias && l->in->alias[v] >= 0) {
+        weigh(l, wt, l->in->alias[v], w);
+        return;
+    }
+    if (v < l->ntemps && l->in->folded[v]) {
+        weigh(l, wt, l->in->fold_a[v], w);
+        weigh(l, wt, l->in->fold_b[v], w);
+        return;
+    }
+    wt[v] += w;
+}
+
+static void weigh_val(Live *l, long long *wt, ZV v, long long w) {
+    if (v.k == ZV_ALLOCA) return;
+    weigh(l, wt, ra_value(l->in->f, l->in->sig, v), w);
+}
+
+static void use_val(Live *l, ZV v, int k) {
+    // Allocas are addresses; promoted ones are touched by their loads and stores.
+    if (v.k == ZV_ALLOCA) return;
+    touch(l, ra_value(l->in->f, l->in->sig, v), k);
+}
+
+struct Loop {
+    int head;
+    int tail;
+};
+
+static void sort_by_start(int *idx, int n, int *start, int *tmp) {
+    // bottom-up merge sort (stable)
+    for (int width = 1; width < n; width *= 2) {
+        for (int lo = 0; lo < n; lo += 2 * width) {
+            int mid = lo + width < n ? lo + width : n;
+            int hi = lo + 2 * width < n ? lo + 2 * width : n;
+            int i = lo;
+            int j = mid;
+            int o = lo;
+            while (i < mid && j < hi) {
+                if (start[idx[j]] < start[idx[i]]) tmp[o++] = idx[j++];
+                else tmp[o++] = idx[i++];
+            }
+            while (i < mid) tmp[o++] = idx[i++];
+            while (j < hi) tmp[o++] = idx[j++];
+        }
+        for (int i = 0; i < n; i++) idx[i] = tmp[i];
+    }
+}
+
+static Loop *add_loop(Loop *loops, int *n, int *cap, int head, int tail) {
+    if (*n == *cap) {
+        *cap *= 2;
+        loops = (Loop *)c::realloc(loops, (size_t)*cap * sizeof(Loop));
+    }
+    loops[*n].head = head;
+    loops[*n].tail = tail;
+    *n += 1;
+    return loops;
+}
+
+struct VarLive {
+    RaInput *in;
+    int *def;            // per temp: defining instruction, or -1
+    int base;            // value index of the first alloca
+    unsigned long long *gen;
+    unsigned long long *kill;
+    int words;
+    int blk;
+};
+
+static void vl_bit(unsigned long long *set, int words, int b, int a) {
+    set[(size_t)b * (size_t)words + (size_t)(a >> 6)] |= 1ULL << (a & 63);
+}
+
+static int vl_has(unsigned long long *set, int words, int b, int a) {
+    return (int)((set[(size_t)b * (size_t)words + (size_t)(a >> 6)] >> (a & 63)) & 1ULL);
+}
+
+static void vl_read(VarLive *x, int a) {
+    if (!vl_has(x->kill, x->words, x->blk, a)) vl_bit(x->gen, x->words, x->blk, a);
+}
+
+// Records the variable reads behind a use of value v.
+static void vl_use(VarLive *x, int v) {
+    if (v < 0) return;
+    RaInput *in = x->in;
+    ZFunc *f = in->f;
+    int nt = f->ntemps;
+    if (v >= x->base) {
+        vl_read(x, v - x->base);
+        return;
+    }
+    if (v >= nt) return;
+    if (in->alias && in->alias[v] >= 0) {
+        // only loaded temps read their variable; others are written into it
+        int d = x->def[v];
+        if (d >= 0 && f->insts[d].op == ZI_LOAD) vl_use(x, in->alias[v]);
+        return;
+    }
+    if (in->folded[v]) {
+        vl_use(x, in->fold_a[v]);
+        vl_use(x, in->fold_b[v]);
+    }
+}
+
+// Variables (promoted allocas) can be redefined, so their intervals come
+// from liveness: each grows to cover the blocks it is live into and out of.
+// Unlike "touched in a loop means live across it", a variable assigned
+// before every read in a loop does not hold a register around that loop.
+static void var_liveness(RaInput *in, Live *l, int *labpos, int maxl) {
+    ZFunc *f = in->f;
+    int nt = f->ntemps;
+    int n = (int)f->n;
+    int na = f->nallocas;
+    int base = nt + in->sig->nparams;
+    int any = 0;
+    for (int a = 0; a < na && !any; a++) any = f->allocas[a].promo && in->vcls[base + a] != RC_NONE;
+    if (!any) return;
+    int *lab_blk = (int *)ra_calloc((size_t)maxl + 1, sizeof(int));
+    int nb = 0;
+    for (int k = 0; k < n; k++) {
+        if (f->insts[k].op == ZI_LABEL) lab_blk[f->insts[k].t1] = nb++;
+    }
+    if (nb == 0) {
+        z::free(lab_blk);
+        return;
+    }
+    int *bstart = (int *)ra_calloc((size_t)nb, sizeof(int));
+    int *bterm = (int *)ra_calloc((size_t)nb, sizeof(int));
+    VarLive x;
+    x.in = in;
+    x.base = base;
+    x.words = (na + 63) / 64;
+    size_t sz = (size_t)nb * (size_t)x.words;
+    x.gen = (unsigned long long *)ra_calloc(sz, sizeof(unsigned long long));
+    x.kill = (unsigned long long *)ra_calloc(sz, sizeof(unsigned long long));
+    unsigned long long *lin = (unsigned long long *)ra_calloc(sz, sizeof(unsigned long long));
+    unsigned long long *lout = (unsigned long long *)ra_calloc(sz, sizeof(unsigned long long));
+    x.def = (int *)ra_calloc((size_t)nt + 1, sizeof(int));
+    for (int t = 0; t < nt; t++) x.def[t] = -1;
+    for (int k = 0; k < n; k++) {
+        ZInst *y = &f->insts[k];
+        if (y->op >= 0 && y->dst >= 0 && y->dst < nt) x.def[y->dst] = k;
+    }
+    x.blk = -1;
+    for (int k = 0; k < n; k++) {
+        ZInst *y = &f->insts[k];
+        if (y->op < 0) continue;
+        if (y->op == ZI_LABEL) {
+            x.blk++;
+            bstart[x.blk] = k;
+            continue;
+        }
+        if (x.blk < 0) continue;
+        bterm[x.blk] = k;
+        int st = y->op == ZI_STORE && y->a.k == ZV_ALLOCA && f->allocas[y->a.n].promo;
+        int self = st && y->b.k == ZV_TMP && y->b.n < nt && in->alias && in->alias[y->b.n] == base + (int)y->a.n;
+        ZV ops[3] = {y->a, y->b, y->c};
+        for (int j = 0; j < 3 + y->nargs; j++) {
+            ZV v = j < 3 ? ops[j] : y->args[j - 3];
+            if (v.k == ZV_ALLOCA || (j == 1 && self)) continue;
+            vl_use(&x, ra_value(f, in->sig, v));
+        }
+        if (y->op == ZI_LOAD && y->a.k == ZV_ALLOCA && f->allocas[y->a.n].promo) vl_read(&x, (int)y->a.n);
+        if (st) vl_bit(x.kill, x.words, x.blk, (int)y->a.n);
+    }
+    // backward dataflow to a fixed point; reverse layout order converges fast
+    int changed = 1;
+    while (changed) {
+        changed = 0;
+        for (int b = nb - 1; b >= 0; b--) {
+            unsigned long long *o = &lout[(size_t)b * (size_t)x.words];
+            ZInst *t = &f->insts[bterm[b]];
+            int ns = 0;
+            int tg[2];
+            if (t->op == ZI_BR) tg[ns++] = t->t1;
+            else if (t->op == ZI_CONDBR) { tg[ns++] = t->t1; tg[ns++] = t->t2; }
+            for (int s = 0; s < ns + (t->op == ZI_SWITCH ? t->ncases + 1 : 0); s++) {
+                int lb = s < ns ? tg[s] : (s - ns < t->ncases ? t->case_blocks[s - ns] : t->t1);
+                if (lb < 0 || lb >= maxl || labpos[lb] < 0) continue;
+                unsigned long long *si = &lin[(size_t)lab_blk[lb] * (size_t)x.words];
+                for (int w = 0; w < x.words; w++) o[w] |= si[w];
+            }
+            unsigned long long *i = &lin[(size_t)b * (size_t)x.words];
+            unsigned long long *g = &x.gen[(size_t)b * (size_t)x.words];
+            unsigned long long *kl = &x.kill[(size_t)b * (size_t)x.words];
+            for (int w = 0; w < x.words; w++) {
+                unsigned long long nv = g[w] | (o[w] & ~kl[w]);
+                if (nv != i[w]) {
+                    i[w] = nv;
+                    changed = 1;
+                }
+            }
+        }
+    }
+    for (int b = 0; b < nb; b++) {
+        for (int side = 0; side < 2; side++) {
+            unsigned long long *set = &(side ? lout : lin)[(size_t)b * (size_t)x.words];
+            for (int w = 0; w < x.words; w++) {
+                int a = w * 64 - 1;
+                for (unsigned long long bits = set[w]; bits; bits >>= 1) {
+                    a++;
+                    if (!(bits & 1)) continue;
+                    int v = base + a;
+                    if (!f->allocas[a].promo || in->vcls[v] == RC_NONE || l->start[v] < -1) continue;
+                    touch(l, v, side ? bterm[b] : bstart[b]);
+                }
+            }
+        }
+    }
+    z::free(lab_blk);
+    z::free(bstart);
+    z::free(bterm);
+    z::free(x.gen);
+    z::free(x.kill);
+    z::free(lin);
+    z::free(lout);
+    z::free(x.def);
+}
+
+static int is_callee(RaRegs *rr, int reg) {
+    for (int q = 0; q < rr->ncallee; q++) {
+        if (rr->callee[q] == reg) return 1;
+    }
+    return 0;
+}
+
+static int is_cond(RaRegs *rr, int reg) {
+    for (int q = 0; q < rr->ncond; q++) {
+        if (rr->cond[q] == reg) return 1;
+    }
+    return 0;
+}
+
+static unsigned long long range_mask(unsigned long long *tree, int n, int lo, int hi) {
+    unsigned long long mask = 0;
+    for (lo += n, hi += n; lo < hi; lo /= 2, hi /= 2) {
+        if (lo & 1) mask |= tree[lo++];
+        if (hi & 1) mask |= tree[--hi];
+    }
+    return mask;
+}
+
+// How many times operand `op` reads value `v`, looking through folded and
+// aliased temporaries.
+static int reads_value(Live *l, int u, int v) {
+    if (u < 0) return 0;
+    if (u < l->ntemps && l->in->alias && l->in->alias[u] >= 0) return reads_value(l, l->in->alias[u], v);
+    if (u < l->ntemps && l->in->folded[u]) {
+        return reads_value(l, l->in->fold_a[u], v) + reads_value(l, l->in->fold_b[u], v);
+    }
+    return u == v ? 1 : 0;
+}
+
+static int inst_reads(Live *l, ZInst *x, int v) {
+    ZFunc *f = l->in->f;
+    ZSig *sig = l->in->sig;
+    int c = reads_value(l, ra_value(f, sig, x->a), v) + reads_value(l, ra_value(f, sig, x->b), v) +
+            reads_value(l, ra_value(f, sig, x->c), v);
+    for (int i = 0; i < x->nargs; i++) c += reads_value(l, ra_value(f, sig, x->args[i]), v);
+    return c;
+}
+
+// Positions of the labels instruction `x` may branch to (up to `cap`).
+static int branch_targets(ZInst *x, int *labpos, int maxl, int *at, int cap) {
+    int nat = 0;
+    int lab[2];
+    int nlab = 0;
+    if (x->op == ZI_BR) lab[nlab++] = x->t1;
+    else if (x->op == ZI_CONDBR) { lab[nlab++] = x->t1; lab[nlab++] = x->t2; }
+    for (int t = 0; t < nlab && nat < cap; t++) {
+        at[nat++] = lab[t] >= 0 && lab[t] < maxl ? labpos[lab[t]] : -1;
+    }
+    if (x->op == ZI_SWITCH) {
+        for (int i = 0; i <= x->ncases && nat < cap; i++) {
+            int lb = i < x->ncases ? x->case_blocks[i] : x->t1;
+            at[nat++] = lb >= 0 && lb < maxl ? labpos[lb] : -1;
+        }
+    }
+    return nat;
+}
+
+// Where [head, tail] is entered from: `head` itself when control can only
+// fall into its label, or the branch right before it when that branch is the
+// only way in from outside (rotated loops jump into their condition). -1 when
+// some other branch outside targets a label inside.
+static int region_entry(ZFunc *f, int head, int tail, int *labpos, int maxl) {
+    int n = (int)f->n;
+    if (head <= 0 || f->insts[head].op != ZI_LABEL) return -1;
+    int prev = head - 1;
+    while (prev >= 0 && f->insts[prev].op < 0) prev--;
+    if (prev < 0) return -1;
+    int pop = f->insts[prev].op;
+    if (pop == ZI_RET || pop == ZI_SWITCH || pop == ZI_UNREACHABLE) return -1;
+    int via_branch = pop == ZI_BR || pop == ZI_CONDBR;
+    int at[64];
+    for (int k = 0; k < n; k++) {
+        if (k >= head && k <= tail) continue;
+        ZInst *x = &f->insts[k];
+        if (x->op != ZI_BR && x->op != ZI_CONDBR && x->op != ZI_SWITCH) continue;
+        if (x->op == ZI_SWITCH && x->ncases + 1 > 64) {
+            for (int i = 0; i <= x->ncases; i++) {
+                int lb = i < x->ncases ? x->case_blocks[i] : x->t1;
+                int p = lb >= 0 && lb < maxl ? labpos[lb] : -1;
+                if (p < 0 || (p >= head && p <= tail)) return -1;
+            }
+            continue;
+        }
+        int nat = branch_targets(x, labpos, maxl, at, 64);
+        for (int t = 0; t < nat; t++) {
+            if (at[t] < 0) return -1;
+            if (at[t] < head || at[t] > tail) continue;
+            if (k == prev) continue;
+            return -1;
+        }
+    }
+    return via_branch ? prev : head;
+}
+
+// Gives spilled values a register for the length of loops they are read in,
+// where one is free for the whole loop; see `RaResult.split_*`. Innermost loops
+// are served first; a value is split at most once.
+static void split_loops(RaInput *in, RaResult *out, Live *l, Loop *loops, int nloops, int *labpos, int maxl,
+                        long long *pw, int *calls, int *scrs) {
+    ZFunc *f = in->f;
+    int nv = out->nvals;
+    int n = (int)f->n;
+    // one region per loop head, the furthest back edge
+    int *rh = (int *)ra_calloc((size_t)nloops + 1, sizeof(int));
+    int *rt = (int *)ra_calloc((size_t)nloops + 1, sizeof(int));
+    int nr = 0;
+    for (int i = 0; i < nloops; i++) {
+        int j = 0;
+        while (j < nr && rh[j] != loops[i].head) j++;
+        if (j == nr) {
+            rh[nr] = loops[i].head;
+            rt[nr] = loops[i].tail;
+            nr++;
+        } else if (loops[i].tail > rt[j]) {
+            rt[j] = loops[i].tail;
+        }
+    }
+    // shortest (innermost) first
+    for (int i = 1; i < nr; i++) {
+        int h = rh[i];
+        int t = rt[i];
+        int j = i;
+        while (j > 0 && rt[j - 1] - rh[j - 1] > t - h) {
+            rh[j] = rh[j - 1];
+            rt[j] = rt[j - 1];
+            j--;
+        }
+        rh[j] = h;
+        rt[j] = t;
+    }
+    int cap = 8;
+    out->split_v = (int *)ra_calloc((size_t)cap, sizeof(int));
+    out->split_reg = (int *)ra_calloc((size_t)cap, sizeof(int));
+    out->split_head = (int *)ra_calloc((size_t)cap, sizeof(int));
+    out->split_tail = (int *)ra_calloc((size_t)cap, sizeof(int));
+    unsigned char *done = (unsigned char *)ra_calloc((size_t)nv + 1, 1);
+    long long *gain = (long long *)ra_calloc((size_t)nv + 1, sizeof(long long));
+    int *cand = (int *)ra_calloc((size_t)nv + 1, sizeof(int));
+    for (int r = 0; r < nr; r++) {
+        int head = rh[r];
+        int tail = rt[r];
+        int entry_at = tail < n ? region_entry(f, head, tail, labpos, maxl) : -1;
+        if (entry_at < 0) continue;
+        int ncand = 0;
+        for (int v = 0; v < nv; v++) {
+            if (out->loc[v] != RA_SPILL || !in->splittable[v] || done[v]) continue;
+            if (out->start[v] >= entry_at || out->end[v] < head) continue;
+            gain[v] = 0;
+            cand[ncand++] = v;
+        }
+        if (ncand == 0) continue;
+        int counted = 0;
+        for (int k = entry_at; k <= tail; k++) {
+            ZInst *x = &f->insts[k];
+            if (x->op < 0 || x->op == ZI_LABEL) continue;
+            for (int c = 0; c < ncand; c++) {
+                int uses = inst_reads(l, x, cand[c]);
+                if (uses) {
+                    gain[cand[c]] += uses * pw[k];
+                    counted = 1;
+                }
+            }
+        }
+        if (!counted) continue;
+        // registers taken somewhere in the loop
+        unsigned long long busy = 0;
+        for (int u = 0; u < nv; u++) {
+            if (out->loc[u] < 0 || out->start[u] > tail || out->end[u] < entry_at) continue;
+            busy |= 1ULL << out->loc[u];
+        }
+        for (int i = 0; i < out->nsplit; i++) {
+            if (out->split_head[i] <= tail && out->split_tail[i] >= entry_at) busy |= 1ULL << out->split_reg[i];
+        }
+        int any_call = calls[tail + 1] - calls[entry_at] > 0;
+        int any_scr = scrs[tail + 1] - scrs[entry_at] > 0;
+        int ep = entry_at == head ? head - 1 : entry_at;
+        long long entry = pw[ep] > 0 ? pw[ep] : 1;
+        while (1) {
+            // the most profitable candidate left
+            int best = -1;
+            for (int c = 0; c < ncand; c++) {
+                int v = cand[c];
+                if (done[v] || gain[v] <= entry) continue;
+                if (best < 0 || gain[v] > gain[best]) best = v;
+            }
+            if (best < 0) break;
+            gain[best] = 0;
+            RaRegs *rr = &in->cls[in->vcls[best]];
+            int reg = -1;
+            for (int j = 0; j < rr->ncond && reg < 0 && !any_scr; j++) {
+                if (!(busy & (1ULL << rr->cond[j]))) reg = rr->cond[j];
+            }
+            for (int j = 0; j < rr->ncaller && reg < 0 && !any_call; j++) {
+                if (!(busy & (1ULL << rr->caller[j]))) reg = rr->caller[j];
+            }
+            // a callee-saved register not saved yet costs a save and restore per call
+            for (int pass = 0; pass < 2 && reg < 0; pass++) {
+                for (int j = 0; j < rr->ncallee && reg < 0; j++) {
+                    int cr = rr->callee[j];
+                    if (busy & (1ULL << cr)) continue;
+                    if (pass == 0 && !(out->used & (1ULL << cr))) continue;
+                    reg = cr;
+                }
+            }
+            if (reg < 0) continue;
+            if (out->nsplit == cap) {
+                cap *= 2;
+                out->split_v = (int *)c::realloc(out->split_v, (size_t)cap * sizeof(int));
+                out->split_reg = (int *)c::realloc(out->split_reg, (size_t)cap * sizeof(int));
+                out->split_head = (int *)c::realloc(out->split_head, (size_t)cap * sizeof(int));
+                out->split_tail = (int *)c::realloc(out->split_tail, (size_t)cap * sizeof(int));
+                if (!out->split_v || !out->split_reg || !out->split_head || !out->split_tail) {
+                    c::fprintf(c::stderr, "zc: out of memory\n");
+                    c::abort();
+                }
+            }
+            out->split_v[out->nsplit] = best;
+            out->split_reg[out->nsplit] = reg;
+            out->split_head[out->nsplit] = entry_at;
+            out->split_tail[out->nsplit] = tail;
+            out->nsplit++;
+            done[best] = 1;
+            out->used |= 1ULL << reg;
+            busy |= 1ULL << reg;
+        }
+    }
+    z::free(rh);
+    z::free(rt);
+    z::free(done);
+    z::free(gain);
+    z::free(cand);
+}
+
+void ra_run(RaInput *in, RaResult *out) {
+    ZFunc *f = in->f;
+    ZSig *sig = in->sig;
+    int nt = f->ntemps;
+    int nparams = sig->nparams;
+    int nv = nt + nparams + f->nallocas;
+    int n = (int)f->n;
+    out->nvals = nv;
+    out->loc = (int *)ra_calloc((size_t)nv + 1, sizeof(int));
+    out->start = (int *)ra_calloc((size_t)nv + 1, sizeof(int));
+    out->end = (int *)ra_calloc((size_t)nv + 1, sizeof(int));
+    out->csave = (unsigned char *)ra_calloc((size_t)nv + 1, 1);
+    out->used = 0;
+    out->nsplit = 0;
+    out->split_v = null;
+    out->split_reg = null;
+    out->split_head = null;
+    out->split_tail = null;
+    Live l;
+    l.in = in;
+    l.start = out->start;
+    l.end = out->end;
+    l.ntemps = nt;
+    for (int v = 0; v < nv; v++) {
+        out->start[v] = -2;
+        out->end[v] = -2;
+        out->loc[v] = RA_NONE;
+    }
+    // Parameters are defined by the prologue.
+    for (int p = 0; p < nparams; p++) {
+        out->start[nt + p] = -1;
+        out->end[nt + p] = -1;
+    }
+    int maxl = f->nblocks + 1;
+    for (int k = 0; k < n; k++) {
+        if (f->insts[k].op == ZI_LABEL && f->insts[k].t1 >= maxl) maxl = f->insts[k].t1 + 1;
+    }
+    int *labpos = (int *)ra_calloc((size_t)maxl + 1, sizeof(int));
+    for (int i = 0; i <= maxl; i++) labpos[i] = -1;
+    for (int k = 0; k < n; k++) {
+        if (f->insts[k].op == ZI_LABEL) labpos[f->insts[k].t1] = k;
+    }
+    int nloops = 0;
+    int caploops = 16;
+    Loop *loops = (Loop *)ra_calloc((size_t)caploops, sizeof(Loop));
+    for (int k = 0; k < n; k++) {
+        ZInst *x = &f->insts[k];
+        if (x->op < 0 || x->op == ZI_LABEL) continue;
+        use_val(&l, x->a, k);
+        use_val(&l, x->b, k);
+        use_val(&l, x->c, k);
+        for (int i = 0; i < x->nargs; i++) use_val(&l, x->args[i], k);
+        if ((x->op == ZI_LOAD || x->op == ZI_STORE) && x->a.k == ZV_ALLOCA && f->allocas[x->a.n].promo) {
+            touch(&l, nt + nparams + (int)x->a.n, k);
+        }
+        if (x->dst >= 0 && x->dst < nt && (!in->folded[x->dst] || (in->alias && in->alias[x->dst] >= 0))) {
+            touch(&l, x->dst, k);
+        }
+        int lab[2];
+        int nlab = 0;
+        if (x->op == ZI_BR) lab[nlab++] = x->t1;
+        else if (x->op == ZI_CONDBR) { lab[nlab++] = x->t1; lab[nlab++] = x->t2; }
+        for (int t = 0; t < nlab; t++) {
+            int at = lab[t] >= 0 && lab[t] < maxl ? labpos[lab[t]] : -1;
+            if (at >= 0 && at <= k) loops = add_loop(loops, &nloops, &caploops, at, k);
+        }
+        if (x->op == ZI_SWITCH) {
+            for (int i = 0; i <= x->ncases; i++) {
+                int lb = i < x->ncases ? x->case_blocks[i] : x->t1;
+                int at = lb >= 0 && lb < maxl ? labpos[lb] : -1;
+                if (at >= 0 && at <= k) loops = add_loop(loops, &nloops, &caploops, at, k);
+            }
+        }
+    }
+    var_liveness(in, &l, labpos, maxl);
+    // A temporary defined inside a loop is live at its head too when the head
+    // reaches a use without passing the definition: a use laid out before
+    // the definition (reached around the back edge), or a use after the loop
+    // behind an exit laid out before the definition (rotated loops enter in
+    // the middle). It then needs the whole loop.
+    if (nloops > 0) {
+        int *defk = (int *)ra_calloc((size_t)nt + 1, sizeof(int));
+        int *first = (int *)ra_calloc((size_t)nt + 1, sizeof(int));
+        for (int v = 0; v < nt; v++) {
+            defk[v] = -1;
+            first[v] = out->start[v];
+        }
+        for (int k = 0; k < n; k++) {
+            ZInst *x = &f->insts[k];
+            if (x->op >= 0 && x->dst >= 0 && x->dst < nt) defk[x->dst] = k;
+        }
+        int *fx = (int *)ra_calloc((size_t)nloops, sizeof(int));
+        int at[64];
+        for (int i = 0; i < nloops; i++) {
+            int q = loops[i].head;
+            int p = loops[i].tail;
+            fx[i] = p + 1;
+            for (int k = q; k < p && fx[i] > p; k++) {
+                ZInst *x = &f->insts[k];
+                if (x->op != ZI_BR && x->op != ZI_CONDBR && x->op != ZI_SWITCH) continue;
+                if (x->op == ZI_SWITCH && x->ncases + 1 > 64) {
+                    fx[i] = k;
+                    break;
+                }
+                int nat = branch_targets(x, labpos, maxl, at, 64);
+                for (int t = 0; t < nat; t++) {
+                    if (at[t] < q || at[t] > p) fx[i] = k;
+                }
+            }
+        }
+        int changed = 1;
+        while (changed) {
+            changed = 0;
+            for (int v = 0; v < nt; v++) {
+                int d = defk[v];
+                if (d < 0 || out->start[v] < -1 || in->vcls[v] == RC_NONE) continue;
+                for (int i = 0; i < nloops; i++) {
+                    int q = loops[i].head;
+                    int p = loops[i].tail;
+                    if (d < q || d > p) continue;
+                    int s = out->start[v];
+                    int e = out->end[v];
+                    if (s <= q && e >= p) continue;
+                    if (first[v] < d || (e > p && fx[i] < d)) {
+                        if (s > q) out->start[v] = q;
+                        if (e < p) out->end[v] = p;
+                        changed = 1;
+                    }
+                }
+            }
+        }
+        z::free(defk);
+        z::free(first);
+        z::free(fx);
+    }
+    // A value live into a loop stays live around its back edge.
+    if (nloops > 0) {
+        int changed = 1;
+        while (changed) {
+            changed = 0;
+            for (int v = 0; v < nv; v++) {
+                if (out->start[v] < -1 || in->vcls[v] == RC_NONE) continue;
+                if (v >= nt + nparams && f->allocas[v - nt - nparams].promo) continue;
+                for (int i = 0; i < nloops; i++) {
+                    int q = loops[i].head;
+                    int p = loops[i].tail;
+                    int s = out->start[v];
+                    int e = out->end[v];
+                    if (s > p || e < q) continue;
+                    if (s < q && e < p) {
+                        out->end[v] = p;
+                        changed = 1;
+                    }
+                }
+            }
+        }
+    }
+    // loop-depth weights (8 per level, up to 3 levels) of positions, uses and calls
+    long long *wt = null;
+    long long *wcalls = null;
+    long long *pw = (long long *)ra_calloc((size_t)n + 1, sizeof(long long));
+    {
+        int *depth = (int *)ra_calloc((size_t)n + 2, sizeof(int));
+        for (int i = 0; i < nloops; i++) {
+            int dup = 0;
+            for (int j = 0; j < i && !dup; j++) dup = loops[j].head == loops[i].head;
+            if (dup) continue;
+            int tail = loops[i].tail;
+            for (int j = i + 1; j < nloops; j++) {
+                if (loops[j].head == loops[i].head && loops[j].tail > tail) tail = loops[j].tail;
+            }
+            depth[loops[i].head]++;
+            depth[tail + 1]--;
+        }
+        wt = (long long *)ra_calloc((size_t)nv + 1, sizeof(long long));
+        wcalls = (long long *)ra_calloc((size_t)n + 2, sizeof(long long));
+        int d = 0;
+        for (int k = 0; k < n; k++) {
+            d += depth[k];
+            long long w = 1LL << (3 * (d < 0 ? 0 : (d > 3 ? 3 : d)));
+            pw[k] = w;
+            ZInst *x = &f->insts[k];
+            wcalls[k + 1] = wcalls[k] + (in->is_call[k] || in->clob_use[k] ? w : 0);
+            if (x->op < 0 || x->op == ZI_LABEL) continue;
+            weigh_val(&l, wt, x->a, w);
+            weigh_val(&l, wt, x->b, w);
+            weigh_val(&l, wt, x->c, w);
+            for (int i = 0; i < x->nargs; i++) weigh_val(&l, wt, x->args[i], w);
+            if ((x->op == ZI_LOAD || x->op == ZI_STORE) && x->a.k == ZV_ALLOCA && f->allocas[x->a.n].promo) {
+                wt[nt + nparams + (int)x->a.n] += w;
+            }
+            if (x->dst >= 0 && x->dst < nt) weigh(&l, wt, x->dst, w);
+        }
+        z::free(depth);
+    }
+    // calls[k] = number of clobbering positions < k
+    int *calls = (int *)ra_calloc((size_t)n + 2, sizeof(int));
+    int *clobs = (int *)ra_calloc((size_t)n + 2, sizeof(int));
+    int *scrs = (int *)ra_calloc((size_t)n + 2, sizeof(int));
+    for (int k = 0; k < n; k++) {
+        calls[k + 1] = calls[k] + (in->is_call[k] || in->clob_use[k] ? 1 : 0);
+        clobs[k + 1] = clobs[k] + (in->clob_use[k] ? 1 : 0);
+        scrs[k + 1] = scrs[k] + (!in->scr || in->scr[k] || in->is_call[k] || in->clob_use[k] ? 1 : 0);
+    }
+    int *idx = (int *)ra_calloc((size_t)nv + 1, sizeof(int));
+    int *tmp = (int *)ra_calloc((size_t)nv + 1, sizeof(int));
+    int cnt = 0;
+    for (int v = 0; v < nv; v++) {
+        if (out->start[v] < -1 || in->vcls[v] == RC_NONE) continue;
+        idx[cnt++] = v;
+    }
+    sort_by_start(idx, cnt, out->start, tmp);
+    unsigned char *cross = (unsigned char *)ra_calloc((size_t)nv + 1, 1);
+    unsigned char *csok = (unsigned char *)ra_calloc((size_t)nv + 1, 1);
+    unsigned char *condok = (unsigned char *)ra_calloc((size_t)nv + 1, 1);
+    unsigned long long *masks = null;
+    unsigned long long *blocked = null;
+    if (in->call_mask) {
+        masks = (unsigned long long *)ra_calloc(2 * (size_t)n, sizeof(unsigned long long));
+        blocked = (unsigned long long *)ra_calloc((size_t)nv + 1, sizeof(unsigned long long));
+        for (int k = 0; k < n; k++) masks[n + k] = in->call_mask[k];
+        for (int k = n - 1; k > 0; k--) masks[k] = masks[2 * k] | masks[2 * k + 1];
+    }
+    for (int i = 0; i < cnt; i++) {
+        int v = idx[i];
+        int s = out->start[v];
+        int e = out->end[v];
+        // every position from definition to last use leaves the scratch registers alone
+        if (s >= 0 && e >= s && e < n && in->cls[in->vcls[v]].ncond > 0 && scrs[e + 1] - scrs[s] == 0) condok[v] = 1;
+        int lo = s + 1;
+        if (lo < 0) lo = 0;
+        // a call strictly inside the interval, or a use-clobbering one at its end
+        int across = e > lo && calls[e] - calls[lo] > 0;
+        if (!across && e >= lo && e < n && clobs[e + 1] - clobs[lo] > 0) across = 1;
+        cross[v] = (unsigned char)across;
+        if (blocked && across) blocked[v] = range_mask(masks, n, lo, e) |
+            (e < n && in->clob_use[e] ? ~0ULL : 0ULL);
+        // helper calls that clobber before reading their operands rule it out
+        if (across && in->caller_save[in->vcls[v]] && clobs[e + 1] - clobs[lo] == 0 &&
+            2 * (wcalls[e] - wcalls[lo]) < wt[v]) {
+            csok[v] = 1;
+        }
+    }
+    // Linear scan; `active` stays sorted by end.
+    int *active = (int *)ra_calloc((size_t)cnt + 1, sizeof(int));
+    int nactive = 0;
+    int owner[64];
+    for (int r = 0; r < 64; r++) owner[r] = -1;
+    for (int i = 0; i < cnt; i++) {
+        int v = idx[i];
+        int s = out->start[v];
+        int w = 0;
+        for (int j = 0; j < nactive; j++) {
+            int u = active[j];
+            // An operand's last use may share its register with the result defined there.
+            if (out->end[u] < s || (out->end[u] == s && out->start[u] < s)) owner[out->loc[u]] = -1;
+            else active[w++] = u;
+        }
+        nactive = w;
+        RaRegs *rr = &in->cls[in->vcls[v]];
+        unsigned long long bad = blocked ? blocked[v] : (cross[v] ? ~0ULL : 0ULL);
+        int reg = -1;
+        int h = in->hint ? in->hint[v] : -1;
+        if (h >= 0 && owner[h] < 0) {
+            for (int j = 0; j < rr->ncond && condok[v]; j++) {
+                if (rr->cond[j] == h) reg = h;
+            }
+            for (int j = 0; j < rr->ncaller; j++) {
+                if (rr->caller[j] == h && !(bad & (1ULL << h))) reg = h;
+            }
+            for (int j = 0; j < rr->ncallee; j++) {
+                if (rr->callee[j] == h) reg = h;
+            }
+        }
+        for (int j = 0; j < rr->ncond && condok[v] && reg < 0; j++) {
+            if (owner[rr->cond[j]] < 0) reg = rr->cond[j];
+        }
+        if (reg < 0) {
+            for (int j = 0; j < rr->ncaller && reg < 0; j++) {
+                int r = rr->caller[j];
+                if (owner[r] < 0 && !(bad & (1ULL << r))) reg = r;
+            }
+        }
+        for (int j = 0; j < rr->ncallee && reg < 0; j++) {
+            if (owner[rr->callee[j]] < 0) reg = rr->callee[j];
+        }
+        if (reg < 0 && csok[v]) {
+            for (int j = 0; j < rr->ncaller && reg < 0; j++) {
+                if (owner[rr->caller[j]] < 0) reg = rr->caller[j];
+            }
+            if (reg >= 0) out->csave[v] = 1;
+        }
+        if (reg < 0) {
+            // Evict the cheapest interval that outlives `v`, preferring the one
+            // ending last on ties, unless `v` is cheaper. Cost is the loop-weighted
+            // uses per position covered: spilling a long, sparsely used interval
+            // frees a register for long, while a short one would cost about as
+            // much to reload as it frees.
+            int victim = -1;
+            long long best = 0;
+            long long best_len = 1;
+            for (int j = nactive - 1; j >= 0; j--) {
+                int u = active[j];
+                if (in->vcls[u] != in->vcls[v] || out->end[u] <= out->end[v]) continue;
+                if ((bad & (1ULL << out->loc[u])) && !csok[v] && !is_callee(rr, out->loc[u])) continue;
+                if (!condok[v] && is_cond(rr, out->loc[u])) continue;
+                long long ulen = (long long)(out->end[u] - out->start[u]) + 1;
+                if (victim < 0 || wt[u] * best_len < best * ulen) {
+                    victim = j;
+                    best = wt[u];
+                    best_len = ulen;
+                }
+            }
+            long long vlen = (long long)(out->end[v] - out->start[v]) + 1;
+            if (victim >= 0 && best * vlen <= wt[v] * best_len) {
+                int u = active[victim];
+                reg = out->loc[u];
+                out->loc[u] = RA_SPILL;
+                out->csave[u] = 0;
+                if ((bad & (1ULL << reg)) && !is_callee(rr, reg)) out->csave[v] = 1;
+                for (int j = victim; j + 1 < nactive; j++) active[j] = active[j + 1];
+                nactive--;
+            } else {
+                out->loc[v] = RA_SPILL;
+                continue;
+            }
+        }
+        out->loc[v] = reg;
+        owner[reg] = v;
+        out->used |= 1ULL << reg;
+        int j = nactive;
+        while (j > 0 && out->end[active[j - 1]] > out->end[v]) {
+            active[j] = active[j - 1];
+            j--;
+        }
+        active[j] = v;
+        nactive++;
+    }
+    if (in->splittable && nloops > 0) split_loops(in, out, &l, loops, nloops, labpos, maxl, pw, calls, scrs);
+    z::free(loops);
+    z::free(labpos);
+    z::free(pw);
+    z::free(active);
+    z::free(blocked);
+    z::free(masks);
+    z::free(cross);
+    z::free(csok);
+    z::free(condok);
+    z::free(scrs);
+    z::free(wt);
+    z::free(wcalls);
+    z::free(idx);
+    z::free(tmp);
+    z::free(calls);
+    z::free(clobs);
+}
+
+void ra_free(RaResult *r) {
+    z::free(r->split_v);
+    z::free(r->split_reg);
+    z::free(r->split_head);
+    z::free(r->split_tail);
+    z::free(r->loc);
+    z::free(r->start);
+    z::free(r->end);
+    z::free(r->csave);
+}
+
+// ---- Coalescing of promoted variables ----
+//
+// `t = load v` and `store v, t` copy a value between a register-promoted
+// variable v and a temporary. When the copies are not needed the temporary
+// can simply live in v's home:
+//
+//   * a loaded `t` whose uses all come before v is next written (and in the
+//     same block, or anywhere v is not written until its last use) reads v
+//     directly;
+//   * a `t` stored to v later in its block, with no access to v in between
+//     and v unchanged until t's last use, is computed straight into v.
+//
+// The code generators already cope with a result sharing a register with an
+// operand read by the same instruction, which is all this introduces.
+// `cls` holds the register class per value (temps, params, allocas) and
+// `use_at` maps a folded temp to the instruction it is evaluated at (it is
+// read there, not where it is defined). Fills `alias` (per temp, -1 = none).
+
+struct CoUse {
+    int last;
+    int other_block;
+};
+
+// Records a read of temp v at instruction k.
+static void co_use(int nt, int *def, int *block, CoUse *u, ZV v, int k) {
+    if (v.k != ZV_TMP || v.n >= nt) return;
+    int t = (int)v.n;
+    if (k > u[t].last) u[t].last = k;
+    if (def[t] < 0 || block[def[t]] != block[k]) u[t].other_block = 1;
+}
+
+void ra_coalesce(ZFunc *f, ZSig *sig, int *cls, unsigned char *areg, unsigned char *folded, int *alias) {
+    int nt = f->ntemps;
+    int base = nt + sig->nparams;
+    int n = (int)f->n;
+    int na = f->nallocas;
+    for (int t = 0; t < nt; t++) alias[t] = -1;
+    if (na == 0) return;
+    int *block = (int *)ra_calloc((size_t)n + 1, sizeof(int));
+    int *def = (int *)ra_calloc((size_t)nt + 1, sizeof(int));
+    int *uses = (int *)ra_calloc((size_t)nt + 1, sizeof(int));
+    int *wr = (int *)ra_calloc((size_t)n + 1, sizeof(int));        // variable written by a coalesced def here, or -1
+    int *lastacc = (int *)ra_calloc((size_t)na + 1, sizeof(int));
+    CoUse *u = (CoUse *)ra_calloc((size_t)nt + 1, sizeof(CoUse));
+    for (int t = 0; t < nt; t++) {
+        def[t] = -1;
+        u[t].last = -1;
+    }
+    int maxl = f->nblocks + 1;
+    for (int k = 0; k < n; k++) {
+        if (f->insts[k].op == ZI_LABEL && f->insts[k].t1 >= maxl) maxl = f->insts[k].t1 + 1;
+    }
+    int *lab_blk = (int *)ra_calloc((size_t)maxl + 1, sizeof(int));
+    int bid = 0;
+    for (int k = 0; k < n; k++) {
+        ZInst *x = &f->insts[k];
+        wr[k] = -1;
+        if (x->op < 0) { block[k] = bid; continue; }
+        if (x->op == ZI_LABEL) {
+            bid++;
+            lab_blk[x->t1] = bid;
+        }
+        block[k] = bid;
+        if (x->dst >= 0 && x->dst < nt) def[x->dst] = k;
+    }
+    // Extended basic blocks: a block whose only predecessor is the block laid
+    // out right before it continues that block, so every path from an earlier
+    // block of the chain to it runs through the instructions in between.
+    int nb = bid + 1;
+    int *npred = (int *)ra_calloc((size_t)nb + 1, sizeof(int));
+    int *pred = (int *)ra_calloc((size_t)nb + 1, sizeof(int));
+    for (int k = 0; k < n; k++) {
+        ZInst *x = &f->insts[k];
+        int tg[2] = {-1, -1};
+        if (x->op == ZI_BR) tg[0] = x->t1;
+        else if (x->op == ZI_CONDBR) { tg[0] = x->t1; tg[1] = x->t2; }
+        else if (x->op == ZI_SWITCH) {
+            tg[0] = x->t1;
+            for (int i = 0; i < x->ncases; i++) {
+                int b = lab_blk[x->case_blocks[i]];
+                npred[b]++;
+                pred[b] = block[k];
+            }
+        }
+        for (int i = 0; i < 2; i++) {
+            if (tg[i] < 0 || tg[i] >= maxl) continue;
+            int b = lab_blk[tg[i]];
+            npred[b]++;
+            pred[b] = block[k];
+        }
+    }
+    // Back edges (branch at bk_from to the label at bk_to <= it), for the
+    // cross-block aliases below.
+    int *lab_pos = (int *)ra_calloc((size_t)maxl + 1, sizeof(int));
+    for (int k = 0; k < n; k++) {
+        if (f->insts[k].op == ZI_LABEL) lab_pos[f->insts[k].t1] = k;
+    }
+    vec::Vec<int> bk_from = vec::Vec<int>::new();
+    vec::Vec<int> bk_to = vec::Vec<int>::new();
+    for (int k = 0; k < n; k++) {
+        ZInst *x = &f->insts[k];
+        int nt2 = x->op == ZI_BR ? 1 : x->op == ZI_CONDBR ? 2 : x->op == ZI_SWITCH ? 1 + x->ncases : 0;
+        for (int i = 0; i < nt2; i++) {
+            int lb = i == 0 ? x->t1 : x->op == ZI_CONDBR ? x->t2 : x->case_blocks[i - 1];
+            if (lb < 0 || lb >= maxl || lab_pos[lb] > k) continue;
+            bk_from.push(k);
+            bk_to.push(lab_pos[lb]);
+        }
+    }
+    z::free(lab_pos);
+    int *chain = (int *)ra_calloc((size_t)nb + 1, sizeof(int));
+    for (int b = 0; b < nb; b++) chain[b] = b > 1 && npred[b] == 1 && pred[b] == b - 1 ? chain[b - 1] : b;
+    for (int k = 0; k < n; k++) block[k] = chain[block[k]];
+    z::free(lab_blk);
+    z::free(npred);
+    z::free(pred);
+    z::free(chain);
+    // Uses, with folded temps' operands read where the folded temp is used.
+    for (int k = 0; k < n; k++) {
+        ZInst *x = &f->insts[k];
+        if (x->op < 0 || x->op == ZI_LABEL) continue;
+        ZV ops[3] = {x->a, x->b, x->c};
+        for (int j = 0; j < 3 + x->nargs; j++) {
+            ZV v = j < 3 ? ops[j] : x->args[j - 3];
+            if (v.k != ZV_TMP || v.n >= nt) continue;
+            int t = (int)v.n;
+            uses[t]++;
+            if (folded[t] && def[t] >= 0) {
+                ZInst *d = &f->insts[def[t]];
+                co_use(nt, def, block, u, d->a, k);
+                co_use(nt, def, block, u, d->b, k);
+            } else {
+                co_use(nt, def, block, u, v, k);
+            }
+        }
+    }
+    // Results stored straight into a variable.
+    int *busy = (int *)ra_calloc((size_t)na + 1, sizeof(int));   // last read of a coalesced result
+    for (int a = 0; a < na; a++) {
+        lastacc[a] = -1;
+        busy[a] = -1;
+    }
+    for (int k = 0; k < n; k++) {
+        ZInst *x = &f->insts[k];
+        if (x->op != ZI_LOAD && x->op != ZI_STORE) continue;
+        if (x->a.k != ZV_ALLOCA || !areg[x->a.n]) continue;
+        int a = (int)x->a.n;
+        int vi = base + a;
+        if (x->op == ZI_STORE && x->b.k == ZV_TMP && x->b.n < nt) {
+            int t = (int)x->b.n;
+            int d = def[t];
+            int ok = d >= 0 && d < k && !folded[t] && !u[t].other_block && block[d] == block[k] && lastacc[a] < d &&
+                     busy[a] < d && cls[t] == cls[vi];
+            // uses after the store read the variable, so it must not change before them
+            // the def writes v, so every path from it must reach the store:
+            // same basic block, not merely the same chain
+            if (ok && k - d > 512) ok = 0;
+            for (int p = d + 1; p < k && ok; p++) {
+                if (f->insts[p].op == ZI_LABEL) ok = 0;
+            }
+            int last = u[t].last;
+            if (ok && last > k) {
+                if (last - k > 512) ok = 0;
+                for (int p = k + 1; p <= last && ok; p++) {
+                    ZInst *y = &f->insts[p];
+                    if (y->op == ZI_STORE && y->a.k == ZV_ALLOCA && y->a.n == a) ok = 0;
+                }
+            }
+            if (ok) {
+                alias[t] = vi;
+                wr[d] = a;
+                if (last > busy[a]) busy[a] = last;
+            }
+        }
+        lastacc[a] = k;
+    }
+    // Loaded values read from the variable while it still holds them.
+    for (int k = 0; k < n; k++) {
+        ZInst *x = &f->insts[k];
+        if (x->op != ZI_LOAD || x->a.k != ZV_ALLOCA || !areg[x->a.n] || x->dst < 0 || x->dst >= nt) continue;
+        int t = x->dst;
+        int a = (int)x->a.n;
+        int vi = base + a;
+        if (alias[t] >= 0 || folded[t] || cls[t] != cls[vi]) continue;
+        int last = u[t].last;
+        if (last < 0) continue;
+        if (u[t].other_block) {
+            // Read from other blocks (e.g. a load hoisted out of a loop): every
+            // path from the load to a use stays within [k, last] extended by
+            // the loops re-entering that range, so v must not change in there.
+            int grown = 1;
+            while (grown) {
+                grown = 0;
+                for (size_t i = 0; i < bk_from.length; i++) {
+                    if (bk_from.data[i] > last && bk_to.data[i] > k && bk_to.data[i] <= last) {
+                        last = bk_from.data[i];
+                        grown = 1;
+                    }
+                }
+            }
+            if (last - k > 8192) continue;
+            last++;  // check through the extended range's end
+        } else if (last - k > 512) continue;
+        int ok = 1;
+        for (int p = k + 1; p < last && ok; p++) {
+            ZInst *y = &f->insts[p];
+            if (y->op < 0) continue;
+            if (wr[p] == a) ok = 0;
+            else if (y->op == ZI_STORE && y->a.k == ZV_ALLOCA && y->a.n == a) ok = 0;
+        }
+        if (ok) alias[t] = vi;
+    }
+    bk_from.free();
+    bk_to.free();
+    z::free(block);
+    z::free(def);
+    z::free(uses);
+    z::free(wr);
+    z::free(lastacc);
+    z::free(busy);
+    z::free(u);
+}

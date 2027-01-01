@@ -1,0 +1,969 @@
+// An in-process C preprocessor for Z modules: object-like `#define`, `#undef`,
+// `#if`/`#ifdef`/`#ifndef`/`#elif`/`#else`/`#endif`, `#line` and the null
+// directive, with the C compiler's predefined macros. It produces what
+// `cc -E` would for such sources, except that spacing and line breaks are
+// kept, so diagnostics point at the original lines and columns.
+//
+// Anything else (function-like macros, `##`, `#include`, `__LINE__`, line
+// splices, redefinitions or other input the compiler would warn about, ...)
+// makes `preprocess` return null, and the caller runs the C compiler instead,
+// which also reports any errors.
+
+import z;
+import z::io;
+import z::string;
+import z::process;
+import zc::mangle as ::;
+
+struct Macro {
+    char *name;
+    char *body;          // whitespace normalized, comments removed
+    size_t nlen;
+    unsigned int hash;
+    int function_like;
+    int deleted;
+    int owned;
+};
+
+struct Table {
+    Macro *slots;
+    size_t cap;
+    size_t used;
+};
+
+static unsigned int name_hash(const char *s, size_t n) {
+    unsigned int h = 2166136261;
+    for (size_t i = 0; i < n; i++) h = (h ^ (unsigned char)s[i]) * 16777619;
+    return h ? h : 1;
+}
+
+static Macro *table_find(Table *t, const char *name, size_t n, unsigned int h) {
+    if (!t->cap) return null;
+    size_t mask = t->cap - 1;
+    for (size_t i = h & mask;; i = (i + 1) & mask) {
+        Macro *m = &t->slots[i];
+        if (!m->hash) return null;
+        if (m->hash == h && m->nlen == n && string::strncmp(m->name, name, n) == 0) return m;
+    }
+}
+
+static Macro *table_lookup(Table *t, const char *name, size_t n) {
+    Macro *m = table_find(t, name, n, name_hash(name, n));
+    return m && !m->deleted ? m : null;
+}
+
+static void table_grow(Table *t) {
+    size_t old_cap = t->cap;
+    Macro *old = t->slots;
+    t->cap = old_cap ? old_cap * 2 : 512;
+    t->slots = (Macro *)z::calloc(t->cap, sizeof(Macro));
+    t->used = 0;
+    for (size_t i = 0; i < old_cap; i++) {
+        if (!old[i].hash) continue;
+        size_t mask = t->cap - 1;
+        size_t at = old[i].hash & mask;
+        while (t->slots[at].hash) at = (at + 1) & mask;
+        t->slots[at] = old[i];
+        t->used++;
+    }
+    if (old) z::free(old);
+}
+
+// Defines (or redefines) `name`; the table takes `name` and `body`.
+static void table_set(Table *t, char *name, size_t n, char *body, int function_like) {
+    unsigned int h = name_hash(name, n);
+    Macro *m = table_find(t, name, n, h);
+    if (m) {
+        if (m->owned) { z::free(m->name); z::free(m->body); }
+        m->name = name;
+        m->body = body;
+        m->function_like = function_like;
+        m->deleted = 0;
+        m->owned = 1;
+        return;
+    }
+    if ((t->used + 1) * 2 > t->cap) table_grow(t);
+    size_t mask = t->cap - 1;
+    size_t at = h & mask;
+    while (t->slots[at].hash) at = (at + 1) & mask;
+    m = &t->slots[at];
+    m->name = name;
+    m->body = body;
+    m->nlen = n;
+    m->hash = h;
+    m->function_like = function_like;
+    m->deleted = 0;
+    m->owned = 1;
+    t->used++;
+}
+
+static void table_copy(Table *to, const Table *from) {
+    to->cap = from->cap;
+    to->used = from->used;
+    to->slots = (Macro *)z::malloc(from->cap * sizeof(Macro));
+    for (size_t i = 0; i < from->cap; i++) to->slots[i] = from->slots[i];
+    for (size_t i = 0; i < to->cap; i++) to->slots[i].owned = 0;
+}
+
+static void table_free(Table *t) {
+    for (size_t i = 0; i < t->cap; i++) {
+        if (t->slots[i].hash && t->slots[i].owned) {
+            z::free(t->slots[i].name);
+            z::free(t->slots[i].body);
+        }
+    }
+    if (t->slots) z::free(t->slots);
+    t->slots = null;
+    t->cap = 0;
+    t->used = 0;
+}
+
+// ---- Characters ----
+
+static int is_ident_start(char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || ch == '$' ||
+           (unsigned char)ch >= 128;
+}
+
+static int is_ident_char(char ch) {
+    return is_ident_start(ch) || (ch >= '0' && ch <= '9');
+}
+
+static int is_digit(char ch) {
+    return ch >= '0' && ch <= '9';
+}
+
+static int is_hspace(char ch) {
+    return ch == ' ' || ch == '\t' || ch == '\f' || ch == '\v' || ch == '\r';
+}
+
+// The end of the pp-number starting at `s[i]`.
+static size_t skip_number(const char *s, size_t i, size_t end) {
+    i++;
+    while (i < end) {
+        char ch = s[i];
+        if ((ch == '+' || ch == '-') && (s[i - 1] == 'e' || s[i - 1] == 'E' || s[i - 1] == 'p' || s[i - 1] == 'P')) {
+            i++;
+        } else if (ch == '\'' && i + 1 < end && is_ident_char(s[i + 1])) {
+            i += 2;
+        } else if (is_ident_char(ch) || ch == '.') {
+            i++;
+        } else {
+            break;
+        }
+    }
+    return i;
+}
+
+// The end of the string or character literal opening at `s[i]`, or 0 when it
+// is not closed before the end of the line.
+static size_t skip_quoted(const char *s, size_t i, size_t end) {
+    char quote = s[i++];
+    while (i < end && s[i] != '\n') {
+        if (s[i] == '\\' && i + 1 < end && s[i + 1] != '\n') { i += 2; continue; }
+        if (s[i] == quote) return i + 1;
+        i++;
+    }
+    return 0;
+}
+
+// Names the compiler handles itself rather than as #defines.
+static int is_special(const char *s, size_t n) {
+    if (n >= 6 && string::strncmp(s, "__has_", 6) == 0) return 1;
+    const char *names[] = {"__FILE__", "__LINE__", "__COUNTER__", "__DATE__", "__TIME__", "__TIMESTAMP__",
+                           "__BASE_FILE__", "__FILE_NAME__", "__INCLUDE_LEVEL__", "_Pragma", "__VA_ARGS__",
+                           "__VA_OPT__", "defined"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (string::len(names[i]) == n && string::strncmp(names[i], s, n) == 0) return 1;
+    }
+    return 0;
+}
+
+// ---- Macro expansion ----
+
+struct Pp {
+    Table macros;
+    const char *active[64];
+    size_t active_len[64];
+    int depth;
+    int failed;
+};
+
+static int is_active(Pp *pp, const char *name, size_t n) {
+    for (int i = 0; i < pp->depth; i++) {
+        if (pp->active_len[i] == n && string::strncmp(pp->active[i], name, n) == 0) return 1;
+    }
+    return 0;
+}
+
+// Whether characters `a` and `b`, written next to each other, could read as
+// one token. A space goes between a macro's expansion and its neighbours then.
+static int would_paste(char a, char b) {
+    if ((is_ident_char(a) || a == '.') && (is_ident_char(b) || b == '.')) return 1;
+    const char *ops = "+-*/%&|^<>=!:.#";
+    return a && b && string::chr(ops, a) && string::chr(ops, b);
+}
+
+// Copies `s[0..end)` (one line, or a macro body) to `out`, expanding macros.
+static void expand_into(Pp *pp, StrBuf *out, const char *s, size_t end) {
+    size_t i = 0;
+    while (i < end && !pp->failed) {
+        char ch = s[i];
+        if (is_ident_start(ch)) {
+            size_t start = i;
+            while (i < end && is_ident_char(s[i])) i++;
+            size_t n = i - start;
+            // An encoding prefix such as L"..." belongs to the literal.
+            if (i < end && (s[i] == '"' || s[i] == '\'') &&
+                ((n == 1 && (s[start] == 'L' || s[start] == 'u' || s[start] == 'U')) ||
+                 (n == 2 && s[start] == 'u' && s[start + 1] == '8'))) {
+                out->push_n(s + start, n);
+                continue;
+            }
+            if (is_special(s + start, n) && !(n == 7 && string::strncmp(s + start, "defined", 7) == 0)) {
+                pp->failed = 1;
+                return;
+            }
+            Macro *m = table_lookup(&pp->macros, s + start, n);
+            if (!m || is_active(pp, s + start, n)) {
+                out->push_n(s + start, n);
+            } else if (m->function_like) {
+                pp->failed = 1;
+                return;
+            } else if (pp->depth == 64) {
+                pp->failed = 1;
+                return;
+            } else {
+                pp->active[pp->depth] = m->name;
+                pp->active_len[pp->depth] = m->nlen;
+                pp->depth++;
+                size_t blen = string::len(m->body);
+                if (blen && out->len && would_paste(out->data[out->len - 1], m->body[0])) out->push_char(' ');
+                expand_into(pp, out, m->body, blen);
+                if (i < end && out->len && would_paste(out->data[out->len - 1], s[i])) out->push_char(' ');
+                pp->depth--;
+            }
+        } else if (is_digit(ch) || (ch == '.' && i + 1 < end && is_digit(s[i + 1]))) {
+            size_t start = i;
+            i = skip_number(s, i, end);
+            out->push_n(s + start, i - start);
+        } else if (ch == '"' || ch == '\'') {
+            size_t close = skip_quoted(s, i, end);
+            if (!close) { pp->failed = 1; return; }
+            out->push_n(s + i, close - i);
+            i = close;
+        } else if (ch == '/' && i + 1 < end && s[i + 1] == '/') {
+            out->push_n(s + i, end - i);
+            i = end;
+        } else if (ch == '/' && i + 1 < end && s[i + 1] == '*') {
+            size_t close = i + 2;
+            while (close + 1 < end && !(s[close] == '*' && s[close + 1] == '/')) close++;
+            if (close + 1 >= end) { pp->failed = 1; return; }
+            out->push_n(s + i, close + 2 - i);
+            i = close + 2;
+        } else if (ch == '\\' || ch == '#') {
+            pp->failed = 1;
+            return;
+        } else {
+            out->push_char(ch);
+            i++;
+        }
+    }
+}
+
+// ---- #if expressions ----
+
+struct Expr {
+    const char *s;
+    size_t at;
+    size_t end;
+    int failed;
+};
+
+static void expr_space(Expr *e) {
+    while (e->at < e->end && (is_hspace(e->s[e->at]) || e->s[e->at] == '\n')) e->at++;
+}
+
+// Consumes operator `op` when it comes next (and is not the start of a longer one).
+static int expr_take(Expr *e, const char *op) {
+    expr_space(e);
+    size_t n = string::len(op);
+    if (e->at + n > e->end || string::strncmp(e->s + e->at, op, n) != 0) return 0;
+    char next = e->at + n < e->end ? e->s[e->at + n] : 0;
+    if (n == 1) {
+        char c0 = op[0];
+        if ((c0 == '|' || c0 == '&') && next == c0) return 0;
+        if ((c0 == '<' || c0 == '>') && (next == c0 || next == '=')) return 0;
+        if ((c0 == '!' || c0 == '=') && next == '=') return 0;
+    }
+    if (n == 2 && (op[0] == '<' || op[0] == '>') && op[1] == op[0] && next == '=') return 0;
+    e->at += n;
+    return 1;
+}
+
+static long long expr_cond(Expr *e, int eval);
+
+static long long expr_primary(Expr *e, int eval) {
+    expr_space(e);
+    if (e->at >= e->end) { e->failed = 1; return 0; }
+    const char *s = e->s;
+    char ch = s[e->at];
+    if (expr_take(e, "(")) {
+        long long v = expr_cond(e, eval);
+        if (!expr_take(e, ")")) e->failed = 1;
+        return v;
+    }
+    if (expr_take(e, "!")) return !expr_primary(e, eval);
+    if (expr_take(e, "~")) return ~expr_primary(e, eval);
+    if (expr_take(e, "-")) return -expr_primary(e, eval);
+    if (expr_take(e, "+")) return expr_primary(e, eval);
+    if (is_digit(ch)) {
+        size_t start = e->at;
+        size_t stop = skip_number(s, start, e->end);
+        e->at = stop;
+        unsigned long long v = 0;
+        size_t i = start;
+        unsigned int base = 10;
+        if (s[i] == '0' && i + 1 < stop && (s[i + 1] == 'x' || s[i + 1] == 'X')) { base = 16; i += 2; }
+        else if (s[i] == '0' && i + 1 < stop && (s[i + 1] == 'b' || s[i + 1] == 'B')) { base = 2; i += 2; }
+        else if (s[i] == '0') base = 8;
+        size_t digits = 0;
+        while (i < stop) {
+            char d = s[i];
+            unsigned int dv;
+            if (d >= '0' && d <= '9') dv = (unsigned int)(d - '0');
+            else if (base == 16 && d >= 'a' && d <= 'f') dv = (unsigned int)(d - 'a' + 10);
+            else if (base == 16 && d >= 'A' && d <= 'F') dv = (unsigned int)(d - 'A' + 10);
+            else break;
+            if (dv >= base) { e->failed = 1; return 0; }
+            v = v * base + dv;
+            digits++;
+            i++;
+        }
+        if (!digits && base != 8) { e->failed = 1; return 0; }
+        // Only signed suffixes: unsigned arithmetic is left to the compiler.
+        while (i < stop && (s[i] == 'l' || s[i] == 'L')) i++;
+        if (i != stop || v > 9223372036854775807) { e->failed = 1; return 0; }
+        return (long long)v;
+    }
+    if (is_ident_start(ch)) {
+        size_t start = e->at;
+        while (e->at < e->end && is_ident_char(s[e->at])) e->at++;
+        size_t n = e->at - start;
+        // Identifiers left after expansion are 0, except C23's true/false
+        // and anything the compiler gives meaning to.
+        if ((n == 4 && string::strncmp(s + start, "true", 4) == 0) ||
+            (n == 5 && string::strncmp(s + start, "false", 5) == 0) || is_special(s + start, n)) {
+            e->failed = 1;
+        }
+        return 0;
+    }
+    e->failed = 1;
+    return 0;
+}
+
+static long long expr_mul(Expr *e, int eval) {
+    long long v = expr_primary(e, eval);
+    while (!e->failed) {
+        if (expr_take(e, "*")) { v = v * expr_primary(e, eval); continue; }
+        int div = expr_take(e, "/");
+        if (div || expr_take(e, "%")) {
+            long long r = expr_primary(e, eval);
+            if (!eval) continue;
+            if (r == 0 || (r == -1 && v == (-9223372036854775807 - 1))) { e->failed = 1; return 0; }
+            v = div ? v / r : v % r;
+            continue;
+        }
+        break;
+    }
+    return v;
+}
+
+static long long expr_add(Expr *e, int eval) {
+    long long v = expr_mul(e, eval);
+    while (!e->failed) {
+        if (expr_take(e, "+")) v = (long long)((unsigned long long)v + (unsigned long long)expr_mul(e, eval));
+        else if (expr_take(e, "-")) v = (long long)((unsigned long long)v - (unsigned long long)expr_mul(e, eval));
+        else break;
+    }
+    return v;
+}
+
+static long long expr_shift(Expr *e, int eval) {
+    long long v = expr_add(e, eval);
+    while (!e->failed) {
+        int left = expr_take(e, "<<");
+        if (!left && !expr_take(e, ">>")) break;
+        long long r = expr_add(e, eval);
+        if (!eval) continue;
+        if (r < 0 || r >= 63) { e->failed = 1; return 0; }
+        v = left ? (long long)((unsigned long long)v << r) : v >> r;
+    }
+    return v;
+}
+
+static long long expr_rel(Expr *e, int eval) {
+    long long v = expr_shift(e, eval);
+    while (!e->failed) {
+        if (expr_take(e, "<=")) v = v <= expr_shift(e, eval);
+        else if (expr_take(e, ">=")) v = v >= expr_shift(e, eval);
+        else if (expr_take(e, "<")) v = v < expr_shift(e, eval);
+        else if (expr_take(e, ">")) v = v > expr_shift(e, eval);
+        else break;
+    }
+    return v;
+}
+
+static long long expr_eq(Expr *e, int eval) {
+    long long v = expr_rel(e, eval);
+    while (!e->failed) {
+        if (expr_take(e, "==")) v = v == expr_rel(e, eval);
+        else if (expr_take(e, "!=")) v = v != expr_rel(e, eval);
+        else break;
+    }
+    return v;
+}
+
+static long long expr_band(Expr *e, int eval) {
+    long long v = expr_eq(e, eval);
+    while (!e->failed && expr_take(e, "&")) v = v & expr_eq(e, eval);
+    return v;
+}
+
+static long long expr_xor(Expr *e, int eval) {
+    long long v = expr_band(e, eval);
+    while (!e->failed && expr_take(e, "^")) v = v ^ expr_band(e, eval);
+    return v;
+}
+
+static long long expr_bor(Expr *e, int eval) {
+    long long v = expr_xor(e, eval);
+    while (!e->failed && expr_take(e, "|")) v = v | expr_xor(e, eval);
+    return v;
+}
+
+static long long expr_land(Expr *e, int eval) {
+    long long v = expr_bor(e, eval);
+    while (!e->failed && expr_take(e, "&&")) {
+        long long r = expr_bor(e, eval && v);
+        v = v && r;
+    }
+    return v;
+}
+
+static long long expr_lor(Expr *e, int eval) {
+    long long v = expr_land(e, eval);
+    while (!e->failed && expr_take(e, "||")) {
+        long long r = expr_land(e, eval && !v);
+        v = v || r;
+    }
+    return v;
+}
+
+static long long expr_cond(Expr *e, int eval) {
+    long long c = expr_lor(e, eval);
+    if (e->failed || !expr_take(e, "?")) return c;
+    long long a = expr_cond(e, eval && c);
+    if (!expr_take(e, ":")) { e->failed = 1; return 0; }
+    long long b = expr_cond(e, eval && !c);
+    return c ? a : b;
+}
+
+// Evaluates the condition `s[0..n)` of an #if or #elif. Sets pp->failed when
+// the compiler should handle it.
+static int eval_condition(Pp *pp, const char *s, size_t n) {
+    // `defined X` and `defined(X)` are resolved before macro expansion.
+    StrBuf resolved; resolved.init();
+    size_t i = 0;
+    while (i < n) {
+        if (is_ident_start(s[i])) {
+            size_t start = i;
+            while (i < n && is_ident_char(s[i])) i++;
+            if (i - start != 7 || string::strncmp(s + start, "defined", 7) != 0) {
+                resolved.push_n(s + start, i - start);
+                continue;
+            }
+            while (i < n && is_hspace(s[i])) i++;
+            int paren = i < n && s[i] == '(';
+            if (paren) { i++; while (i < n && is_hspace(s[i])) i++; }
+            size_t name = i;
+            while (i < n && is_ident_char(s[i])) i++;
+            size_t name_len = i - name;
+            if (!name_len || !is_ident_start(s[name])) { pp->failed = 1; break; }
+            if (paren) {
+                while (i < n && is_hspace(s[i])) i++;
+                if (i >= n || s[i] != ')') { pp->failed = 1; break; }
+                i++;
+            }
+            if (is_special(s + name, name_len)) { pp->failed = 1; break; }
+            resolved.push(table_lookup(&pp->macros, s + name, name_len) ? " 1 " : " 0 ");
+        } else if (is_digit(s[i])) {
+            size_t start = i;
+            i = skip_number(s, i, n);
+            resolved.push_n(s + start, i - start);
+        } else if (s[i] == '\'' || s[i] == '"') {
+            pp->failed = 1;
+            break;
+        } else {
+            resolved.push_char(s[i]);
+            i++;
+        }
+    }
+    int value = 0;
+    if (!pp->failed) {
+        StrBuf expanded; expanded.init();
+        expand_into(pp, &expanded, resolved.data, resolved.len);
+        if (!pp->failed) {
+            Expr e;
+            e.s = expanded.data;
+            e.at = 0;
+            e.end = expanded.len;
+            e.failed = 0;
+            long long v = expr_cond(&e, 1);
+            expr_space(&e);
+            if (e.failed || e.at != e.end) pp->failed = 1;
+            value = v != 0;
+        }
+        expanded.drop();
+    }
+    resolved.drop();
+    return value;
+}
+
+// ---- Predefined macros ----
+
+static Table base_macros;
+static char *base_cc = null;
+static int base_ok = 0;
+
+// `body` without comments, with runs of whitespace collapsed and the ends
+// trimmed. Returns null for an unclosed comment.
+static char *normalize_body(const char *s, size_t n) {
+    StrBuf out; out.init();
+    size_t i = 0;
+    int space = 0;
+    while (i < n) {
+        char ch = s[i];
+        if (ch == '/' && i + 1 < n && s[i + 1] == '/') break;
+        if (ch == '/' && i + 1 < n && s[i + 1] == '*') {
+            size_t close = i + 2;
+            while (close + 1 < n && !(s[close] == '*' && s[close + 1] == '/')) close++;
+            if (close + 1 >= n) { out.drop(); return null; }
+            i = close + 2;
+            space = 1;
+            continue;
+        }
+        if (is_hspace(ch) || ch == '\n') { space = 1; i++; continue; }
+        if (space && out.len) out.push_char(' ');
+        space = 0;
+        if (ch == '"' || ch == '\'') {
+            size_t close = skip_quoted(s, i, n);
+            if (!close) { out.drop(); return null; }
+            out.push_n(s + i, close - i);
+            i = close;
+            continue;
+        }
+        out.push_char(ch);
+        i++;
+    }
+    return out.take();
+}
+
+// Adds a `#define` line from `cc -dM -E` output.
+static void add_predefined(Table *t, const char *line) {
+    if (string::strncmp(line, "#define ", 8) != 0) return;
+    const char *name = line + 8;
+    size_t n = 0;
+    while (is_ident_char(name[n])) n++;
+    if (!n) return;
+    int function_like = name[n] == '(';
+    const char *body = name + n;
+    if (function_like) {
+        while (*body && *body != ')') body++;
+        if (*body) body++;
+    }
+    size_t blen = string::len(body);
+    while (blen && (body[blen - 1] == '\n' || body[blen - 1] == '\r')) blen--;
+    char *norm = normalize_body(body, blen);
+    if (!norm) return;
+    table_set(t, string::ndup(name, n), n, norm, function_like);
+}
+
+// Loads the macros `cc` predefines, once per compiler. Calling it before
+// forking build workers lets them all share the result.
+int prepare(const char *cc) {
+    if (!cc || !*cc) cc = "gcc";
+    if (base_cc && string::cmp(base_cc, cc) == 0) return base_ok;
+    if (base_cc) { z::free(base_cc); table_free(&base_macros); }
+    base_cc = string::dup(cc);
+    base_ok = 0;
+    char cmd[4096];
+#ifdef _WIN32
+    const char *empty = "NUL";
+#else
+    const char *empty = "/dev/null";
+#endif
+    if (!string::chr(cc, ' ') && !string::chr(cc, '"') && !string::chr(cc, '\'')) {
+        // A plain program name: spawn it directly, without a shell.
+        result<process::Output> r = process::run(cc, "-dM", "-E", "-x", "c", empty);
+        if (r.error) return 0;
+        if (r.val.success() && r.val.out.data) {
+            char *p = r.val.out.data;
+            while (*p) {
+                char *nl = string::chr(p, '\n');
+                if (nl) *nl = 0;
+                add_predefined(&base_macros, p);
+                if (!nl) break;
+                p = nl + 1;
+            }
+            base_ok = base_macros.used > 0;
+        }
+        r.val.free();
+        return base_ok;
+    }
+    if (io::format(cmd, sizeof(cmd), "%s -dM -E -x c \"%s\" 2>&1", cc, empty) >= (int)sizeof(cmd)) return 0;
+    void *pipe = io::popen(cmd, "r");
+    if (!pipe) return 0;
+    char line[8192];
+    while (io::readline(pipe, line, sizeof(line)) > 0) add_predefined(&base_macros, line);
+    base_ok = io::pclose(pipe) == 0 && base_macros.used > 0;
+    return base_ok;
+}
+
+// ---- Driver ----
+
+// Ends output line `lineno`, which starts at `line_begin`. Like `cc -E`, empty
+// lines are held back: a run of 8 or more before the next text becomes a line
+// marker instead.
+static void end_line(StrBuf *out, size_t line_begin, size_t *blanks, size_t lineno, const char *name) {
+    if (out->len == line_begin) {
+        (*blanks)++;
+        return;
+    }
+    if (*blanks) {
+        StrBuf gap; gap.init();
+        if (*blanks < 8) {
+            for (size_t b = 0; b < *blanks; b++) gap.push_char('\n');
+        } else {
+            gap.push("# ");
+            gap.push_size(lineno);
+            gap.push(" \"");
+            gap.push(name);
+            gap.push("\"\n");
+        }
+        size_t text = out->len - line_begin;
+        for (size_t g = 0; g < gap.len; g++) out->push_char(' ');
+        z::memmove(out->data + line_begin + gap.len, out->data + line_begin, text);
+        z::memcpy(out->data + line_begin, gap.data, gap.len);
+        gap.drop();
+        *blanks = 0;
+    }
+    out->push_char('\n');
+}
+
+struct Cond {
+    int parent_active;
+    int active;
+    int taken;
+    int seen_else;
+};
+
+// The identifier at `s[*i]` (after spaces), or 0 when there is none.
+static size_t directive_ident(const char *s, size_t *i, size_t end) {
+    while (*i < end && is_hspace(s[*i])) (*i)++;
+    if (*i >= end || !is_ident_start(s[*i])) return 0;
+    size_t start = *i;
+    while (*i < end && is_ident_char(s[*i])) (*i)++;
+    return *i - start;
+}
+
+// Whether only spaces and comments follow on the directive line.
+static int directive_rest_empty(const char *s, size_t i, size_t end) {
+    char *rest = normalize_body(s + i, end - i);
+    if (!rest) return 0;
+    int empty = rest[0] == 0;
+    z::free(rest);
+    return empty;
+}
+
+// Whether line `s[i..end)` opens a block comment that runs onto the next line.
+static int opens_comment(const char *s, size_t i, size_t end) {
+    while (i < end) {
+        if (s[i] == '/' && i + 1 < end && s[i + 1] == '/') return 0;
+        if (s[i] == '/' && i + 1 < end && s[i + 1] == '*') {
+            size_t k = i + 2;
+            while (k + 1 < end && !(s[k] == '*' && s[k + 1] == '/')) k++;
+            if (k + 1 >= end) return 1;
+            i = k + 2;
+        } else if (s[i] == '"' || s[i] == '\'') {
+            size_t close = skip_quoted(s, i, end);
+            if (!close) return 0;
+            i = close;
+        } else {
+            i++;
+        }
+    }
+    return 0;
+}
+
+static int word_is(const char *s, size_t n, const char *word) {
+    return string::len(word) == n && string::strncmp(s, word, n) == 0;
+}
+
+// Preprocesses the Z module `source`, whose `#line` name is `escaped_name`
+// (already escaped for a string literal), with the macros `cc` predefines and
+// the -D/-U options among `args`. Returns the output (owned by the caller), or
+// null when the C compiler must do it.
+char *preprocess(const char *source, const char *escaped_name, const char *cc, const char **args, size_t num_args) {
+    const char *off = io::env("ZC_EXTERNAL_PP");
+    if (off && *off) return null;
+    if (!prepare(cc)) return null;
+    // Line splices are rare in Z code; the compiler handles them.
+    for (const char *p = string::chr(source, '\\'); p; p = string::chr(p + 1, '\\')) {
+        if (p[1] == '\n' || (p[1] == '\r' && p[2] == '\n')) return null;
+    }
+
+    Pp pp;
+    pp.depth = 0;
+    pp.failed = 0;
+    table_copy(&pp.macros, &base_macros);
+    for (size_t a = 0; a < num_args && !pp.failed; a++) {
+        const char *arg = args[a];
+        if (string::strncmp(arg, "-D", 2) != 0 && string::strncmp(arg, "-U", 2) != 0) continue;
+        const char *name = arg + 2;
+        size_t n = 0;
+        while (is_ident_char(name[n])) n++;
+        if (!n || (name[n] && name[n] != '=') || is_special(name, n)) { pp.failed = 1; break; }
+        if (arg[1] == 'U') {
+            Macro *m = table_lookup(&pp.macros, name, n);
+            if (m) m->deleted = 1;
+            continue;
+        }
+        char *body = name[n] == '=' ? normalize_body(name + n + 1, string::len(name + n + 1)) : string::dup("1");
+        if (!body) { pp.failed = 1; break; }
+        table_set(&pp.macros, string::ndup(name, n), n, body, 0);
+    }
+
+    StrBuf out; out.init();
+    out.push("# 1 \"");
+    out.push(escaped_name);
+    out.push("\"\n");
+    char *current_name = string::dup(escaped_name);
+
+    Cond conds[64];
+    int nconds = 0;
+    int in_comment = 0;
+    size_t len = string::len(source);
+    size_t pos = 0;
+    size_t lineno = 0;
+    size_t blanks = 0;
+    while (pos < len && !pp.failed) {
+        size_t line_begin = out.len;
+        lineno++;
+        const char *eol = string::chr(source + pos, '\n');
+        size_t end = eol ? (size_t)(eol - source) : len;
+        int active = nconds == 0 || conds[nconds - 1].active;
+        size_t i = pos;
+        if (!in_comment) {
+            while (i < end && is_hspace(source[i])) i++;
+        }
+        if (!in_comment && i < end && source[i] == '#') {
+            size_t next_lineno = 0;
+            i++;
+            size_t name_at = i;
+            while (name_at < end && is_hspace(source[name_at])) name_at++;
+            i = name_at;
+            size_t dn = directive_ident(source, &i, end);
+            const char *d = source + name_at;
+            int conditional = word_is(d, dn, "if") || word_is(d, dn, "ifdef") || word_is(d, dn, "ifndef");
+            if (conditional) {
+                if (nconds == 64) { pp.failed = 1; break; }
+                Cond *c = &conds[nconds++];
+                c->parent_active = active;
+                c->seen_else = 0;
+                c->active = 0;
+                c->taken = 1;
+                if (active) {
+                    int value;
+                    if (word_is(d, dn, "if")) {
+                        char *cond = normalize_body(source + i, end - i);
+                        if (!cond || !cond[0]) { if (cond) z::free(cond); pp.failed = 1; break; }
+                        value = eval_condition(&pp, cond, string::len(cond));
+                        z::free(cond);
+                    } else {
+                        size_t n = directive_ident(source, &i, end);
+                        if (!n || !directive_rest_empty(source, i, end) || is_special(source + i - n, n)) {
+                            pp.failed = 1;
+                            break;
+                        }
+                        value = table_lookup(&pp.macros, source + i - n, n) != null;
+                        if (word_is(d, dn, "ifndef")) value = !value;
+                    }
+                    c->active = value;
+                    c->taken = value;
+                }
+            } else if (word_is(d, dn, "elif")) {
+                if (!nconds || conds[nconds - 1].seen_else) { pp.failed = 1; break; }
+                Cond *c = &conds[nconds - 1];
+                if (!c->parent_active || c->taken) {
+                    c->active = 0;
+                } else {
+                    char *cond = normalize_body(source + i, end - i);
+                    if (!cond || !cond[0]) { if (cond) z::free(cond); pp.failed = 1; break; }
+                    c->active = eval_condition(&pp, cond, string::len(cond));
+                    c->taken = c->active;
+                    z::free(cond);
+                }
+            } else if (word_is(d, dn, "else")) {
+                if (!nconds || conds[nconds - 1].seen_else || !directive_rest_empty(source, i, end)) {
+                    pp.failed = 1;
+                    break;
+                }
+                Cond *c = &conds[nconds - 1];
+                c->active = c->parent_active && !c->taken;
+                c->taken = 1;
+                c->seen_else = 1;
+            } else if (word_is(d, dn, "endif")) {
+                if (!nconds || !directive_rest_empty(source, i, end)) { pp.failed = 1; break; }
+                nconds--;
+            } else if (!active) {
+                // Other directives in a skipped group are ignored.
+            } else if (dn == 0 && directive_rest_empty(source, i, end)) {
+                // The null directive.
+            } else if (word_is(d, dn, "define")) {
+                size_t n = directive_ident(source, &i, end);
+                const char *name = source + i - n;
+                if (!n || is_special(name, n) || (i < end && !is_hspace(source[i]) && source[i] != '/')) {
+                    pp.failed = 1;
+                    break;
+                }
+                char *body = normalize_body(source + i, end - i);
+                if (!body || string::chr(body, '#')) { if (body) z::free(body); pp.failed = 1; break; }
+                Macro *old = table_lookup(&pp.macros, name, n);
+                if (old && (old->function_like || string::cmp(old->body, body) != 0)) {
+                    z::free(body);
+                    pp.failed = 1;
+                    break;
+                }
+                if (old) z::free(body);
+                else table_set(&pp.macros, string::ndup(name, n), n, body, 0);
+            } else if (word_is(d, dn, "undef")) {
+                size_t n = directive_ident(source, &i, end);
+                if (!n || is_special(source + i - n, n) || !directive_rest_empty(source, i, end)) {
+                    pp.failed = 1;
+                    break;
+                }
+                Macro *m = table_lookup(&pp.macros, source + i - n, n);
+                if (m) m->deleted = 1;
+            } else if (word_is(d, dn, "line")) {
+                while (i < end && is_hspace(source[i])) i++;
+                size_t digits = i;
+                while (i < end && is_digit(source[i])) i++;
+                if (i == digits) { pp.failed = 1; break; }
+                size_t number = i;
+                while (i < end && is_hspace(source[i])) i++;
+                if (i < end && source[i] == '"') {
+                    size_t close = skip_quoted(source, i, end);
+                    if (!close) { pp.failed = 1; break; }
+                    z::free(current_name);
+                    current_name = string::ndup(source + i + 1, close - i - 2);
+                    i = close;
+                }
+                if (!directive_rest_empty(source, i, end)) { pp.failed = 1; break; }
+                next_lineno = 0;
+                for (size_t q = digits; q < number; q++) next_lineno = next_lineno * 10 + (size_t)(source[q] - '0');
+                out.push("# ");
+                out.push_n(source + digits, number - digits);
+                out.push(" \"");
+                out.push(current_name);
+                out.push("\"");
+            } else {
+                pp.failed = 1;
+                break;
+            }
+            if (opens_comment(source, name_at, end)) { pp.failed = 1; break; }
+            end_line(&out, line_begin, &blanks, lineno, current_name);
+            if (next_lineno) lineno = next_lineno - 1;
+            pos = eol ? end + 1 : len;
+            continue;
+        }
+
+        if (!active) {
+            // Skipped lines: only comments matter, so that a `#` inside
+            // one is not taken for a directive.
+            size_t k = pos;
+            while (k < end) {
+                if (in_comment) {
+                    if (source[k] == '*' && k + 1 < end && source[k + 1] == '/') { in_comment = 0; k += 2; }
+                    else k++;
+                } else if (source[k] == '/' && k + 1 < end && source[k + 1] == '/') {
+                    break;
+                } else if (source[k] == '/' && k + 1 < end && source[k + 1] == '*') {
+                    in_comment = 1;
+                    k += 2;
+                } else if (source[k] == '"' || source[k] == '\'') {
+                    size_t close = skip_quoted(source, k, end);
+                    k = close ? close : end;
+                } else {
+                    k++;
+                }
+            }
+            end_line(&out, line_begin, &blanks, lineno, current_name);
+            pos = eol ? end + 1 : len;
+            continue;
+        }
+
+        // An active line: macros are expanded and, as `cc -E` does, each comment
+        // becomes one space (a block comment's newlines stay, keeping line numbers).
+        size_t k = pos;
+        int token_seen = 0;
+        while (k < end && !pp.failed) {
+            if (in_comment) {
+                while (k < end && !(source[k] == '*' && k + 1 < end && source[k + 1] == '/')) k++;
+                if (k < end) { k += 2; in_comment = 0; }
+                continue;
+            }
+            size_t start = k;
+            int line_comment = 0;
+            while (k < end) {
+                char ch = source[k];
+                if (ch == '/' && k + 1 < end && source[k + 1] == '*') break;
+                if (ch == '/' && k + 1 < end && source[k + 1] == '/') { line_comment = 1; break; }
+                if (ch == '"' || ch == '\'') {
+                    if (k > start && is_digit(source[k - 1]) && ch == '\'') { k++; continue; }
+                    size_t close = skip_quoted(source, k, end);
+                    if (!close) { pp.failed = 1; break; }
+                    k = close;
+                    token_seen = 1;
+                    continue;
+                }
+                if (ch == '#' && !token_seen) { pp.failed = 1; break; }
+                if (!is_hspace(ch)) token_seen = 1;
+                k++;
+            }
+            if (pp.failed) break;
+            expand_into(&pp, &out, source + start, k - start);
+            if (line_comment) break;
+            if (k < end && source[k] == '/' && k + 1 < end && source[k + 1] == '*') {
+                in_comment = 1;
+                out.push_char(' ');
+                k += 2;
+            }
+        }
+        while (out.len > line_begin && is_hspace(out.data[out.len - 1])) out.len--;
+        end_line(&out, line_begin, &blanks, lineno, current_name);
+        pos = eol ? end + 1 : len;
+    }
+    if (nconds || in_comment) pp.failed = 1;
+    if (blanks < 8) {
+        for (size_t b = 0; b < blanks; b++) out.push_char('\n');
+    }
+
+    z::free(current_name);
+    table_free(&pp.macros);
+    if (pp.failed) {
+        out.drop();
+        return null;
+    }
+    return out.take();
+}

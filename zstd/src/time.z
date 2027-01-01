@@ -1,0 +1,244 @@
+/// @file
+/// @brief Clocks, durations, sleeping and calendar dates.
+///
+/// `Instant` reads a monotonic clock for measuring elapsed time; it never jumps when the system
+/// time is changed. `unix_secs` and `unix_millis` read the wall clock, and `utc` and `local`
+/// split a wall-clock time into calendar fields.
+///
+/// ```c
+/// time::Instant start = time::Instant::now();
+/// work();
+/// io::println("took {} ms", start.elapsed().as_millis());
+/// time::sleep(time::Duration::millis(50));
+/// ```
+ns z::time;
+
+import z;
+export cdep "time.h";
+#ifdef _WIN32
+cdep "windows.h";
+#endif
+
+/// @brief A span of time, in nanoseconds. It may be negative.
+struct Duration {
+    long long ns;
+};
+
+/// @return A duration of `n` nanoseconds.
+static Duration Duration::nanos(long long n) {
+    Duration d = {n};
+    return d;
+}
+
+/// @return A duration of `n` microseconds.
+static Duration Duration::micros(long long n) {
+    Duration d = {n * 1000LL};
+    return d;
+}
+
+/// @return A duration of `n` milliseconds.
+static Duration Duration::millis(long long n) {
+    Duration d = {n * 1000000LL};
+    return d;
+}
+
+/// @return A duration of `n` seconds.
+static Duration Duration::secs(long long n) {
+    Duration d = {n * 1000000000LL};
+    return d;
+}
+
+/// @return A duration of `s` seconds, rounded to the nearest nanosecond.
+static Duration Duration::secs_f(double s) {
+    double ns = s * 1e9;
+    Duration d = {(long long)(ns < 0 ? ns - 0.5 : ns + 0.5)};
+    return d;
+}
+
+/// @return The whole nanoseconds.
+long long Duration::as_nanos() { return self->ns; }
+
+/// @return The whole microseconds, truncated toward zero.
+long long Duration::as_micros() { return self->ns / 1000LL; }
+
+/// @return The whole milliseconds, truncated toward zero.
+long long Duration::as_millis() { return self->ns / 1000000LL; }
+
+/// @return The whole seconds, truncated toward zero.
+long long Duration::as_secs() { return self->ns / 1000000000LL; }
+
+/// @return The seconds as a floating-point number.
+double Duration::as_secs_f() { return (double)self->ns / 1e9; }
+
+/// @return The sum of this duration and `other`.
+Duration Duration::plus(Duration other) {
+    Duration d = {self->ns + other.ns};
+    return d;
+}
+
+/// @return This duration minus `other`.
+Duration Duration::minus(Duration other) {
+    Duration d = {self->ns - other.ns};
+    return d;
+}
+
+/// @brief A point on the monotonic clock, for measuring elapsed time.
+/// @note Only differences between instants are meaningful.
+struct Instant {
+    long long ns;
+};
+
+/// @return The current reading of the monotonic clock.
+static Instant Instant::now() {
+    Instant t;
+#ifdef _WIN32
+    c::LARGE_INTEGER freq;
+    c::LARGE_INTEGER count;
+    c::QueryPerformanceFrequency(&freq);
+    c::QueryPerformanceCounter(&count);
+    long long hz = freq.QuadPart;
+    long long ticks = count.QuadPart;
+    t.ns = ticks / hz * 1000000000LL + ticks % hz * 1000000000LL / hz;
+#else
+    c::struct_timespec ts;
+    c::clock_gettime(c::CLOCK_MONOTONIC, &ts);
+    t.ns = (long long)ts.tv_sec * 1000000000LL + (long long)ts.tv_nsec;
+#endif
+    return t;
+}
+
+/// @return The time from `earlier` to this instant (negative if `earlier` is later).
+Duration Instant::since(Instant earlier) {
+    Duration d = {self->ns - earlier.ns};
+    return d;
+}
+
+/// @return The time passed since this instant was read.
+Duration Instant::elapsed() {
+    return Instant::now().since(*self);
+}
+
+/// @return This instant moved forward by `d`.
+Instant Instant::after(Duration d) {
+    Instant t = {self->ns + d.ns};
+    return t;
+}
+
+/// @brief Suspend the calling thread for at least `d`. Does nothing if `d` is not positive.
+/// @note On Windows the resolution is a millisecond, rounded up.
+void sleep(Duration d) {
+    if (d.ns <= 0) return;
+#ifdef _WIN32
+    c::Sleep((unsigned)((d.ns + 999999LL) / 1000000LL));
+#else
+    c::struct_timespec req;
+    req.tv_sec = (c::time_t)(d.ns / 1000000000LL);
+    req.tv_nsec = (long)(d.ns % 1000000000LL);
+    c::struct_timespec rem;
+    // Resume after a signal handler interrupts the sleep.
+    while (c::nanosleep(&req, &rem) != 0) req = rem;
+#endif
+}
+
+/// @return Nanoseconds since 1970-01-01 00:00:00 UTC by the wall clock.
+static long long unix_nanos() {
+#ifdef _WIN32
+    c::FILETIME ft;
+    c::GetSystemTimeAsFileTime(&ft);
+    // 100 ns ticks since 1601-01-01.
+    long long ticks = ((long long)ft.dwHighDateTime << 32) | (long long)ft.dwLowDateTime;
+    return (ticks - 116444736000000000LL) * 100LL;
+#else
+    c::struct_timespec ts;
+    c::clock_gettime(c::CLOCK_REALTIME, &ts);
+    return (long long)ts.tv_sec * 1000000000LL + (long long)ts.tv_nsec;
+#endif
+}
+
+/// @return Seconds since 1970-01-01 00:00:00 UTC by the wall clock.
+long long unix_secs() {
+    return unix_nanos() / 1000000000LL;
+}
+
+/// @return Milliseconds since 1970-01-01 00:00:00 UTC by the wall clock.
+long long unix_millis() {
+    return unix_nanos() / 1000000LL;
+}
+
+/// @brief A calendar date and time of day.
+struct DateTime {
+    int year;      ///< For example 2024.
+    int month;     ///< 1 to 12.
+    int day;       ///< 1 to 31.
+    int hour;      ///< 0 to 23.
+    int minute;    ///< 0 to 59.
+    int second;    ///< 0 to 60 (60 for a leap second).
+    int weekday;   ///< 0 (Sunday) to 6.
+    int yearday;   ///< 0 to 365, days since January 1.
+};
+
+static DateTime from_tm(const c::struct_tm *tm) {
+    DateTime d;
+    d.year = tm->tm_year + 1900;
+    d.month = tm->tm_mon + 1;
+    d.day = tm->tm_mday;
+    d.hour = tm->tm_hour;
+    d.minute = tm->tm_min;
+    d.second = tm->tm_sec;
+    d.weekday = tm->tm_wday;
+    d.yearday = tm->tm_yday;
+    return d;
+}
+
+static c::struct_tm to_tm(DateTime d) {
+    c::struct_tm tm;
+    z::memset(&tm, 0, sizeof(tm));
+    tm.tm_year = d.year - 1900;
+    tm.tm_mon = d.month - 1;
+    tm.tm_mday = d.day;
+    tm.tm_hour = d.hour;
+    tm.tm_min = d.minute;
+    tm.tm_sec = d.second;
+    tm.tm_wday = d.weekday;
+    tm.tm_yday = d.yearday;
+    tm.tm_isdst = -1;
+    return tm;
+}
+
+/// @param secs Seconds since 1970-01-01 00:00:00 UTC, as from `unix_secs()`.
+/// @return The date and time in UTC, or an error if it is out of the C library's range.
+result<DateTime> utc(long long secs) {
+    c::time_t t = (c::time_t)secs;
+    c::struct_tm tm;
+#ifdef _WIN32
+    if (c::gmtime_s(&tm, &t) != 0) return err("time out of range");
+#else
+    if (!c::gmtime_r(&t, &tm)) return err("time out of range");
+#endif
+    return ok(from_tm(&tm));
+}
+
+/// @param secs Seconds since 1970-01-01 00:00:00 UTC, as from `unix_secs()`.
+/// @return The date and time in the local time zone, or an error if it is out of range.
+result<DateTime> local(long long secs) {
+    c::time_t t = (c::time_t)secs;
+    c::struct_tm tm;
+#ifdef _WIN32
+    if (c::localtime_s(&tm, &t) != 0) return err("time out of range");
+#else
+    if (!c::localtime_r(&t, &tm)) return err("time out of range");
+#endif
+    return ok(from_tm(&tm));
+}
+
+/// @brief Write `dt` into `buf` as text, formatted by C `strftime` (`"%Y-%m-%d %H:%M:%S"`).
+/// @param cap The size of `buf`, including the terminator.
+/// @return The length written, or an error if the text (or terminator) does not fit.
+result<size_t> format(char *buf, size_t cap, const char *fmt, DateTime dt) {
+    if (cap == 0) return err("buffer too small");
+    c::struct_tm tm = to_tm(dt);
+    buf[0] = 0;
+    size_t n = c::strftime(buf, cap, fmt, &tm);
+    if (n == 0 && fmt[0] != 0) return err("buffer too small");
+    return ok(n);
+}

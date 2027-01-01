@@ -1,0 +1,161 @@
+// Standard floating-point math overloads wrapping `<math.h>` so callers never
+// need `c::`. Both `double` and `float` overloads are provided.
+ns z::math;
+
+cdep "math.h";
+
+// ---- Constants ----
+
+const double PI      = 3.14159265358979323846;
+const double TAU     = 6.28318530717958647692;
+const double HALF_PI = 1.57079632679489661923;
+const double E       = 2.71828182845904523536;
+const double SQRT2   = 1.41421356237309504880;
+const double LN2     = 0.69314718055994530942;
+const double LN10    = 2.30258509299404568402;
+const double INF     = INFINITY;
+const double NAN_VAL = NAN;
+
+// ---- Trigonometric ----
+
+double sin(double x) { return c::sin(x); }
+float  sin(float x)  { return c::sinf(x); }
+
+double cos(double x) { return c::cos(x); }
+float  cos(float x)  { return c::cosf(x); }
+
+double tan(double x) { return c::tan(x); }
+float  tan(float x)  { return c::tanf(x); }
+
+double asin(double x) { return c::asin(x); }
+float  asin(float x)  { return c::asinf(x); }
+
+double acos(double x) { return c::acos(x); }
+float  acos(float x)  { return c::acosf(x); }
+
+double atan(double x) { return c::atan(x); }
+float  atan(float x)  { return c::atanf(x); }
+
+double atan2(double y, double x) { return c::atan2(y, x); }
+float  atan2(float y, float x)   { return c::atan2f(y, x); }
+
+// ---- Hyperbolic ----
+
+double sinh(double x) { return c::sinh(x); }
+float  sinh(float x)  { return c::sinhf(x); }
+
+double cosh(double x) { return c::cosh(x); }
+float  cosh(float x)  { return c::coshf(x); }
+
+double tanh(double x) { return c::tanh(x); }
+float  tanh(float x)  { return c::tanhf(x); }
+
+double asinh(double x) { return c::asinh(x); }
+float  asinh(float x)  { return c::asinhf(x); }
+
+double acosh(double x) { return c::acosh(x); }
+float  acosh(float x)  { return c::acoshf(x); }
+
+double atanh(double x) { return c::atanh(x); }
+float  atanh(float x)  { return c::atanhf(x); }
+
+// ---- Exponential and logarithmic ----
+
+double exp(double x) { return c::exp(x); }
+float  exp(float x)  { return c::expf(x); }
+
+double exp2(double x) { return c::exp2(x); }
+float  exp2(float x)  { return c::exp2f(x); }
+
+double expm1(double x) { return c::expm1(x); }
+float  expm1(float x)  { return c::expm1f(x); }
+
+double log(double x) { return c::log(x); }
+float  log(float x)  { return c::logf(x); }
+
+double log2(double x) { return c::log2(x); }
+float  log2(float x)  { return c::log2f(x); }
+
+double log10(double x) { return c::log10(x); }
+float  log10(float x)  { return c::log10f(x); }
+
+double log1p(double x) { return c::log1p(x); }
+float  log1p(float x)  { return c::log1pf(x); }
+
+// ---- Power and roots ----
+
+double pow(double x, double y) { return c::pow(x, y); }
+float  pow(float x, float y)   { return c::powf(x, y); }
+
+double sqrt(double x) { return c::sqrt(x); }
+float  sqrt(float x)  { return c::sqrtf(x); }
+
+double cbrt(double x) { return c::cbrt(x); }
+float  cbrt(float x)  { return c::cbrtf(x); }
+
+double hypot(double x, double y) { return c::hypot(x, y); }
+float  hypot(float x, float y)   { return c::hypotf(x, y); }
+
+// ---- Rounding, magnitude and remainder ----
+
+double abs(double x) { return c::fabs(x); }
+float  abs(float x)  { return c::fabsf(x); }
+
+double floor(double x) { return c::floor(x); }
+float  floor(float x)  { return c::floorf(x); }
+
+double ceil(double x) { return c::ceil(x); }
+float  ceil(float x)  { return c::ceilf(x); }
+
+double round(double x) { return c::round(x); }
+float  round(float x)  { return c::roundf(x); }
+
+double trunc(double x) { return c::trunc(x); }
+float  trunc(float x)  { return c::truncf(x); }
+
+double fmod(double x, double y) { return c::fmod(x, y); }
+float  fmod(float x, float y)   { return c::fmodf(x, y); }
+
+double remainder(double x, double y) { return c::remainder(x, y); }
+float  remainder(float x, float y)   { return c::remainderf(x, y); }
+
+double copysign(double x, double y) { return c::copysign(x, y); }
+float  copysign(float x, float y)   { return c::copysignf(x, y); }
+
+double fma(double x, double y, double z) { return c::fma(x, y, z); }
+float  fma(float x, float y, float z)    { return c::fmaf(x, y, z); }
+
+// ---- Helpers ----
+
+double min(double a, double b) { return c::fmin(a, b); }
+float  min(float a, float b)   { return c::fminf(a, b); }
+
+double max(double a, double b) { return c::fmax(a, b); }
+float  max(float a, float b)   { return c::fmaxf(a, b); }
+
+double clamp(double x, double lo, double hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+float clamp(float x, float lo, float hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
+double lerp(double a, double b, double t) { return a + (b - a) * t; }
+float  lerp(float a, float b, float t)    { return a + (b - a) * t; }
+
+double radians(double deg) { return deg * (PI / 180.0); }
+float  radians(float deg)  { return deg * (float)(PI / 180.0); }
+
+double degrees(double rad) { return rad * (180.0 / PI); }
+float  degrees(float rad)  { return rad * (float)(180.0 / PI); }
+
+// ---- Classification ----
+
+bool isnan(double x) { return c::isnan(x) != 0; }
+bool isnan(float x)  { return c::isnan(x) != 0; }
+
+bool isinf(double x) { return c::isinf(x) != 0; }
+bool isinf(float x)  { return c::isinf(x) != 0; }
+
+bool isfinite(double x) { return !isnan(x) && !isinf(x); }
+bool isfinite(float x)  { return !isnan(x) && !isinf(x); }

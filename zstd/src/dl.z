@@ -1,0 +1,144 @@
+/// @file
+/// @brief Loading shared libraries at run time and looking up their symbols.
+///
+/// ```c
+/// dl::Library m = dl::Library::open_name("m").unwrap();   // libm.so, libm.dylib or m.dll
+/// defer m.close();
+/// double (*cosine)(double) = dl::get<double (*)(double)>(&m, "cos").unwrap();
+/// io::println("{}", cosine(0.0));                            // 1
+/// ```
+///
+/// Error messages stay valid until the next call into this module from the same thread.
+ns z::dl;
+
+import z;
+import z::os;
+import cstring;
+#ifdef _WIN32
+cdep "windows.h";
+#else
+cdep "dlfcn.h";
+#endif
+
+/// @brief A loaded shared library. Copies share the same handle; close it once.
+struct Library {
+    void *handle;
+};
+
+#ifdef _WIN32
+static _Thread_local char win_error[512];
+
+static const char *last_error(const char *fallback) {
+    c::DWORD code = c::GetLastError();
+    c::DWORD n = c::FormatMessageA(c::FORMAT_MESSAGE_FROM_SYSTEM | c::FORMAT_MESSAGE_IGNORE_INSERTS, null, code, 0,
+                                   win_error, sizeof(win_error), null);
+    if (n == 0) return fallback;
+    while (n > 0 && (win_error[n - 1] == '\n' || win_error[n - 1] == '\r' || win_error[n - 1] == '.')) win_error[--n] = 0;
+    return win_error;
+}
+#else
+static const char *last_error(const char *fallback) {
+    const char *e = c::dlerror();
+    return e ? e : fallback;
+}
+#endif
+
+/// @brief Loads the shared library at `path`. A name without a directory is searched for the
+/// way the system loader does (`LD_LIBRARY_PATH`, the system directories, ...).
+/// @param path File name or path, including any prefix and suffix (`"libz.so.1"`).
+static result<Library> Library::open(const char *path) {
+    Library lib;
+#ifdef _WIN32
+    lib.handle = (void *)c::LoadLibraryA(path);
+#else
+    lib.handle = c::dlopen(path, c::RTLD_NOW | c::RTLD_LOCAL);
+#endif
+    if (!lib.handle) return err(last_error("cannot load library"));
+    return ok(lib);
+}
+
+/// @brief Loads a library by its base name using the platform's naming convention: `"m"`
+/// tries `libm.so` then `libm.so.6` on Linux, `libm.dylib` on macOS and `m.dll` on Windows.
+/// @param base Library name without prefix, suffix or version.
+static result<Library> Library::open_name(const char *base) {
+    char *file = os::dylib_name(base);
+    result<Library> r = Library::open(file);
+    z::free(file);
+#if !defined(_WIN32) && !defined(__APPLE__)
+    if (r.error) {
+        // Without development packages only the versioned name (libm.so.6) is installed.
+        const char *versions[] = {"6", "1", "2", "3", "0"};
+        size_t n = cstring::strlen(base);
+        char *name = (char *)z::malloc(n + 16);
+        for (const char *v in versions) {
+            cstring::memcpy(name, "lib", 3);
+            cstring::memcpy(name + 3, base, n);
+            cstring::memcpy(name + 3 + n, ".so.", 4);
+            cstring::strcpy(name + 7 + n, v);
+            result<Library> again = Library::open(name);
+            if (!again.error) {
+                z::free(name);
+                return again;
+            }
+        }
+        z::free(name);
+        file = os::dylib_name(base);
+        r = Library::open(file);
+        z::free(file);
+    }
+#endif
+    return r;
+}
+
+/// @brief The running program and every library it has loaded, so `sym` finds any symbol
+/// already in the process (such as the C library's).
+static result<Library> Library::open_self() {
+    Library lib;
+#ifdef _WIN32
+    lib.handle = (void *)c::GetModuleHandleA(null);
+#else
+    lib.handle = c::dlopen(null, c::RTLD_NOW);
+#endif
+    if (!lib.handle) return err(last_error("cannot open the running program"));
+    return ok(lib);
+}
+
+/// @brief The address of the function or variable `name`.
+result<void *> Library::sym(const char *name) {
+    if (!self->handle) return err("library is closed");
+#ifdef _WIN32
+    void *p = (void *)c::GetProcAddress((c::HMODULE)self->handle, name);
+    if (!p) return err(last_error("symbol not found"));
+#else
+    c::dlerror();
+    void *p = c::dlsym(self->handle, name);
+    if (!p) return err(last_error("symbol not found"));
+#endif
+    return ok(p);
+}
+
+/// @brief Whether the library exports `name`.
+bool Library::has(const char *name) {
+    return !self->sym(name).error;
+}
+
+/// @brief Unloads the library. Symbols looked up from it must not be used afterwards.
+void Library::close() {
+    if (!self->handle) return;
+#ifdef _WIN32
+    c::FreeLibrary((c::HMODULE)self->handle);
+#else
+    c::dlclose(self->handle);
+#endif
+    self->handle = null;
+}
+
+generic<T> {
+    /// @brief Looks up `name` and converts it to the pointer type `T`, usually a function
+    /// pointer: `dl::get<int (*)(int)>(&lib, "abs")`.
+    result<T> get(Library *lib, const char *name) {
+        result<void *> p = lib->sym(name);
+        if (p.error) return err(p.errmsg);
+        return ok((T)p.val);
+    }
+}

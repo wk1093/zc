@@ -1,0 +1,14 @@
+import z::vec;
+
+// Each module that names Vec<char *> gets its own copy of the legacy instance;
+// importers must treat all copies (and result<>/option<> of them) as one type.
+vec::Vec<char *> things() {
+    vec::Vec<char *> v = vec::Vec<char *>::new();
+    v.push("from m");
+    return v;
+}
+
+result<vec::Vec<char *>> maybe_things(int fail) {
+    if (fail) return err("failed");
+    return ok(things());
+}

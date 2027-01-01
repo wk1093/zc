@@ -1,0 +1,80 @@
+// Renders a small Markdown document with three pure-Rust crates, each reached
+// through a generated `rust::` module rather than a C API.
+import rust::md;
+import rust::md::html;
+import rust::regex;
+import rust::b64;
+import rust::b64::engine::general_purpose as base64;
+import z::io;
+import z::string;
+
+static str DOC = "# Release notes\n"
+                 "\n"
+                 "Fixed *two* crashes (#12, #340) and sped up `parse` by 3x.\n"
+                 "\n"
+                 "- New: issue links\n"
+                 "- New: an outline of the document\n";
+
+// Replacement callback for the regex: `#12` -> a Markdown link.
+static string::String issue_link(regex::Captures caps) {
+    str n = caps.get(1).val.as_str();
+    string::String s = string::String::new();
+    s.push("[#");
+    s.push(n);
+    s.push("](https://example.org/issues/");
+    s.push(n);
+    s.push(")");
+    return s;
+}
+
+int c::main() {
+    // regex: rewrite issue references with a Z function as the replacer.
+    result<regex::Regex> re = regex::Regex::new("#([0-9]+)");
+    if (re.error) {
+        io::eprintln("bad pattern: {}", re.errmsg);
+        return 1;
+    }
+    string::String linked = re.val.replace_all(DOC, issue_link);
+    re.val.free();
+
+    // pulldown-cmark: walk the event stream for an outline...
+    io::println("Outline:");
+    md::Parser events = md::Parser::new(linked.as_str());
+    str label = "";
+    while (true) {
+        option<md::Event> e = events.next();
+        if (!e.has) break;
+        switch (e.val.kind()) {
+            case md::EventKind::Start: {
+                md::TagKind tag = e.val.as_start().val.kind();
+                if (tag == md::TagKind::Heading) label = "heading";
+                if (tag == md::TagKind::Item) label = "item";
+                break;
+            }
+            case md::EventKind::End: label = ""; break;
+            case md::EventKind::Text:
+                if (label.len) io::println("  {:<8} {}", label, e.val.as_text().val);
+                break;
+            case md::EventKind::Code: io::println("  {:<8} {}", "code", e.val.as_code().val); break;
+            default: break;
+        }
+        e.val.free();
+    }
+    events.free();
+
+    // ...and render it to HTML.
+    string::String page = string::String::new();
+    md::Parser parser = md::Parser::new(linked.as_str());
+    html::push_html(&page, &parser);
+    io::println("\nHTML:\n{}", page.as_str());
+
+    // base64: embed the page in a data URL.
+    b64::GeneralPurpose engine = base64::STANDARD();
+    string::String encoded = engine.encode(page.as_str());
+    io::println("data:text/html;base64,{}", encoded.as_str());
+
+    encoded.free();
+    page.free();
+    linked.free();
+    return 0;
+}

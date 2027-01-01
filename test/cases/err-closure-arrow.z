@@ -1,0 +1,6 @@
+// @error
+
+int c::main() {
+    auto f = fn(int x) -> int { return x; };
+    return f(0);
+}

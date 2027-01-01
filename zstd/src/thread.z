@@ -1,0 +1,586 @@
+/// @file
+/// @brief Threads and synchronization: spawning and joining threads, mutexes, condition
+/// variables, read-write locks, one-time initialization, wait groups and channels.
+///
+/// ```c
+/// thread::Channel<int> ch = thread::Channel<int>::new(0);
+/// thread::Thread t = thread::spawn(fn[&ch]() {
+///     for (int i = 0; i < 3; i++) ch.send(i);
+///     ch.close();
+/// }).unwrap();
+/// for (int x in &ch) io::println("{}", x);   // 0 1 2
+/// t.join();
+/// ch.free();
+/// ```
+///
+/// `spawn` copies the closure to the heap, so captured copies belong to the thread. Captures by
+/// reference (and large values, which closures capture by pointer) point into the spawning
+/// function's frame: join the thread before that function returns.
+///
+/// Locks, condition variables and channels must not be copied or moved once they are in use;
+/// share them by pointer (or by `&` capture).
+ns z::thread;
+
+import z;
+import z::time;
+import z::os;
+cdep "string.h";
+#ifdef _WIN32
+cdep "windows.h";
+#else
+cdep "pthread.h";
+cdep "sched.h";
+cdep "time.h";
+cdep "errno.h";
+#endif
+
+// ---- Threads ----
+
+/// @brief A running thread. Call `join` or `detach` exactly once.
+struct Thread {
+#ifdef _WIN32
+    c::HANDLE handle;
+#else
+    c::pthread_t handle;
+#endif
+};
+
+/// @brief Starts a thread running `entry(arg)`: the low-level form of `spawn`.
+#ifdef _WIN32
+result<Thread> spawn_raw(c::DWORD (*entry)(void *), void *arg) {
+    Thread t;
+    t.handle = c::CreateThread(null, 0, (c::LPTHREAD_START_ROUTINE)entry, arg, 0, null);
+    if (!t.handle) return err("cannot create thread");
+    return ok(t);
+}
+#else
+result<Thread> spawn_raw(void *(*entry)(void *), void *arg) {
+    Thread t;
+    int rc = c::pthread_create(&t.handle, null, entry, arg);
+    if (rc != 0) return err(c::strerror(rc));
+    return ok(t);
+}
+#endif
+
+generic<L> {
+#ifdef _WIN32
+    static c::DWORD entry(void *p) {
+        L *body = (L *)p;
+        (*body)();
+        z::free(p);
+        return 0;
+    }
+#else
+    static void *entry(void *p) {
+        L *body = (L *)p;
+        (*body)();
+        z::free(p);
+        return null;
+    }
+#endif
+
+    /// @brief Runs `body` (a closure or `fn<void()>` taking nothing) on a new thread.
+    /// @param body Copied to the heap and freed when the thread finishes.
+    /// @return The thread, or the system's error when no thread can be created.
+    result<Thread> spawn(L body) {
+        L *heap = (L *)z::malloc(sizeof(L));
+        if (!heap) return err("out of memory");
+        *heap = body;
+        result<Thread> t = spawn_raw(entry<L>, heap);
+        if (t.error) z::free(heap);
+        return t;
+    }
+}
+
+generic<F> {
+    /// @brief Calls `body(i)` for every `i` in `[0, n)`, split into contiguous ranges across
+    /// up to `os::cpu_count()` threads (the calling thread takes one range). Returns when all
+    /// calls have finished. Runs everything on the calling thread when `n` is small or a
+    /// thread cannot be started.
+    void parallel_for(size_t n, F body) {
+        size_t workers = (size_t)os::cpu_count();
+        if (workers > n) workers = n;
+        if (workers <= 1) {
+            for (size_t i = 0; i < n; i++) body(i);
+            return;
+        }
+        Thread *threads = (Thread *)z::malloc(sizeof(Thread) * workers);
+        bool *started = (bool *)z::calloc(workers, sizeof(bool));
+        size_t chunk = n / workers;
+        size_t extra = n % workers;
+        size_t lo = 0;
+        size_t mine_lo = 0;
+        size_t mine_hi = 0;
+        F *f = &body;
+        for (size_t w = 0; w < workers; w++) {
+            size_t hi = lo + chunk + (w < extra ? 1 : 0);
+            if (w == 0) {
+                mine_lo = lo;
+                mine_hi = hi;
+            } else {
+                size_t a = lo;
+                size_t b = hi;
+                result<Thread> t = spawn(fn[f, a, b]() {
+                    for (size_t i = a; i < b; i++) (*f)(i);
+                });
+                if (t.error) {
+                    for (size_t i = a; i < b; i++) body(i);
+                } else {
+                    threads[w] = t.val;
+                    started[w] = true;
+                }
+            }
+            lo = hi;
+        }
+        for (size_t i = mine_lo; i < mine_hi; i++) body(i);
+        for (size_t w = 1; w < workers; w++) {
+            if (started[w]) threads[w].join();
+        }
+        z::free(threads);
+        z::free(started);
+    }
+}
+
+/// @brief Waits for the thread to finish.
+void Thread::join() {
+#ifdef _WIN32
+    c::WaitForSingleObject(self->handle, c::INFINITE);
+    c::CloseHandle(self->handle);
+#else
+    c::pthread_join(self->handle, null);
+#endif
+}
+
+/// @brief Lets the thread run on its own; its resources are released when it finishes.
+void Thread::detach() {
+#ifdef _WIN32
+    c::CloseHandle(self->handle);
+#else
+    c::pthread_detach(self->handle);
+#endif
+}
+
+/// @brief Gives up the rest of the calling thread's time slice.
+void yield_now() {
+#ifdef _WIN32
+    c::SwitchToThread();
+#else
+    c::sched_yield();
+#endif
+}
+
+/// @brief Suspends the calling thread for at least `d` (same as `time::sleep`).
+void sleep(time::Duration d) {
+    time::sleep(d);
+}
+
+// ---- Mutex ----
+
+/// @brief A mutual-exclusion lock. Create with `Mutex::new()`, release with `free()`.
+/// Not recursive: locking it twice from one thread deadlocks.
+struct Mutex {
+#ifdef _WIN32
+    c::SRWLOCK raw;
+#else
+    c::pthread_mutex_t raw;
+#endif
+};
+
+/// @return An unlocked mutex.
+static Mutex Mutex::new() {
+    Mutex m;
+#ifdef _WIN32
+    c::InitializeSRWLock(&m.raw);
+#else
+    c::pthread_mutex_init(&m.raw, null);
+#endif
+    return m;
+}
+
+/// @brief Blocks until the calling thread holds the lock. Pair with `defer m.unlock();`.
+void Mutex::lock() {
+#ifdef _WIN32
+    c::AcquireSRWLockExclusive(&self->raw);
+#else
+    c::pthread_mutex_lock(&self->raw);
+#endif
+}
+
+/// @return Whether the lock was free and is now held by the calling thread.
+bool Mutex::try_lock() {
+#ifdef _WIN32
+    return c::TryAcquireSRWLockExclusive(&self->raw) != 0;
+#else
+    return c::pthread_mutex_trylock(&self->raw) == 0;
+#endif
+}
+
+/// @brief Releases a lock held by the calling thread.
+void Mutex::unlock() {
+#ifdef _WIN32
+    c::ReleaseSRWLockExclusive(&self->raw);
+#else
+    c::pthread_mutex_unlock(&self->raw);
+#endif
+}
+
+/// @brief Destroys an unlocked mutex.
+void Mutex::free() {
+#ifndef _WIN32
+    c::pthread_mutex_destroy(&self->raw);
+#endif
+}
+
+// ---- Condition variable ----
+
+/// @brief Lets threads sleep until another thread signals that something changed. Always wait
+/// in a loop that rechecks the condition: wake-ups can be spurious.
+struct CondVar {
+#ifdef _WIN32
+    c::CONDITION_VARIABLE cv;
+#else
+    c::pthread_cond_t cv;
+#endif
+};
+
+/// @return A condition variable with no waiters.
+static CondVar CondVar::new() {
+    CondVar v;
+#ifdef _WIN32
+    c::InitializeConditionVariable(&v.cv);
+#elif defined(__APPLE__)
+    c::pthread_cond_init(&v.cv, null);
+#else
+    // Timed waits measure against the monotonic clock, so wall-clock changes don't affect them.
+    c::pthread_condattr_t attr;
+    c::pthread_condattr_init(&attr);
+    c::pthread_condattr_setclock(&attr, c::CLOCK_MONOTONIC);
+    c::pthread_cond_init(&v.cv, &attr);
+    c::pthread_condattr_destroy(&attr);
+#endif
+    return v;
+}
+
+/// @brief Unlocks `m`, sleeps until signaled, and locks `m` again before returning.
+void CondVar::wait(Mutex *m) {
+#ifdef _WIN32
+    c::SleepConditionVariableSRW(&self->cv, &m->raw, c::INFINITE, 0);
+#else
+    c::pthread_cond_wait(&self->cv, &m->raw);
+#endif
+}
+
+/// @brief Like `wait`, but gives up after `timeout`.
+/// @return false when the timeout passed without a signal.
+bool CondVar::wait_for(Mutex *m, time::Duration timeout) {
+    long long ns = timeout.ns > 0 ? timeout.ns : 0;
+#ifdef _WIN32
+    c::DWORD ms = (c::DWORD)((ns + 999999LL) / 1000000LL);
+    return c::SleepConditionVariableSRW(&self->cv, &m->raw, ms, 0) != 0;
+#elif defined(__APPLE__)
+    c::struct_timespec rel;
+    rel.tv_sec = (c::time_t)(ns / 1000000000LL);
+    rel.tv_nsec = (long)(ns % 1000000000LL);
+    return c::pthread_cond_timedwait_relative_np(&self->cv, &m->raw, &rel) != c::ETIMEDOUT;
+#else
+    c::struct_timespec at;
+    c::clock_gettime(c::CLOCK_MONOTONIC, &at);
+    long long total = (long long)at.tv_nsec + ns % 1000000000LL;
+    at.tv_sec += (c::time_t)(ns / 1000000000LL + total / 1000000000LL);
+    at.tv_nsec = (long)(total % 1000000000LL);
+    return c::pthread_cond_timedwait(&self->cv, &m->raw, &at) != c::ETIMEDOUT;
+#endif
+}
+
+/// @brief Wakes one waiting thread, if any.
+void CondVar::signal() {
+#ifdef _WIN32
+    c::WakeConditionVariable(&self->cv);
+#else
+    c::pthread_cond_signal(&self->cv);
+#endif
+}
+
+/// @brief Wakes every waiting thread.
+void CondVar::broadcast() {
+#ifdef _WIN32
+    c::WakeAllConditionVariable(&self->cv);
+#else
+    c::pthread_cond_broadcast(&self->cv);
+#endif
+}
+
+/// @brief Destroys a condition variable that no thread is waiting on.
+void CondVar::free() {
+#ifndef _WIN32
+    c::pthread_cond_destroy(&self->cv);
+#endif
+}
+
+// ---- Read-write lock ----
+
+/// @brief A lock that many readers can hold at once, or one writer.
+struct RwLock {
+#ifdef _WIN32
+    c::SRWLOCK raw;
+#else
+    c::pthread_rwlock_t raw;
+#endif
+};
+
+/// @return An unlocked read-write lock.
+static RwLock RwLock::new() {
+    RwLock l;
+#ifdef _WIN32
+    c::InitializeSRWLock(&l.raw);
+#else
+    c::pthread_rwlock_init(&l.raw, null);
+#endif
+    return l;
+}
+
+/// @brief Blocks until the calling thread holds a shared (read) lock.
+void RwLock::read() {
+#ifdef _WIN32
+    c::AcquireSRWLockShared(&self->raw);
+#else
+    c::pthread_rwlock_rdlock(&self->raw);
+#endif
+}
+
+/// @brief Releases a shared lock.
+void RwLock::unlock_read() {
+#ifdef _WIN32
+    c::ReleaseSRWLockShared(&self->raw);
+#else
+    c::pthread_rwlock_unlock(&self->raw);
+#endif
+}
+
+/// @brief Blocks until the calling thread holds the exclusive (write) lock.
+void RwLock::write() {
+#ifdef _WIN32
+    c::AcquireSRWLockExclusive(&self->raw);
+#else
+    c::pthread_rwlock_wrlock(&self->raw);
+#endif
+}
+
+/// @brief Releases the exclusive lock.
+void RwLock::unlock_write() {
+#ifdef _WIN32
+    c::ReleaseSRWLockExclusive(&self->raw);
+#else
+    c::pthread_rwlock_unlock(&self->raw);
+#endif
+}
+
+/// @brief Destroys an unlocked read-write lock.
+void RwLock::free() {
+#ifndef _WIN32
+    c::pthread_rwlock_destroy(&self->raw);
+#endif
+}
+
+// ---- Once ----
+
+/// @brief Runs an initializer exactly once, however many threads call `call`. Zero-initialize
+/// it (`thread::Once init = {0};`, or a global, which starts zeroed).
+struct Once {
+    int state;   // 0 = not run, 1 = running, 2 = done
+};
+
+/// @brief Runs `f` if no call has run it yet. Every caller returns only after it has finished.
+void Once::call(fn<void()> f) {
+    if (__atomic_load_n(&self->state, __ATOMIC_ACQUIRE) == 2) return;
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&self->state, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        f();
+        __atomic_store_n(&self->state, 2, __ATOMIC_RELEASE);
+        return;
+    }
+    while (__atomic_load_n(&self->state, __ATOMIC_ACQUIRE) != 2) yield_now();
+}
+
+/// @return Whether the initializer has finished.
+bool Once::done() {
+    return __atomic_load_n(&self->state, __ATOMIC_ACQUIRE) == 2;
+}
+
+// ---- Wait group ----
+
+/// @brief Waits for a set of tasks to finish: `add` before starting each, `done` when it ends,
+/// `wait` until the count drops to zero.
+struct WaitGroup {
+    Mutex mu;
+    CondVar zero;
+    long count;
+};
+
+/// @return A wait group with a count of zero.
+static WaitGroup WaitGroup::new() {
+    WaitGroup g;
+    g.mu = Mutex::new();
+    g.zero = CondVar::new();
+    g.count = 0;
+    return g;
+}
+
+/// @brief Adds `n` pending tasks.
+void WaitGroup::add(long n) {
+    self->mu.lock();
+    self->count += n;
+    if (self->count <= 0) self->zero.broadcast();
+    self->mu.unlock();
+}
+
+/// @brief Marks one task finished.
+void WaitGroup::done() {
+    self->add(-1);
+}
+
+/// @brief Blocks until every added task is done.
+void WaitGroup::wait() {
+    self->mu.lock();
+    while (self->count > 0) self->zero.wait(&self->mu);
+    self->mu.unlock();
+}
+
+/// @brief Destroys a wait group nobody is waiting on.
+void WaitGroup::free() {
+    self->zero.free();
+    self->mu.free();
+}
+
+// ---- Channels ----
+
+generic<T> {
+    /// @brief A first-in, first-out queue for passing values between threads. A bounded
+    /// channel blocks senders while full; an unbounded one (capacity 0) grows instead.
+    /// `for (T x in &ch)` receives until the channel is closed and empty.
+    struct Channel {
+        Mutex mu;
+        CondVar not_empty;
+        CondVar not_full;
+        T *buf;
+        size_t cap;       // allocated slots
+        size_t head;
+        size_t count;     // queued values
+        bool bounded;
+        bool closed;
+    };
+
+    /// @param capacity Most values held at once; 0 for no limit.
+    static Channel Channel::new(size_t capacity) {
+        Channel ch;
+        ch.mu = Mutex::new();
+        ch.not_empty = CondVar::new();
+        ch.not_full = CondVar::new();
+        ch.bounded = capacity > 0;
+        ch.cap = capacity > 0 ? capacity : 16;
+        ch.buf = (T *)z::malloc(sizeof(T) * ch.cap);
+        ch.head = 0;
+        ch.count = 0;
+        ch.closed = false;
+        return ch;
+    }
+
+    void Channel::grow() {
+        size_t ncap = self->cap * 2;
+        T *nb = (T *)z::malloc(sizeof(T) * ncap);
+        for (size_t i = 0; i < self->count; i++) nb[i] = self->buf[(self->head + i) % self->cap];
+        z::free(self->buf);
+        self->buf = nb;
+        self->cap = ncap;
+        self->head = 0;
+    }
+
+    /// @brief Adds `v`, waiting for room in a full bounded channel.
+    /// @return false (dropping `v`) when the channel is closed.
+    bool Channel::send(T v) {
+        self->mu.lock();
+        while (!self->closed && self->count == self->cap) {
+            if (!self->bounded) {
+                self->grow();
+                break;
+            }
+            self->not_full.wait(&self->mu);
+        }
+        if (self->closed) {
+            self->mu.unlock();
+            return false;
+        }
+        self->buf[(self->head + self->count) % self->cap] = v;
+        self->count++;
+        self->not_empty.signal();
+        self->mu.unlock();
+        return true;
+    }
+
+    T Channel::take() {
+        T v = self->buf[self->head];
+        self->head = (self->head + 1) % self->cap;
+        self->count--;
+        self->not_full.signal();
+        return v;
+    }
+
+    /// @brief Takes the oldest value, waiting while the channel is empty and open.
+    /// @return none once the channel is closed and empty.
+    option<T> Channel::recv() {
+        self->mu.lock();
+        while (self->count == 0 && !self->closed) self->not_empty.wait(&self->mu);
+        if (self->count == 0) {
+            self->mu.unlock();
+            return none;
+        }
+        T v = self->take();
+        self->mu.unlock();
+        return some(v);
+    }
+
+    /// @brief Takes the oldest value without waiting.
+    /// @return none when the channel is empty.
+    option<T> Channel::try_recv() {
+        self->mu.lock();
+        if (self->count == 0) {
+            self->mu.unlock();
+            return none;
+        }
+        T v = self->take();
+        self->mu.unlock();
+        return some(v);
+    }
+
+    /// @brief Same as `recv`; makes `for (T x in &ch)` work.
+    option<T> Channel::next() {
+        return self->recv();
+    }
+
+    /// @brief Stops further sends and wakes all waiters. Values already queued can still be
+    /// received.
+    void Channel::close() {
+        self->mu.lock();
+        self->closed = true;
+        self->not_empty.broadcast();
+        self->not_full.broadcast();
+        self->mu.unlock();
+    }
+
+    /// @return The number of queued values.
+    size_t Channel::len() {
+        self->mu.lock();
+        size_t n = self->count;
+        self->mu.unlock();
+        return n;
+    }
+
+    /// @brief Releases the channel once no thread uses it. Queued values are dropped.
+    void Channel::free() {
+        z::free(self->buf);
+        self->buf = null;
+        self->not_full.free();
+        self->not_empty.free();
+        self->mu.free();
+    }
+}

@@ -1,0 +1,41 @@
+cdep "stdio.h";
+cdep "string.h";
+
+// Xported macro
+// we can also use normal #define (and all normal C preprocessor features) but they do NOT get included with the import statement, only exported macros.
+#Xdefine addthing(s, n) (s+n)
+
+// Structs are always exported. But like functions, they are scoped to the namespace of the module (project::filestructure by default)
+// namespaces can be changed, so if I had `ns test;` at the top of this file, it would be `project::test::StringView` instead of `project::strings::StringView`
+// You can also export to the project namespace with `ns ::;` at the top of the file. which would make this struct `project::StringView`
+struct StringView {
+    const char* data;
+    int len;
+};
+
+StringView make_view(const char* s, int n) {
+    StringView v;
+    v.data = s;
+    v.len = n;
+    return v;
+}
+
+void print_view(StringView* v) {
+    c::printf("StringView(%.*s, len=%d)\n", v->len, v->data, v->len);
+}
+
+int str_len(const char* s) {
+    return c::strlen(s);
+}
+
+int str_eq(const char* a, const char* b) {
+    return c::strcmp(a, b) == 0;
+}
+
+void println(const char* s) {
+    c::printf("%s\n", s);
+}
+
+void print_int(const char* label, int val) {
+    c::printf("%s = %d\n", label, val);
+}

@@ -1,0 +1,67 @@
+ns ::;
+import methods;
+
+generic
+<T> {
+struct
+Box {
+    T value;
+};
+}
+
+int pick(int first, int second) { return 1; }
+int pick(int first, const char *second) { return 2; }
+
+const char *message() { return ")"; }
+int increment(int value) { return value + 1; }
+static int c::callback(int value) { return value + 1; }
+
+struct Handler {
+    int (*run)(int);
+    int Handler;
+};
+
+result<int> compute() {
+    if (pick(0, message()) == 2) { return increment(6); }
+    return err("unexpected overload");
+}
+
+option<result<int>> nested() { return some(compute()); }
+
+int c::main() {
+    result<int> answer = compute();
+    if (answer.error || answer.val != 7) return 1;
+    if ((pick)(0, ")") != 2) return 2;
+    {
+        int (*pick)(int) = c::callback;
+        if (pick(4) != 5) return 3;
+    }
+    methods::Counter counts[2] = {{0}, {0}};
+    methods::Counter *first = &counts[0];
+    if ((first->add)(2) != 2 || counts[0].double_add(3) != 8) return 4;
+    Handler handler = (Handler){.run = c::callback, .Handler = 3};
+    if (handler.run(5) != 6 || handler.Handler != 3) return 5;
+    option<result<int>> value = nested();
+    if (!value.has || value.val.error || value.val.val != 7) return 6;
+    if (methods::optind != 1) return 7;
+    Box
+        <int> box = {3};
+    if (methods::twice(
+            box.value
+        ) != 6) return 8;
+    {
+        int Box = 2;
+        if ((Box < 5 > 1) != 0) return 9;
+    }
+    Box<Box<int>> pair = {{12}};
+    if (pair.value.value != 12) return 10;
+    option<methods::Counter> snapshot = methods::sample(13);
+    methods::Counter fallback = {0};
+    if (unwrap_or(snapshot, fallback).total != 13) return 11;
+    int shared_total = 7;
+    methods::shared_total += shared_total;
+    if (shared_total != 7 || methods::shared_total != 17) return 12;
+    if (methods::field(snapshot.val, tal) != 13 || methods::label(Counter)[0] != 'C') return 13;
+    if (methods::twice(methods::twice(2)) != 8) return 14;
+    return pick(0, 0) != 1;
+}

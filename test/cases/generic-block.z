@@ -1,0 +1,32 @@
+// @backends: llvm c native
+cdep "stdio.h";
+
+generic<T> {
+    struct Box {
+        T value;
+    };
+    T Box::get() { return self->value; }
+    void Box::set(T v) { self->value = v; }
+}
+
+generic<T: integer> {
+    T max(T a, T b) { return a > b ? a : b; }
+}
+
+generic<A, B> {
+    struct Pair { A first; B second; };
+    Pair make_pair(A a, B b) { Pair p; p.first = a; p.second = b; return p; }
+}
+
+int c::main() {
+    Box<int> b;
+    b.set(41);
+    c::printf("%d\n", b.get() + 1);
+    Box<char*> s;
+    s.set("hi");
+    c::printf("%s\n", s.get());
+    c::printf("%d %ld\n", max(3, 9), max<long>(5, 2));
+    Pair<int, char*> p = make_pair(7, "seven");
+    c::printf("%d %s\n", p.first, p.second);
+    return 0;
+}

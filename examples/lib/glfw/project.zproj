@@ -1,0 +1,13 @@
+[project]
+name = glfw
+target = lib
+output = glfw
+
+[build]
+src = src
+out = build
+
+[clib.glfw]
+git = https://github.com/glfw/glfw.git
+build = cmake
+link = -lGL -lpthread -lX11 -ldl

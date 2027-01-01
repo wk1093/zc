@@ -1,0 +1,10 @@
+ns m;
+import z::io as out;
+const int LIMIT = 8;
+const char *NAME = "m-module";
+struct Point { int x; int y; };
+int scale = 3;
+static int helper(int v) { return v + 1; }
+inline int sq(int x) { return x * x; }
+inline int Point::sum() { return helper(self->x + self->y) * scale; }
+inline void show(Point p) { out::printf("(%d, %d) limit %d\n", p.x, p.y, LIMIT); }

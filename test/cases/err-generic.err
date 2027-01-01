@@ -1,0 +1,3 @@
+error: the type `double` does not satisfy `T: integer`
+error: conflicting types for type parameter `T` of `max`
+error: the type `Pt` does not satisfy `T: Show`

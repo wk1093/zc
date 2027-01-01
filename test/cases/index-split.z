@@ -1,0 +1,48 @@
+// @cflags: -O2
+// Row-major indexes `i*n + j` inside loops: the row part is split off into a
+// per-row base pointer when value ranges show the 32-bit index cannot wrap.
+import z::io;
+
+static double ma[4096];
+static double mb[4096];
+static double mc[4096];
+static int grid[1200];
+static int wide[300];
+
+int c::main() {
+    int n = 64;
+    for (int i = 0; i < n * n; i++) {
+        ma[i] = (double)(i % 7) - 3.0;
+        mb[i] = (double)(i % 5) + 0.5;
+    }
+    for (int i = 0; i < n; i++) {
+        for (int k = 0; k < n; k++) {
+            double a = ma[i * n + k];
+            for (int j = 0; j < n; j++) mc[i * n + j] += a * mb[k * n + j];
+        }
+    }
+    double s = 0.0;
+    for (int i = 0; i < n * n; i++) s += mc[i] * (double)(i % 3 + 1);
+    io::println("mm {}", (long)s);
+
+    // a row offset and a negative column offset
+    for (int r = 0; r < 30; r++) {
+        for (int x = 1; x < 40; x++) grid[r * 40 + x - 1] = r * 100 + x;
+    }
+    long g = 0;
+    for (int i = 0; i < 1200; i++) g = g * 31 + grid[i];
+    io::println("grid {}", g);
+
+    // the index would wrap for large rows: the split must not change results
+    int big = 2147483000;
+    for (int r = 0; r < 3; r++) {
+        for (int x = 0; x < 100; x++) {
+            int idx = big + r * 300 + x;
+            wide[(idx - big) % 300] += x + r;
+        }
+    }
+    long w = 0;
+    for (int i = 0; i < 300; i++) w = w * 7 + wide[i];
+    io::println("wide {}", w);
+    return 0;
+}

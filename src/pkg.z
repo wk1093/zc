@@ -1,0 +1,2630 @@
+ns zc::pkg;
+
+// Packages: `[deps]` resolution, the package cache, zc.lock and the
+// `add` / `update` / `fetch` / `package` / `publish` commands.
+//
+// A dependency is a registry package (`name = ^1.2`), a local project
+// (`name = path:../x`), a git repository (`name = git:URL#rev`) or a local Rust
+// crate (`name = rust:../ffi`) or a crates.io crate (`name = cargo:ffi`). Each one
+// resolves to a directory that is built (or unpacked prebuilt) and then added
+// to the dependent project's lib_dirs, exactly like a hand-written lib_dirs
+// entry. See docs/registry.md.
+
+cdep "stdio.h";
+
+import z;
+import z::io;
+import z::vec;
+import z::fs;
+import z::string;
+import z::reflect;
+import z::serial;
+import z::json;
+import z::hash;
+import z::process;
+import zc::build as ::;
+import zc::compiler as ::;
+import zc::llvmobj;
+import zc::clib;
+
+using namespace z;
+using namespace zc;
+
+// Bumped when the sym file format or the Z calling convention changes;
+// prebuilt package targets built for another value are rebuilt from source.
+#define ZC_PKG_ABI 1
+
+#define DEP_REGISTRY 0
+#define DEP_PATH     1
+#define DEP_GIT      2
+#define DEP_RUST     3
+#define DEP_CARGO    4
+
+// ---- Small helpers ----
+
+static char *fmt_str(const char *fmt, ...args) {
+    return reflect::sformat(fmt, args);
+}
+
+static void sq_push(string::String *s, const char *arg) {
+    s->push_char('\'');
+    for (const char *p = arg; *p; p++) {
+        if (*p == '\'') s->push("'\\''");
+        else s->push_char(*p);
+    }
+    s->push_char('\'');
+}
+
+// Runs a shell command; `args` are single-quoted into each `{}` of `fmt`.
+static int sh(const char *fmt, ...args) {
+    string::String cmd = string::new();
+    size_t ai = 0;
+    for (const char *p = fmt; *p; p++) {
+        if (p[0] == '{' && p[1] == '}' && ai < args.count) {
+            const char **v = (const char **)args.items[ai++].data;
+            sq_push(&cmd, *v);
+            p++;
+        } else {
+            cmd.push_char(*p);
+        }
+    }
+    int rc = io::run(cmd.cstr());
+    cmd.free();
+    return rc;
+}
+
+// First line printed by a shell command (null on failure).
+static char *sh_line(const char *cmd) {
+    void *p = io::popen(cmd, "r");
+    if (!p) return null;
+    char buf[1024];
+    size_t n = io::readline(p, buf, sizeof(buf));
+    int rc = io::pclose(p);
+    if (n == 0 || rc != 0) return null;
+    size_t len = string::len(buf);
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) buf[--len] = '\0';
+    return string::dup(buf);
+}
+
+static char *trim_dup(const char *s, size_t n) {
+    while (n > 0 && (*s == ' ' || *s == '\t')) { s++; n--; }
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
+    if (n >= 2 && ((s[0] == '"' && s[n - 1] == '"') || (s[0] == '\'' && s[n - 1] == '\''))) { s++; n -= 2; }
+    char *out = (char *)z::malloc(n + 1);
+    string::copy_n(out, s, n);
+    out[n] = '\0';
+    return out;
+}
+
+static int starts(const char *s, const char *prefix) {
+    return string::ncmp(s, prefix, string::len(prefix)) == 0;
+}
+
+static char *join(const char *a, const char *b) {
+    return fmt_str("{}/{}", a, b);
+}
+
+static char *dir_of(const char *path) {
+    const char *slash = string::rchr(path, '/');
+    if (!slash) return string::dup(".");
+    return trim_dup(path, (size_t)(slash - path));
+}
+
+static char *abs_path(const char *base, const char *p) {
+    char *joined = p[0] == '/' ? string::dup(p) : join(base, p);
+    result<char *> c = fs::canonical(joined);
+    if (c.error) return joined;
+    z::free(joined);
+    return c.val;
+}
+
+static int read_text(const char *path, char **out) {
+    size_t len = 0;
+    result<char *> r = fs::read(path, &len);
+    if (r.error) return 0;
+    *out = r.val;
+    return 1;
+}
+
+static char *cache_root() {
+    const char *env = io::env("ZC_CACHE");
+    if (env && *env) return string::dup(env);
+    const char *xdg = io::env("XDG_CACHE_HOME");
+    if (xdg && *xdg) return fmt_str("{}/z", xdg);
+    const char *home = io::env("HOME");
+    return fmt_str("{}/.cache/z", home ? home : "/tmp");
+}
+
+static char *config_file() {
+    const char *env = io::env("ZC_CONFIG");
+    if (env && *env) return fmt_str("{}/registries", env);
+    const char *xdg = io::env("XDG_CONFIG_HOME");
+    if (xdg && *xdg) return fmt_str("{}/z/registries", xdg);
+    const char *home = io::env("HOME");
+    return fmt_str("{}/.config/z/registries", home ? home : "/tmp");
+}
+
+// ---- Versions and requirements ----
+
+struct Ver {
+    long major;
+    long minor;
+    long patch;
+    int parts;   // how many of major.minor.patch were written
+};
+
+static int ver_parse(const char *s, Ver *v) {
+    v->major = 0; v->minor = 0; v->patch = 0; v->parts = 0;
+    long *slots[3] = {&v->major, &v->minor, &v->patch};
+    const char *p = s;
+    while (*p == ' ') p++;
+    if (*p == 'v') p++;
+    while (v->parts < 3) {
+        if (*p < '0' || *p > '9') return 0;
+        long n = 0;
+        while (*p >= '0' && *p <= '9') n = n * 10 + (*p++ - '0');
+        *slots[v->parts++] = n;
+        if (*p != '.') break;
+        p++;
+    }
+    while (*p == ' ') p++;
+    return *p == '\0';
+}
+
+static int ver_cmp(const Ver *a, const Ver *b) {
+    if (a->major != b->major) return a->major < b->major ? -1 : 1;
+    if (a->minor != b->minor) return a->minor < b->minor ? -1 : 1;
+    if (a->patch != b->patch) return a->patch < b->patch ? -1 : 1;
+    return 0;
+}
+
+static int ver_str_cmp(const char *a, const char *b) {
+    Ver va, vb;
+    ver_parse(a, &va);
+    ver_parse(b, &vb);
+    return ver_cmp(&va, &vb);
+}
+
+// One constraint such as `^1.2`, `~1.2.3`, `=1.0`, `>=1.0`, `<2` or `*`.
+// The upper bound of `^`/`~`/`=` follows the written precision, as in Cargo.
+static int constraint_ok(const char *c, const Ver *v, int *valid) {
+    while (*c == ' ') c++;
+    *valid = 1;
+    if (!*c || string::cmp(c, "*") == 0) return 1;
+    char op[3] = "^";
+    if (c[0] == '>' || c[0] == '<') {
+        op[0] = c[0]; op[1] = c[1] == '=' ? '=' : '\0'; op[2] = '\0';
+        c += c[1] == '=' ? 2 : 1;
+    } else if (c[0] == '^' || c[0] == '~' || c[0] == '=') {
+        op[0] = c[0]; op[1] = '\0';
+        c++;
+    }
+    Ver r;
+    if (!ver_parse(c, &r)) { *valid = 0; return 0; }
+    int cmp = ver_cmp(v, &r);
+    if (op[0] == '>') return op[1] ? cmp >= 0 : cmp > 0;
+    if (op[0] == '<') return op[1] ? cmp <= 0 : cmp < 0;
+    if (cmp < 0) return 0;
+    Ver hi = r;
+    hi.patch = 0;
+    if (op[0] == '=') {
+        if (r.parts == 3) return cmp == 0;
+        if (r.parts == 2) hi.minor++;
+        else { hi.major++; hi.minor = 0; }
+    } else if (op[0] == '~') {
+        if (r.parts >= 2) hi.minor++;
+        else { hi.major++; hi.minor = 0; }
+    } else {
+        if (r.major > 0 || r.parts == 1) { hi.major++; hi.minor = 0; }
+        else if (r.minor > 0 || r.parts == 2) hi.minor++;
+        else return cmp == 0;
+    }
+    return ver_cmp(v, &hi) < 0;
+}
+
+// A requirement is a comma-separated list of constraints, all of which must hold.
+static int req_ok(const char *req, const char *version, int *valid) {
+    Ver v;
+    *valid = 1;
+    if (!ver_parse(version, &v)) return 0;
+    const char *p = req;
+    while (1) {
+        const char *comma = string::chr(p, ',');
+        size_t n = comma ? (size_t)(comma - p) : string::len(p);
+        char *one = trim_dup(p, n);
+        int ok1 = constraint_ok(one, &v, valid);
+        z::free(one);
+        if (!*valid || !ok1) return 0;
+        if (!comma) return 1;
+        p = comma + 1;
+    }
+    return 1;
+}
+
+// ---- Dependency specs ----
+
+struct DepSpec {
+    int kind;
+    char *req;        // registry: version requirement ("*" when none)
+    char *registry;   // registry name (null: inherit)
+    char *path;       // path: absolute directory
+    char *url;        // git: repository
+    char *rev;        // git: branch/tag/commit (null: default branch)
+    char *crate;      // cargo: crates.io package name
+};
+
+static void spec_free(DepSpec *s) {
+    if (s->req) z::free(s->req);
+    if (s->registry) z::free(s->registry);
+    if (s->path) z::free(s->path);
+    if (s->url) z::free(s->url);
+    if (s->rev) z::free(s->rev);
+    if (s->crate) z::free(s->crate);
+}
+
+static void set_git(DepSpec *s, const char *v) {
+    s->kind = DEP_GIT;
+    const char *hash = string::rchr(v, '#');
+    if (hash) {
+        s->url = trim_dup(v, (size_t)(hash - v));
+        s->rev = string::dup(hash + 1);
+    } else {
+        s->url = string::dup(v);
+    }
+}
+
+// Parses `1.2`, `path:DIR`, `git:URL#rev`, `rust:DIR`, `cargo:NAME` or an inline table
+// `{ version = "1.2", registry = "company" }` / `{ path = ".." }` /
+// `{ git = "URL", rev = "v1" }`. Relative paths are taken from `base`.
+static int spec_parse(const char *text, const char *base, DepSpec *s, char **error) {
+    s->kind = DEP_REGISTRY;
+    s->req = null; s->registry = null; s->path = null; s->url = null; s->rev = null; s->crate = null;
+    char *t = trim_dup(text, string::len(text));
+    if (t[0] == '{') {
+        size_t n = string::len(t);
+        if (n < 2 || t[n - 1] != '}') {
+            *error = fmt_str("unterminated inline table `{}`", text);
+            z::free(t);
+            return 0;
+        }
+        t[n - 1] = '\0';
+        const char *p = t + 1;
+        while (*p) {
+            const char *comma = string::chr(p, ',');
+            size_t len = comma ? (size_t)(comma - p) : string::len(p);
+            char *item = trim_dup(p, len);
+            char *eq = string::chr(item, '=');
+            if (eq) {
+                char *key = trim_dup(item, (size_t)(eq - item));
+                char *val = trim_dup(eq + 1, string::len(eq + 1));
+                if (string::cmp(key, "version") == 0) { s->req = val; val = null; }
+                else if (string::cmp(key, "registry") == 0) { s->registry = val; val = null; }
+                else if (string::cmp(key, "path") == 0) { s->kind = DEP_PATH; s->path = abs_path(base, val); }
+                else if (string::cmp(key, "git") == 0) { s->kind = DEP_GIT; s->url = val; val = null; }
+                else if (string::cmp(key, "rev") == 0 || string::cmp(key, "tag") == 0 || string::cmp(key, "branch") == 0) {
+                    s->rev = val; val = null;
+                } else {
+                    *error = fmt_str("unknown dependency key `{}` (expected version, registry, path, git or rev)", key);
+                    z::free(key); if (val) z::free(val); z::free(item); z::free(t);
+                    return 0;
+                }
+                z::free(key);
+                if (val) z::free(val);
+            } else if (*item) {
+                *error = fmt_str("expected `key = value` in `{}`", text);
+                z::free(item); z::free(t);
+                return 0;
+            }
+            z::free(item);
+            if (!comma) break;
+            p = comma + 1;
+        }
+    } else if (starts(t, "path:")) {
+        s->kind = DEP_PATH;
+        s->path = abs_path(base, t + 5);
+    } else if (starts(t, "rust:")) {
+        if (!t[5]) { z::free(t); *error = string::dup("rust: requires a crate directory"); return 0; }
+        s->kind = DEP_RUST;
+        s->path = abs_path(base, t + 5);
+    } else if (starts(t, "cargo:")) {
+        const char *name = t + 6;
+        size_t n = string::len(name);
+        size_t i = 0;
+        while (i < n && ((name[i] >= 'a' && name[i] <= 'z') || (name[i] >= 'A' && name[i] <= 'Z') ||
+                         (i && ((name[i] >= '0' && name[i] <= '9') || name[i] == '-' || name[i] == '_')))) i++;
+        if (!n || i != n || n > 64) {
+            z::free(t);
+            *error = string::dup("cargo: requires a crates.io package name (e.g. cargo:my-crate)");
+            return 0;
+        }
+        s->kind = DEP_CARGO;
+        s->crate = string::dup(name);
+    } else if (starts(t, "git:")) {
+        set_git(s, t + 4);
+    } else {
+        s->req = string::dup(t);
+    }
+    z::free(t);
+    if (s->kind == DEP_REGISTRY) {
+        if (!s->req || !*s->req) {
+            if (s->req) z::free(s->req);
+            s->req = string::dup("*");
+        }
+        int valid = 1;
+        req_ok(s->req, "0.0.0", &valid);
+        if (!valid) {
+            *error = fmt_str("invalid version requirement `{}` (expected e.g. 1.2, ^1.2, ~1.2.3, =1.0.0, >=1.0, <2)", s->req);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static char *spec_describe(const DepSpec *s) {
+    if (s->kind == DEP_PATH) return fmt_str("path:{}", s->path);
+    if (s->kind == DEP_RUST) return fmt_str("rust:{}", s->path);
+    if (s->kind == DEP_CARGO) return fmt_str("cargo:{}", s->crate);
+    if (s->kind == DEP_GIT) return s->rev ? fmt_str("git:{}#{}", s->url, s->rev) : fmt_str("git:{}", s->url);
+    if (s->registry && string::cmp(s->registry, "default") != 0) return fmt_str("{} (registry {})", s->req, s->registry);
+    return string::dup(s->req);
+}
+
+// ---- Registries ----
+
+// The location of a configured registry: $ZC_REGISTRY for `default`, else
+// `name = URL` under [registries] in ~/.config/z/registries.
+static char *registry_url(const char *name) {
+    if (string::cmp(name, "default") == 0) {
+        const char *env = io::env("ZC_REGISTRY");
+        if (env && *env) return string::dup(env);
+    }
+    char *path = config_file();
+    char *text = null;
+    char *found = null;
+    if (read_text(path, &text)) {
+        int in_section = 0;
+        const char *p = text;
+        while (*p) {
+            const char *nl = string::chr(p, '\n');
+            size_t n = nl ? (size_t)(nl - p) : string::len(p);
+            char *line = trim_dup(p, n);
+            if (line[0] == '[') {
+                in_section = starts(line, "[registries]");
+            } else if (in_section && line[0] != '#' && line[0] != ';') {
+                char *eq = string::chr(line, '=');
+                if (eq) {
+                    char *key = trim_dup(line, (size_t)(eq - line));
+                    if (string::cmp(key, name) == 0 && !found) found = trim_dup(eq + 1, string::len(eq + 1));
+                    z::free(key);
+                }
+            }
+            z::free(line);
+            if (!nl) break;
+            p = nl + 1;
+        }
+        z::free(text);
+    }
+    z::free(path);
+    return found;
+}
+
+static int is_remote(const char *url) {
+    return starts(url, "http://") || starts(url, "https://");
+}
+
+static const char *local_root(const char *url) {
+    return starts(url, "file://") ? url + 7 : url;
+}
+
+// Copies or downloads `url/rel` to `dest`.
+static int registry_get(const char *url, const char *rel, const char *dest) {
+    char *dir = dir_of(dest);
+    fs::mkdir_all(dir);
+    z::free(dir);
+    if (is_remote(url)) {
+        char *full = fmt_str("{}/{}", url, rel);
+        int rc = sh("curl -fsSL {} -o {}", full, dest);
+        z::free(full);
+        return rc == 0;
+    }
+    char *src = join(local_root(url), rel);
+    result<size_t> r = fs::copy(src, dest);
+    z::free(src);
+    return !r.error;
+}
+
+struct Index {
+    char *registry;
+    char *name;
+    serial::Node *root;   // null: no such package
+};
+
+struct GitReg {
+    char *registry;
+    char *url;            // stripped of leading `git+` and trailing `#ref`
+    char *rev;            // optional ref from `#ref`
+    char *dir;            // local clone in $ZC_CACHE/registry/
+};
+
+struct Ctx {
+    const ProjectConfig *root;
+    char *cache;
+    char *triple;
+    char *lock_path;
+    vec::Vec<Index> indexes;
+    vec::Vec<GitReg> git_regs;
+    vec::Vec<char *> locked;     // name, version, source, checksum (4 per package)
+    vec::Vec<char *> unlock;     // names `zc update` re-resolves (empty + update_all: all)
+    int update_all;
+    int quiet;
+};
+
+static int is_git_registry_url(const char *url) {
+    if (!url || !*url) return 0;
+    if (starts(url, "git+")) return 1;
+    char *clean = string::dup(url);
+    char *hashp = string::chr(clean, '#');
+    if (hashp) *hashp = '\0';
+    size_t n = string::len(clean);
+    int ends_git = n >= 4 && string::cmp(clean + n - 4, ".git") == 0;
+    int local_git = 0;
+    if (!is_remote(clean) && !starts(clean, "ssh://") && !starts(clean, "git@")) {
+        char *gd = join(local_root(clean), ".git");
+        local_git = fs::is_dir(gd) || fs::is_file(gd);
+        z::free(gd);
+    }
+    z::free(clean);
+    return ends_git || local_git;
+}
+
+static char *git_checkout_dir(Ctx *x, const char *name, const char *url, const char *want_rev,
+                              int allow_fetch, char **out_commit, char **out_err) {
+    char *key = hash::sha256_hex(url, string::len(url));
+    key[16] = '\0';
+    char *dir = fmt_str("{}/git/{}-{}", x->cache, name, key);
+    z::free(key);
+    char *gitdir = join(dir, ".git");
+    if (!fs::is_dir(gitdir)) {
+        char *parent = dir_of(dir);
+        fs::mkdir_all(parent);
+        z::free(parent);
+        if (!x->quiet) io::printf("    Cloning %s\n", url);
+        if (sh("git clone --quiet {} {}", url, dir) != 0) {
+            *out_err = fmt_str("git clone of {} failed", url);
+            z::free(gitdir); z::free(dir);
+            return null;
+        }
+    }
+    z::free(gitdir);
+    int have = 0;
+    if (want_rev && *want_rev) {
+        char *probe = fmt_str("{}^{{commit}}", want_rev);
+        have = sh("git -C {} cat-file -e {} 2>/dev/null", dir, probe) == 0;
+        z::free(probe);
+    }
+    if (!have && allow_fetch) {
+        sh("git -C {} fetch --quiet --tags origin 2>/dev/null", dir);
+        if (want_rev && *want_rev) {
+            char *probe = fmt_str("{}^{{commit}}", want_rev);
+            if (sh("git -C {} cat-file -e {} 2>/dev/null", dir, probe) != 0) {
+                sh("git -C {} fetch --quiet origin {} 2>/dev/null", dir, want_rev);
+            }
+            z::free(probe);
+        }
+    }
+    char *target = null;
+    if (want_rev && *want_rev) {
+        char *remote = fmt_str("origin/{}", want_rev);
+        char *probe = fmt_str("{}^{{commit}}", remote);
+        if (sh("git -C {} rev-parse --verify --quiet {} >/dev/null", dir, probe) == 0) target = remote;
+        else { z::free(remote); target = string::dup(want_rev); }
+        z::free(probe);
+    } else {
+        target = string::dup("origin/HEAD");
+    }
+    if (sh("git -C {} checkout --quiet --detach {} 2>/dev/null", dir, target) != 0) {
+        *out_err = fmt_str("{} has no revision `{}`", url, target);
+        z::free(target); z::free(dir);
+        return null;
+    }
+    z::free(target);
+    string::String cmd = string::new();
+    cmd.push("git -C ");
+    sq_push(&cmd, dir);
+    cmd.push(" rev-parse HEAD");
+    char *commit = sh_line(cmd.cstr());
+    cmd.free();
+    if (!commit) {
+        *out_err = fmt_str("git rev-parse failed in {}", dir);
+        z::free(dir);
+        return null;
+    }
+    *out_commit = commit;
+    return dir;
+}
+
+static result<GitReg *> git_registry_sync(Ctx *x, const char *registry, const char *raw_url) {
+    for (size_t i = 0; i < x->git_regs.length; i++) {
+        if (string::cmp(x->git_regs.data[i].registry, registry) == 0) return ok(&x->git_regs.data[i]);
+    }
+    const char *u = starts(raw_url, "git+") ? raw_url + 4 : raw_url;
+    char *url = string::dup(u);
+    char *rev = null;
+    char *hashp = string::chr(url, '#');
+    if (hashp) {
+        *hashp = '\0';
+        if (hashp[1]) rev = string::dup(hashp + 1);
+    }
+    char *key = hash::sha256_hex(url, string::len(url));
+    key[16] = '\0';
+    char *dir = fmt_str("{}/registry/{}-{}", x->cache, registry, key);
+    z::free(key);
+    char *gitdir = join(dir, ".git");
+    if (!fs::is_dir(gitdir)) {
+        char *parent = dir_of(dir);
+        fs::mkdir_all(parent);
+        z::free(parent);
+        if (!x->quiet) io::printf("    Cloning registry %s\n", registry);
+        if (sh("git clone --quiet {} {}", url, dir) != 0) {
+            char *msg = fmt_str("could not clone registry `{}` from {}", registry, url);
+            z::free(gitdir); z::free(dir); z::free(url); if (rev) z::free(rev);
+            return err(msg);
+        }
+    } else {
+        // Best-effort refresh; keep cached index if offline.
+        sh("git -C {} fetch --quiet --tags origin 2>/dev/null", dir);
+    }
+    z::free(gitdir);
+    char *target = null;
+    if (rev) {
+        char *remote = fmt_str("origin/{}", rev);
+        char *probe = fmt_str("{}^{{commit}}", remote);
+        if (sh("git -C {} rev-parse --verify --quiet {} >/dev/null", dir, probe) == 0) target = remote;
+        else { z::free(remote); target = string::dup(rev); }
+        z::free(probe);
+    } else {
+        target = string::dup("origin/HEAD");
+    }
+    sh("git -C {} checkout --quiet --detach {} 2>/dev/null", dir, target);
+    z::free(target);
+
+    GitReg gr;
+    gr.registry = string::dup(registry);
+    gr.url = url;
+    gr.rev = rev;
+    gr.dir = dir;
+    x->git_regs.push(gr);
+    return ok(&x->git_regs.data[x->git_regs.length - 1]);
+}
+
+static result<serial::Node *> index_load(Ctx *x, const char *registry, const char *name) {
+    for (size_t i = 0; i < x->indexes.length; i++) {
+        Index *ix = &x->indexes.data[i];
+        if (string::cmp(ix->registry, registry) == 0 && string::cmp(ix->name, name) == 0) return ok(ix->root);
+    }
+    char *url = registry_url(registry);
+    if (!url) {
+        char *cfgf = config_file();
+        char *msg = string::cmp(registry, "default") == 0
+            ? fmt_str("no default registry configured (set $ZC_REGISTRY or `default = URL` under [registries] in {})", cfgf)
+            : fmt_str("registry `{}` is not configured (add `{} = URL` under [registries] in {})", registry, registry, cfgf);
+        z::free(cfgf);
+        return err(msg);
+    }
+    char *rel = fmt_str("index/{}.json", name);
+    char *dest = fmt_str("{}/index/{}/{}.json", x->cache, registry, name);
+    serial::Node *root = null;
+    int got = 0;
+    if (is_git_registry_url(url)) {
+        result<GitReg *> gr = git_registry_sync(x, registry, url);
+        if (gr.error) { z::free(rel); z::free(dest); z::free(url); return err(gr.errmsg); }
+        char *dir = dir_of(dest);
+        fs::mkdir_all(dir);
+        z::free(dir);
+        char *src = join(gr.val->dir, rel);
+        got = !fs::copy(src, dest).error;
+        z::free(src);
+    } else {
+        got = registry_get(url, rel, dest);
+    }
+    if (got) {
+        char *text = null;
+        if (read_text(dest, &text)) {
+            root = json::parse(text);
+            z::free(text);
+            if (!root) {
+                char *msg = fmt_str("{}: invalid index: {}", dest, serial::last_error());
+                z::free(rel); z::free(dest); z::free(url);
+                return err(msg);
+            }
+        }
+    }
+    z::free(rel); z::free(dest); z::free(url);
+    Index ix;
+    ix.registry = string::dup(registry);
+    ix.name = string::dup(name);
+    ix.root = root;
+    x->indexes.push(ix);
+    return ok(root);
+}
+
+static serial::Node *index_version(serial::Node *root, const char *version) {
+    serial::Node *vs = root ? root->get("versions") : null;
+    for (size_t i = 0; vs && i < vs->count; i++) {
+        serial::Node *e = vs->at(i);
+        serial::Node *v = e->get("version");
+        if (v && v->as_str() && string::cmp(v->as_str(), version) == 0) return e;
+    }
+    return null;
+}
+
+// ---- The lock file ----
+
+static const char *lock_get(Ctx *x, const char *name, int field) {
+    for (size_t i = 0; i + 3 < x->locked.length; i += 4) {
+        if (string::cmp(x->locked.data[i], name) == 0) return x->locked.data[i + field];
+    }
+    return null;
+}
+
+static int lock_usable(Ctx *x, const char *name) {
+    if (x->update_all) return 0;
+    for (size_t i = 0; i < x->unlock.length; i++) {
+        if (string::cmp(x->unlock.data[i], name) == 0) return 0;
+    }
+    return 1;
+}
+
+static void lock_read(Ctx *x) {
+    char *text = null;
+    if (!read_text(x->lock_path, &text)) return;
+    char *fields[4] = {null, null, null, null};
+    const char *keys[4] = {"name", "version", "source", "checksum"};
+    int in_package = 0;
+    const char *p = text;
+    while (1) {
+        const char *nl = string::chr(p, '\n');
+        size_t n = nl ? (size_t)(nl - p) : string::len(p);
+        char *line = trim_dup(p, n);
+        int header = string::ncmp(line, "[[", 2) == 0;
+        int flush = !nl || header;
+        char *eq = string::chr(line, '=');
+        if (eq && line[0] != '#' && in_package) {
+            char *key = trim_dup(line, (size_t)(eq - line));
+            for (int k = 0; k < 4; k++) {
+                if (string::cmp(key, keys[k]) == 0) {
+                    if (fields[k]) z::free(fields[k]);
+                    fields[k] = trim_dup(eq + 1, string::len(eq + 1));
+                }
+            }
+            z::free(key);
+        }
+        if (flush && fields[0] && fields[1]) {
+            for (int k = 0; k < 4; k++) {
+                x->locked.push(fields[k] ? fields[k] : string::dup(""));
+                fields[k] = null;
+            }
+        }
+        if (header) {
+            for (int k = 0; k < 4; k++) { if (fields[k]) z::free(fields[k]); fields[k] = null; }
+            in_package = string::cmp(line, "[[package]]") == 0;
+        }
+        z::free(line);
+        if (!nl) break;
+        p = nl + 1;
+    }
+    for (int k = 0; k < 4; k++) if (fields[k]) z::free(fields[k]);
+    z::free(text);
+}
+
+// ---- Resolution ----
+
+struct Pkg {
+    char *name;
+    char *version;
+    int kind;
+    char *registry;
+    char *source;     // lock-file source: registry+NAME, path+DIR, git+URL#COMMIT, rust+DIR, cargo+NAME
+    char *checksum;   // registry packages: sha256 of the .zpkg
+    char *src_dir;    // path/git: the project directory
+    char *chain;      // "app -> a 1.0.0 -> NAME VERSION": how it was reached
+    vec::Vec<char *> dep_names;
+    vec::Vec<char *> dep_specs;
+    char *dep_base;   // directory relative dependency paths start from
+    char *lib_dir;    // filled in by the build step
+    vec::Vec<char *> cdeps;   // system libraries consumers must link (-lNAME)
+    vec::Vec<char *> declared_generics; // path/git: the project's [rust.ALIAS] entries
+    char *generics;   // rust/cargo: `ITEM = TYPES` lines from the declaring project
+    int built;
+};
+
+struct Req {
+    char *name;
+    DepSpec spec;
+    char *from;       // chain of the requiring package
+    const vec::Vec<char *> *generics; // the requiring project's [rust.ALIAS] entries
+};
+
+static void pkg_free(Pkg *p) {
+    z::free(p->name); z::free(p->version);
+    if (p->registry) z::free(p->registry);
+    if (p->source) z::free(p->source);
+    if (p->checksum) z::free(p->checksum);
+    if (p->src_dir) z::free(p->src_dir);
+    if (p->chain) z::free(p->chain);
+    if (p->dep_base) z::free(p->dep_base);
+    if (p->lib_dir) z::free(p->lib_dir);
+    for (size_t i = 0; i < p->dep_names.length; i++) { z::free(p->dep_names.data[i]); z::free(p->dep_specs.data[i]); }
+    for (size_t i = 0; i < p->declared_generics.length; i++) z::free(p->declared_generics.data[i]);
+    p->declared_generics.free();
+    if (p->generics) z::free(p->generics);
+    p->dep_names.free();
+    p->dep_specs.free();
+    for (size_t i = 0; i < p->cdeps.length; i++) z::free(p->cdeps.data[i]);
+    p->cdeps.free();
+    z::free(p);
+}
+
+static Pkg *pkg_new(const char *name, const char *version) {
+    Pkg *p = (Pkg *)z::calloc(1, sizeof(Pkg));
+    p->name = string::dup(name);
+    p->version = string::dup(version);
+    p->dep_names = vec::Vec<char *>::new();
+    p->dep_specs = vec::Vec<char *>::new();
+    p->cdeps = vec::Vec<char *>::new();
+    p->declared_generics = vec::Vec<char *>::new();
+    return p;
+}
+
+static result<ProjectConfig *> load_dir_project(const char *dir, const char *triple_override) {
+    char *path = join(dir, "project.zproj");
+    if (!fs::is_file(path)) {
+        char *msg = fmt_str("{} has no project.zproj", dir);
+        z::free(path);
+        return err(msg);
+    }
+    result<ProjectConfig *> r = load_project(path, triple_override);
+    z::free(path);
+    return r;
+}
+
+static void pkg_take_cfg_deps(Pkg *p, const ProjectConfig *cfg) {
+    for (size_t i = 0; i < cfg->num_pkg_deps; i++) {
+        p->dep_names.push(string::dup(cfg->dep_names[i]));
+        p->dep_specs.push(string::dup(cfg->dep_specs[i]));
+    }
+    p->dep_base = string::dup(cfg->base_dir);
+    for (size_t i = 0; i < cfg->rust_generics.length; i++) p->declared_generics.push(string::dup(cfg->rust_generics.data[i]));
+}
+
+// A local project dependency.
+static result<Pkg *> pick_path(const char *name, const DepSpec *s) {
+    result<ProjectConfig *> r = load_dir_project(s->path, null);
+    if (r.error) return err(fmt_str("dependency `{}`: {}", name, r.errmsg));
+    ProjectConfig *cfg = r.val;
+    if (string::cmp(cfg->name, name) != 0) {
+        char *msg = fmt_str("dependency `{}` points at {}, which is project `{}`", name, s->path, cfg->name);
+        project_config_free(cfg);
+        return err(msg);
+    }
+    Pkg *p = pkg_new(name, cfg->version ? cfg->version : "0.0.0");
+    p->kind = DEP_PATH;
+    p->src_dir = string::dup(s->path);
+    p->source = fmt_str("path+{}", s->path);
+    pkg_take_cfg_deps(p, cfg);
+    project_config_free(cfg);
+    return ok(p);
+}
+
+static const char *json_str(serial::Node *node, const char *key) {
+    serial::Node *field = node ? node->get(key) : null;
+    const char *value = field ? field->as_str() : null;
+    return value ? value : "";
+}
+
+static int rust_name_char(char ch, int digit) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' ||
+        (digit && ch >= '0' && ch <= '9');
+}
+
+static int rust_alias_valid(const char *name) {
+    for (size_t i = 0; !i || name[i]; i++) {
+        if (!rust_name_char(name[i], i != 0)) return 0;
+    }
+    return 1;
+}
+
+// The crate's library target (its `[lib]`), or null for binary-only packages.
+static serial::Node *rust_lib_target(serial::Node *pkg) {
+    serial::Node *targets = pkg->get("targets");
+    for (size_t j = 0; targets && j < targets->count; j++) {
+        serial::Node *kinds = targets->at(j)->get("kind");
+        for (size_t k = 0; kinds && k < kinds->count; k++) {
+            const char *kind = kinds->at(k)->as_str();
+            if (string::cmp(kind, "lib") == 0 || string::cmp(kind, "rlib") == 0 || string::cmp(kind, "staticlib") == 0 ||
+                string::cmp(kind, "cdylib") == 0 || string::cmp(kind, "dylib") == 0) {
+                return targets->at(j);
+            }
+        }
+    }
+    return null;
+}
+
+static int rust_has_staticlib(serial::Node *p) {
+    serial::Node *targets = p->get("targets");
+    for (size_t j = 0; targets && j < targets->count; j++) {
+        serial::Node *types = targets->at(j)->get("crate_types");
+        for (size_t k = 0; types && k < types->count; k++) {
+            if (string::cmp(types->at(k)->as_str(), "staticlib") == 0) return 1;
+        }
+    }
+    return 0;
+}
+
+static result<Pkg *> pick_rust(const char *name, const DepSpec *s) {
+    if (!rust_alias_valid(name)) return err(fmt_str("Rust dependency `{}` needs a Z identifier as its name", name));
+    char *manifest = join(s->path, "Cargo.toml");
+    defer z::free(manifest);
+    if (!fs::is_file(manifest)) return err(fmt_str("Rust dependency `{}`: no Cargo.toml in {}", name, s->path));
+    process::Command cmd = process::Command::new("cargo");
+    defer cmd.free();
+    cmd.current_dir(s->path);
+    cmd.args("metadata", "--no-deps", "--format-version", "1", "--manifest-path", manifest);
+    result<process::Output> r = cmd.output();
+    if (r.error) return err(fmt_str("Rust dependency `{}`: cannot run cargo metadata: {}", name, r.errmsg));
+    defer r.val.free();
+    if (!r.val.success()) return err(fmt_str("Rust dependency `{}`: cargo metadata failed:\n{}", name, r.val.errs.cstr()));
+    serial::Node *meta = json::parse(r.val.out.cstr());
+    if (!meta) return err(fmt_str("Rust dependency `{}`: invalid cargo metadata", name));
+    defer meta->free();
+    serial::Node *packages = meta->get("packages");
+    for (size_t i = 0; packages && i < packages->count; i++) {
+        serial::Node *p = packages->at(i);
+        if (string::cmp(json_str(p, "manifest_path"), manifest) != 0) continue;
+        if (rust_lib_target(p)) {
+            Pkg *pkg = pkg_new(name, json_str(p, "version"));
+            pkg->kind = DEP_RUST;
+            pkg->src_dir = string::dup(s->path);
+            pkg->source = fmt_str("rust+{}", s->path);
+            return ok(pkg);
+        }
+        return err(fmt_str("Rust dependency `{}`: {} has no library target", name, s->path));
+    }
+    return err(fmt_str("Rust dependency `{}`: {} must point to a crate, not a virtual workspace", name, s->path));
+}
+
+static result<process::Output> cargo_metadata(const char *cwd, const char *manifest, int offline) {
+    process::Command cmd = process::Command::new("cargo");
+    defer cmd.free();
+    cmd.current_dir(cwd);
+    cmd.args("metadata", "--format-version", "1", "--manifest-path", manifest);
+    if (offline) cmd.arg("--offline");
+    return cmd.output();
+}
+
+static result<Pkg *> pick_cargo(Ctx *x, const char *name, const DepSpec *s, const Pkg *previous) {
+    if (!rust_alias_valid(name)) return err(fmt_str("Cargo dependency `{}` needs a Z identifier as its name", name));
+    char *source = fmt_str("cargo+{}", s->crate);
+    defer z::free(source);
+    if (previous && string::cmp(previous->source, source) == 0) {
+        Pkg *p = pkg_new(name, previous->version);
+        p->kind = DEP_CARGO;
+        p->source = string::dup(source);
+        p->src_dir = string::dup(previous->src_dir);
+        return ok(p);
+    }
+    const char *locked_src = lock_get(x, name, 2);
+    const char *version = locked_src && string::cmp(locked_src, source) == 0 && lock_usable(x, name)
+        ? lock_get(x, name, 1) : null;
+    if (version) {
+        for (const char *v = version; *v; v++) {
+            if (!rust_name_char(*v, 1) && *v != '.' && *v != '-' && *v != '+') {
+                return err(fmt_str("Cargo dependency `{}` has an invalid version in zc.lock", name));
+            }
+        }
+    }
+
+    // Let Cargo resolve and download the crate, honoring the project's Cargo config.
+    result<char *> dir = fs::temp_dir("zc-cargo");
+    if (dir.error) return err(fmt_str("cannot create resolver directory for Cargo dependency `{}`: {}", name, dir.errmsg));
+    defer { fs::remove_all(dir.val); z::free(dir.val); }
+    char *manifest = join(dir.val, "Cargo.toml");
+    defer z::free(manifest);
+    char *lib = join(dir.val, "lib.rs");
+    defer z::free(lib);
+    char *text = fmt_str("[package]\nname = \"zc-cargo-resolver\"\nversion = \"0.0.0\"\nedition = \"2021\"\n"
+                         "[workspace]\n[lib]\npath = \"lib.rs\"\n[dependencies]\n"
+                         "zc_input = { package = \"{}\", version = \"{}{}\" }\n",
+                         s->crate, version ? "=" : "", version ? version : "*");
+    defer z::free(text);
+    if (fs::write(manifest, text).error || fs::write(lib, "").error) {
+        return err(fmt_str("cannot write resolver project for Cargo dependency `{}`", name));
+    }
+    result<process::Output> r = cargo_metadata(x->root->base_dir, manifest, version != null);
+    if (version && !r.error && !r.val.success()) {
+        // A checkout with a committed zc.lock may not have the crate cached yet.
+        r.val.free();
+        r = cargo_metadata(x->root->base_dir, manifest, 0);
+    }
+    if (r.error) return err(fmt_str("Cargo dependency `{}`: cannot run cargo metadata: {}", name, r.errmsg));
+    defer r.val.free();
+    if (!r.val.success()) return err(fmt_str("Cargo dependency `{}`: cargo metadata failed:\n{}", name, r.val.errs.cstr()));
+    serial::Node *meta = json::parse(r.val.out.cstr());
+    if (!meta) return err(fmt_str("Cargo dependency `{}`: invalid cargo metadata", name));
+    defer meta->free();
+    serial::Node *resolve = meta->get("resolve");
+    serial::Node *nodes = resolve ? resolve->get("nodes") : null;
+    const char *root = json_str(resolve, "root");
+    const char *id = "";
+    for (size_t i = 0; *root && nodes && i < nodes->count; i++) {
+        serial::Node *node = nodes->at(i);
+        if (string::cmp(json_str(node, "id"), root) != 0) continue;
+        serial::Node *deps = node->get("dependencies");
+        if (deps && deps->count == 1) id = deps->at(0)->as_str();
+        break;
+    }
+    serial::Node *packages = meta->get("packages");
+    for (size_t i = 0; id && *id && packages && i < packages->count; i++) {
+        serial::Node *p = packages->at(i);
+        if (string::cmp(json_str(p, "id"), id) != 0) continue;
+        if (!rust_lib_target(p)) return err(fmt_str("Cargo dependency `{}`: crate `{}` has no library target", name, s->crate));
+        const char *crate_manifest = json_str(p, "manifest_path");
+        if (!*crate_manifest || !*json_str(p, "version")) break;
+        Pkg *pkg = pkg_new(name, json_str(p, "version"));
+        pkg->kind = DEP_CARGO;
+        pkg->src_dir = dir_of(crate_manifest);
+        pkg->source = string::dup(source);
+        return ok(pkg);
+    }
+    return err(fmt_str("Cargo dependency `{}`: Cargo did not report the resolved package `{}`", name, s->crate));
+}
+
+// A git dependency: cloned once into the cache, then checked out at the
+// locked commit (or `rev`, or the default branch when updating).
+static result<Pkg *> pick_git(Ctx *x, const char *name, const DepSpec *s) {
+    char *key = hash::sha256_hex(s->url, string::len(s->url));
+    key[16] = '\0';
+    char *dir = fmt_str("{}/git/{}-{}", x->cache, name, key);
+    z::free(key);
+    char *gitdir = join(dir, ".git");
+    if (!fs::is_dir(gitdir)) {
+        char *parent = dir_of(dir);
+        fs::mkdir_all(parent);
+        z::free(parent);
+        if (!x->quiet) io::printf("    Cloning %s\n", s->url);
+        if (sh("git clone --quiet {} {}", s->url, dir) != 0) {
+            z::free(gitdir); z::free(dir);
+            return err(fmt_str("dependency `{}`: git clone of {} failed", name, s->url));
+        }
+    }
+    z::free(gitdir);
+    const char *locked_src = lock_get(x, name, 2);
+    char *want = null;
+    if (locked_src && lock_usable(x, name) && starts(locked_src, "git+")) {
+        char *prefix = fmt_str("git+{}#", s->url);
+        if (starts(locked_src, prefix)) want = string::dup(locked_src + string::len(prefix));
+        z::free(prefix);
+    }
+    int have = 0;
+    if (want) {
+        char *probe = fmt_str("{}^{{commit}}", want);
+        have = sh("git -C {} cat-file -e {} 2>/dev/null", dir, probe) == 0;
+        z::free(probe);
+    }
+    if (!have) {
+        sh("git -C {} fetch --quiet --tags origin 2>/dev/null", dir);
+        if (!want) {
+            if (s->rev) {
+                char *remote = fmt_str("origin/{}", s->rev);
+                char *probe = fmt_str("{}^{{commit}}", remote);
+                want = sh("git -C {} rev-parse --verify --quiet {} >/dev/null", dir, probe) == 0 ? remote : string::dup(s->rev);
+                if (want != remote) z::free(remote);
+                z::free(probe);
+            } else {
+                want = string::dup("origin/HEAD");
+            }
+        }
+    }
+    if (sh("git -C {} checkout --quiet --detach {} 2>/dev/null", dir, want) != 0) {
+        char *msg = fmt_str("dependency `{}`: {} has no revision `{}`", name, s->url, want);
+        z::free(want); z::free(dir);
+        return err(msg);
+    }
+    z::free(want);
+    string::String cmd = string::new();
+    cmd.push("git -C ");
+    sq_push(&cmd, dir);
+    cmd.push(" rev-parse HEAD");
+    char *commit = sh_line(cmd.cstr());
+    cmd.free();
+    if (!commit) { z::free(dir); return err(fmt_str("dependency `{}`: git rev-parse failed", name)); }
+    DepSpec local;
+    local.kind = DEP_PATH;
+    local.path = dir;
+    result<Pkg *> r = pick_path(name, &local);
+    if (!r.error) {
+        r.val->kind = DEP_GIT;
+        z::free(r.val->source);
+        r.val->source = fmt_str("git+{}#{}", s->url, commit);
+    }
+    z::free(commit);
+    z::free(dir);
+    return r;
+}
+
+static char *available_versions(serial::Node *root) {
+    string::String s = string::new();
+    serial::Node *vs = root ? root->get("versions") : null;
+    for (size_t i = 0; vs && i < vs->count; i++) {
+        serial::Node *v = vs->at(i)->get("version");
+        if (!v || !v->as_str()) continue;
+        if (s.length()) s.push(", ");
+        s.push(v->as_str());
+    }
+    if (!s.length()) s.push("none");
+    return s.take();
+}
+
+static char *conflict_message(const char *name, vec::Vec<Req *> *reqs, const char *tail) {
+    string::String m = string::new();
+    m.pushf("no version of `{}` satisfies every requirement:", name);
+    for (size_t i = 0; i < reqs->length; i++) {
+        Req *r = reqs->data[i];
+        char *d = spec_describe(&r->spec);
+        m.pushf("\n    {} requires {} {}", r->from, name, d);
+        z::free(d);
+    }
+    if (tail) { m.push("\n    "); m.push(tail); }
+    return m.take();
+}
+
+// Picks the package for `name` given every requirement on it.
+static result<Pkg *> pick(Ctx *x, const char *name, vec::Vec<Req *> *reqs, const Pkg *previous) {
+    Req *fixed = null;
+    for (size_t i = 0; i < reqs->length; i++) {
+        Req *r = reqs->data[i];
+        if (r->spec.kind == DEP_REGISTRY) continue;
+        if (fixed) {
+            int same = fixed->spec.kind == r->spec.kind &&
+                (r->spec.kind == DEP_PATH || r->spec.kind == DEP_RUST ? string::cmp(fixed->spec.path, r->spec.path) == 0
+                    : r->spec.kind == DEP_CARGO ? string::cmp(fixed->spec.crate, r->spec.crate) == 0
+                    : string::cmp(fixed->spec.url, r->spec.url) == 0 &&
+                      string::cmp(fixed->spec.rev ? fixed->spec.rev : "", r->spec.rev ? r->spec.rev : "") == 0);
+            if (!same) return err(conflict_message(name, reqs, "(different sources for the same package)"));
+        } else {
+            fixed = r;
+        }
+    }
+    if (fixed) {
+        result<Pkg *> pr = fixed->spec.kind == DEP_PATH ? pick_path(name, &fixed->spec)
+            : fixed->spec.kind == DEP_RUST ? pick_rust(name, &fixed->spec)
+            : fixed->spec.kind == DEP_CARGO ? pick_cargo(x, name, &fixed->spec, previous) : pick_git(x, name, &fixed->spec);
+        if (pr.error) return pr;
+        if ((fixed->spec.kind == DEP_RUST || fixed->spec.kind == DEP_CARGO) && fixed->generics) {
+            // `[rust.NAME]` entries of the declaring project, as `ITEM = TYPES` lines.
+            string::String g = string::new();
+            size_t n = string::len(name);
+            for (size_t i = 0; i < fixed->generics->length; i++) {
+                const char *e = fixed->generics->data[i];
+                if (string::ncmp(e, name, n) == 0 && e[n] == '\n') { g.push(e + n + 1); g.push("\n"); }
+            }
+            pr.val->generics = g.take();
+        }
+        for (size_t i = 0; i < reqs->length; i++) {
+            Req *r = reqs->data[i];
+            if (r->spec.kind != DEP_REGISTRY) continue;
+            int valid = 1;
+            if (!req_ok(r->spec.req, pr.val->version, &valid)) {
+                char *tail = fmt_str("({} is version {})", pr.val->source, pr.val->version);
+                char *msg = conflict_message(name, reqs, tail);
+                z::free(tail);
+                pkg_free(pr.val);
+                return err(msg);
+            }
+        }
+        return pr;
+    }
+
+    const char *registry = null;
+    for (size_t i = 0; i < reqs->length; i++) {
+        const char *rg = reqs->data[i]->spec.registry ? reqs->data[i]->spec.registry : "default";
+        if (!registry) registry = rg;
+        else if (string::cmp(registry, rg) != 0) return err(conflict_message(name, reqs, "(different registries for the same package)"));
+    }
+    result<serial::Node *> ir = index_load(x, registry, name);
+    if (ir.error) return err(ir.errmsg);
+    serial::Node *root = ir.val;
+    if (!root) {
+        Req *first = reqs->data[0];
+        return err(fmt_str("package `{}` (required by {}) was not found in registry `{}`", name, first->from, registry));
+    }
+    serial::Node *vs = root->get("versions");
+    const char *best = null;
+    const char *locked = lock_usable(x, name) ? lock_get(x, name, 1) : null;
+    const char *locked_src = lock_get(x, name, 2);
+    char *want_src = fmt_str("registry+{}", registry);
+    char *want_intree = fmt_str("registry+{}+in-tree#", registry);
+    if (locked_src && string::cmp(locked_src, want_src) != 0 && !starts(locked_src, want_intree) && !starts(locked_src, "git+")) {
+        locked = null;
+    }
+    int locked_ok = 0;
+    for (size_t i = 0; vs && i < vs->count; i++) {
+        serial::Node *e = vs->at(i);
+        serial::Node *vn = e->get("version");
+        if (!vn || !vn->as_str()) continue;
+        const char *ver = vn->as_str();
+        int all = 1;
+        for (size_t k = 0; k < reqs->length && all; k++) {
+            int valid = 1;
+            all = req_ok(reqs->data[k]->spec.req, ver, &valid);
+        }
+        if (!all) continue;
+        if (locked && string::cmp(locked, ver) == 0) locked_ok = 1;
+        serial::Node *yanked = e->get("yanked");
+        if (yanked && yanked->as_bool()) continue;
+        if (!best || ver_str_cmp(ver, best) > 0) best = ver;
+    }
+    if (locked_ok) best = locked;
+    if (!best) {
+        char *avail = available_versions(root);
+        char *tail = fmt_str("(available: {})", avail);
+        char *msg = conflict_message(name, reqs, tail);
+        z::free(avail); z::free(tail); z::free(want_src); z::free(want_intree);
+        return err(msg);
+    }
+    serial::Node *e = index_version(root, best);
+    const char *src_type = json_str(e, "source");
+
+    // Git-referenced external package from a registry index.
+    if (string::cmp(src_type, "git") == 0) {
+        const char *git_url = json_str(e, "git");
+        const char *rev = json_str(e, "rev");
+        const char *subdir = json_str(e, "subdir");
+        if (!*git_url) {
+            z::free(want_src); z::free(want_intree);
+            return err(fmt_str("package `{}` {} in registry `{}` is missing `git` URL", name, best, registry));
+        }
+        char *want_rev = null;
+        if (locked_ok && locked_src && starts(locked_src, "git+")) {
+            char *pfx = fmt_str("git+{}#", git_url);
+            if (starts(locked_src, pfx)) want_rev = string::dup(locked_src + string::len(pfx));
+            z::free(pfx);
+        }
+        if (!want_rev && *rev) want_rev = string::dup(rev);
+        char *commit = null;
+        char *gerr = null;
+        char *clone_dir = git_checkout_dir(x, name, git_url, want_rev, 1, &commit, &gerr);
+        if (want_rev) z::free(want_rev);
+        if (!clone_dir) {
+            char *msg = fmt_str("package `{}` {} from registry `{}`: {}", name, best, registry, gerr ? gerr : "git error");
+            if (gerr) z::free(gerr);
+            z::free(want_src); z::free(want_intree);
+            return err(msg);
+        }
+        char *pkg_dir = *subdir ? join(clone_dir, subdir) : string::dup(clone_dir);
+        DepSpec local;
+        local.kind = DEP_PATH;
+        local.path = pkg_dir;
+        result<Pkg *> pr = pick_path(name, &local);
+        z::free(pkg_dir);
+        z::free(clone_dir);
+        z::free(want_src); z::free(want_intree);
+        if (pr.error) { z::free(commit); return pr; }
+        Pkg *p = pr.val;
+        p->kind = DEP_GIT;
+        z::free(p->version);
+        p->version = string::dup(best);
+        z::free(p->source);
+        p->source = fmt_str("git+{}#{}", git_url, commit);
+        z::free(commit);
+        // Prefer deps from the index if present.
+        serial::Node *deps = e->get("deps");
+        if (deps && deps->kind == serial::SERIAL_OBJECT && deps->count > 0) {
+            for (size_t i = 0; i < p->dep_names.length; i++) z::free(p->dep_names.data[i]);
+            for (size_t i = 0; i < p->dep_specs.length; i++) z::free(p->dep_specs.data[i]);
+            p->dep_names.length = 0;
+            p->dep_specs.length = 0;
+            for (size_t i = 0; i < deps->count; i++) {
+                serial::Node *d = deps->at(i);
+                p->dep_names.push(string::dup(deps->key(i)));
+                p->dep_specs.push(string::dup(d && d->as_str() ? d->as_str() : "*"));
+            }
+        }
+        return ok(p);
+    }
+
+    // In-tree package stored directly inside a Git registry repository.
+    if (string::cmp(src_type, "in-tree") == 0) {
+        const char *rel_path = json_str(e, "path");
+        const char *rev = json_str(e, "rev");
+        char *default_path = *rel_path ? string::dup(rel_path) : fmt_str("packages/{}", name);
+        char *reg_url = registry_url(registry);
+        if (!reg_url || !is_git_registry_url(reg_url)) {
+            char *msg = fmt_str("package `{}` {} in registry `{}` uses `source = \"in-tree\"`, which requires a Git registry",
+                                name, best, registry);
+            z::free(default_path); if (reg_url) z::free(reg_url); z::free(want_src); z::free(want_intree);
+            return err(msg);
+        }
+        result<GitReg *> gr = git_registry_sync(x, registry, reg_url);
+        z::free(reg_url);
+        if (gr.error) { z::free(default_path); z::free(want_src); z::free(want_intree); return err(gr.errmsg); }
+        char *want_rev = null;
+        if (locked_ok && locked_src && starts(locked_src, want_intree)) {
+            want_rev = string::dup(locked_src + string::len(want_intree));
+        }
+        if (!want_rev && *rev) want_rev = string::dup(rev);
+        if (!want_rev) {
+            string::String hc = string::new();
+            hc.push("git -C ");
+            sq_push(&hc, gr.val->dir);
+            hc.push(" rev-parse HEAD");
+            want_rev = sh_line(hc.cstr());
+            hc.free();
+        }
+        // Check out the pinned registry commit into a per-package cache worktree so
+        // different versions of different in-tree packages can coexist safely.
+        char *commit = null;
+        char *gerr = null;
+        char *clone_dir = git_checkout_dir(x, name, gr.val->dir, want_rev, 1, &commit, &gerr);
+        if (want_rev) z::free(want_rev);
+        if (!clone_dir) {
+            char *msg = fmt_str("package `{}` {} in registry `{}`: {}", name, best, registry, gerr ? gerr : "git error");
+            if (gerr) z::free(gerr);
+            z::free(default_path); z::free(want_src); z::free(want_intree);
+            return err(msg);
+        }
+        char *pkg_dir = join(clone_dir, default_path);
+        z::free(default_path);
+        DepSpec local;
+        local.kind = DEP_PATH;
+        local.path = pkg_dir;
+        result<Pkg *> pr = pick_path(name, &local);
+        z::free(pkg_dir);
+        z::free(clone_dir);
+        if (pr.error) { z::free(commit); z::free(want_src); z::free(want_intree); return pr; }
+        Pkg *p = pr.val;
+        p->kind = DEP_GIT;
+        z::free(p->version);
+        p->version = string::dup(best);
+        z::free(p->source);
+        p->source = fmt_str("{}{}", want_intree, commit);
+        z::free(commit);
+        z::free(want_src);
+        z::free(want_intree);
+        serial::Node *deps = e->get("deps");
+        if (deps && deps->kind == serial::SERIAL_OBJECT && deps->count > 0) {
+            for (size_t i = 0; i < p->dep_names.length; i++) z::free(p->dep_names.data[i]);
+            for (size_t i = 0; i < p->dep_specs.length; i++) z::free(p->dep_specs.data[i]);
+            p->dep_names.length = 0;
+            p->dep_specs.length = 0;
+            for (size_t i = 0; i < deps->count; i++) {
+                serial::Node *d = deps->at(i);
+                p->dep_names.push(string::dup(deps->key(i)));
+                p->dep_specs.push(string::dup(d && d->as_str() ? d->as_str() : "*"));
+            }
+        }
+        return ok(p);
+    }
+
+    z::free(want_intree);
+    Pkg *p = pkg_new(name, best);
+    p->kind = DEP_REGISTRY;
+    p->registry = string::dup(registry);
+    p->source = want_src;
+    serial::Node *sum = e->get("sha256");
+    p->checksum = string::dup(sum && sum->as_str() ? sum->as_str() : "");
+    const char *locked_sum = locked_ok ? lock_get(x, name, 3) : null;
+    if (locked_sum && *locked_sum && *p->checksum && string::cmp(locked_sum, p->checksum) != 0) {
+        char *msg = fmt_str("checksum of {} {} in registry `{}` changed since zc.lock was written (locked {}, now {})",
+                            name, best, registry, locked_sum, p->checksum);
+        pkg_free(p);
+        return err(msg);
+    }
+    serial::Node *deps = e->get("deps");
+    for (size_t i = 0; deps && deps->kind == serial::SERIAL_OBJECT && i < deps->count; i++) {
+        serial::Node *d = deps->at(i);
+        p->dep_names.push(string::dup(deps->key(i)));
+        p->dep_specs.push(string::dup(d && d->as_str() ? d->as_str() : "*"));
+    }
+    p->dep_base = string::dup(".");
+    return ok(p);
+}
+
+static void reqs_free(vec::Vec<Req *> *reqs) {
+    for (size_t i = 0; i < reqs->length; i++) {
+        Req *r = reqs->data[i];
+        z::free(r->name);
+        spec_free(&r->spec);
+        z::free(r->from);
+        z::free(r);
+    }
+    reqs->free();
+}
+
+static result<int> add_reqs(vec::Vec<Req *> *reqs, char **names, char **specs, size_t n, const char *base,
+                            const char *from, const char *registry, const vec::Vec<char *> *generics) {
+    for (size_t i = 0; i < n; i++) {
+        Req *r = (Req *)z::calloc(1, sizeof(Req));
+        char *error = null;
+        if (!spec_parse(specs[i], base, &r->spec, &error)) {
+            char *msg = fmt_str("{}: dependency `{}`: {}", from, names[i], error);
+            z::free(r);
+            return err(msg);
+        }
+        if (r->spec.kind == DEP_REGISTRY && !r->spec.registry && registry) r->spec.registry = string::dup(registry);
+        r->name = string::dup(names[i]);
+        r->from = string::dup(from);
+        r->generics = generics;
+        reqs->push(r);
+    }
+    return ok(1);
+}
+
+static Pkg *find_pkg(vec::Vec<Pkg *> *pkgs, const char *name) {
+    for (size_t i = 0; i < pkgs->length; i++) {
+        if (string::cmp(pkgs->data[i]->name, name) == 0) return pkgs->data[i];
+    }
+    return null;
+}
+
+static void pkgs_free(vec::Vec<Pkg *> *pkgs) {
+    for (size_t i = 0; i < pkgs->length; i++) pkg_free(pkgs->data[i]);
+    pkgs->free();
+}
+
+// Chooses one version of every package reachable from the root project:
+// the locked version when it still satisfies everything, else the highest
+// that does. Repeats until the selection stops changing (a newly chosen
+// version may bring different requirements).
+static result<vec::Vec<Pkg *>> resolve(Ctx *x) {
+    vec::Vec<Pkg *> selected = vec::Vec<Pkg *>::new();
+    for (int round = 0; round < 64; round++) {
+        vec::Vec<Req *> reqs = vec::Vec<Req *>::new();
+        result<int> ar = add_reqs(&reqs, x->root->dep_names, x->root->dep_specs, x->root->num_pkg_deps,
+                                  x->root->base_dir, x->root->name, null, &x->root->rust_generics);
+        if (ar.error) { reqs_free(&reqs); pkgs_free(&selected); return err(ar.errmsg); }
+        for (size_t i = 0; i < selected.length; i++) {
+            Pkg *p = selected.data[i];
+            ar = add_reqs(&reqs, p->dep_names.data, p->dep_specs.data, p->dep_names.length, p->dep_base,
+                          p->chain, p->kind == DEP_REGISTRY ? p->registry : null, &p->declared_generics);
+            if (ar.error) { reqs_free(&reqs); pkgs_free(&selected); return err(ar.errmsg); }
+        }
+        vec::Vec<Pkg *> next = vec::Vec<Pkg *>::new();
+        int changed = 0;
+        for (size_t i = 0; i < reqs.length; i++) {
+            const char *name = reqs.data[i]->name;
+            if (find_pkg(&next, name)) continue;
+            if (string::cmp(name, x->root->name) == 0) {
+                char *msg = fmt_str("dependency cycle: {} requires {}", reqs.data[i]->from, name);
+                reqs_free(&reqs); pkgs_free(&selected); pkgs_free(&next);
+                return err(msg);
+            }
+            vec::Vec<Req *> mine = vec::Vec<Req *>::new();
+            for (size_t k = i; k < reqs.length; k++) {
+                if (string::cmp(reqs.data[k]->name, name) == 0) mine.push(reqs.data[k]);
+            }
+            Pkg *old = find_pkg(&selected, name);
+            result<Pkg *> pr = pick(x, name, &mine, old);
+            mine.free();
+            if (pr.error) { reqs_free(&reqs); pkgs_free(&selected); pkgs_free(&next); return err(pr.errmsg); }
+            Pkg *p = pr.val;
+            p->chain = fmt_str("{} -> {} {}", reqs.data[i]->from, name, p->version);
+            if (!old || string::cmp(old->version, p->version) != 0 || string::cmp(old->source, p->source) != 0) changed = 1;
+            next.push(p);
+        }
+        if (next.length != selected.length) changed = 1;
+        reqs_free(&reqs);
+        pkgs_free(&selected);
+        selected = next;
+        if (!changed) {
+            for (size_t i = 0; i < selected.length; i++) {
+                Pkg *p = selected.data[i];
+                for (size_t k = 0; k < p->dep_names.length; k++) {
+                    if (string::cmp(p->dep_names.data[k], x->root->name) == 0) {
+                        char *msg = fmt_str("dependency cycle: {} requires {}", p->chain, x->root->name);
+                        pkgs_free(&selected);
+                        return err(msg);
+                    }
+                }
+            }
+            return ok(selected);
+        }
+    }
+    pkgs_free(&selected);
+    return err(string::dup("dependency resolution did not settle (requirements keep changing)"));
+}
+
+// ---- Fetching and building ----
+
+static char *zpkg_field(const char *dir, const char *key) {
+    char *path = join(dir, "zpkg.toml");
+    char *text = null;
+    char *found = null;
+    if (read_text(path, &text)) {
+        const char *p = text;
+        size_t klen = string::len(key);
+        while (*p && !found) {
+            const char *nl = string::chr(p, '\n');
+            size_t n = nl ? (size_t)(nl - p) : string::len(p);
+            char *line = trim_dup(p, n);
+            if (string::ncmp(line, key, klen) == 0) {
+                const char *q = line + klen;
+                while (*q == ' ') q++;
+                if (*q == '=') found = trim_dup(q + 1, string::len(q + 1));
+            }
+            z::free(line);
+            if (!nl) break;
+            p = nl + 1;
+        }
+        z::free(text);
+    }
+    z::free(path);
+    return found;
+}
+
+// Downloads, verifies and unpacks a registry package into the cache.
+static result<char *> fetch_registry(Ctx *x, Pkg *p) {
+    char *dir = fmt_str("{}/pkg/{}/{}", x->cache, p->name, p->version);
+    char *stamp = join(dir, ".unpacked");
+    if (fs::is_file(stamp)) { z::free(stamp); return ok(dir); }
+    char *url = registry_url(p->registry);
+    char *file = fmt_str("{}-{}.zpkg", p->name, p->version);
+    char *rel = fmt_str("pkg/{}/{}", p->name, file);
+    char *archive = fmt_str("{}/pkg/{}/{}", x->cache, p->name, file);
+    if (!x->quiet) io::printf(" Downloading %s %s\n", p->name, p->version);
+    int got = url && registry_get(url, rel, archive);
+    z::free(url); z::free(rel); z::free(file);
+    if (!got) {
+        char *msg = fmt_str("could not download {} {} from registry `{}`", p->name, p->version, p->registry);
+        z::free(archive); z::free(stamp); z::free(dir);
+        return err(msg);
+    }
+    size_t len = 0;
+    result<char *> data = fs::read(archive, &len);
+    if (data.error) { z::free(archive); z::free(stamp); z::free(dir); return err(fmt_str("cannot read {}", archive)); }
+    char *sum = hash::sha256_hex(data.val, len);
+    z::free(data.val);
+    if (*p->checksum && string::cmp(sum, p->checksum) != 0) {
+        char *msg = fmt_str("checksum mismatch for {} {}: expected {}, got {}", p->name, p->version, p->checksum, sum);
+        fs::remove(archive);
+        z::free(sum); z::free(archive); z::free(stamp); z::free(dir);
+        return err(msg);
+    }
+    z::free(sum);
+    fs::remove_all(dir);
+    fs::mkdir_all(dir);
+    if (sh("tar -xzf {} -C {}", archive, dir) != 0) {
+        char *msg = fmt_str("cannot unpack {}", archive);
+        z::free(archive); z::free(stamp); z::free(dir);
+        return err(msg);
+    }
+    fs::write(stamp, "");
+    z::free(archive); z::free(stamp);
+    return ok(dir);
+}
+
+static int same_dir_path(const char *a, const char *b) {
+    result<char *> ca = fs::canonical(a);
+    result<char *> cb = fs::canonical(b);
+    int same = !ca.error && !cb.error && string::cmp(ca.val, cb.val) == 0;
+    if (!ca.error) z::free(ca.val);
+    if (!cb.error) z::free(cb.val);
+    return same;
+}
+
+static void cfg_add_lib_dir(ProjectConfig *cfg, const char *dir) {
+    for (size_t i = 0; i < cfg->num_lib_dirs; i++) {
+        if (string::cmp(cfg->lib_dirs[i], dir) == 0 || same_dir_path(cfg->lib_dirs[i], dir)) return;
+    }
+    cfg->lib_dirs = (char **)z::realloc(cfg->lib_dirs, (cfg->num_lib_dirs + 2) * sizeof(char *));
+    cfg->lib_dirs[cfg->num_lib_dirs++] = string::dup(dir);
+}
+
+// Adds the lib dirs of `p`'s dependencies (dependents before what they use,
+// so static archives link in order).
+static void add_dep_dirs(ProjectConfig *cfg, vec::Vec<Pkg *> *all, char **names, size_t n, int depth) {
+    if (depth > 64) return;
+    for (size_t i = 0; i < n; i++) {
+        Pkg *d = find_pkg(all, names[i]);
+        if (d && d->lib_dir) cfg_add_lib_dir(cfg, d->lib_dir);
+    }
+    for (size_t i = 0; i < n; i++) {
+        Pkg *d = find_pkg(all, names[i]);
+        if (d) add_dep_dirs(cfg, all, d->dep_names.data, d->dep_names.length, depth + 1);
+    }
+}
+
+static int write_changed(const char *path, const char *text) {
+    char *old = null;
+    if (read_text(path, &old)) {
+        int same = string::cmp(old, text) == 0;
+        z::free(old);
+        if (same) return 1;
+    }
+    return !fs::write(path, text).error;
+}
+
+// Builds the crate's static archive. `out_dir` receives the OUT_DIR of the
+// crate's own build script, if it has one (FFI crates often export headers there).
+static result<char *> rust_archive(Pkg *p, const char *crate, const char *cwd, const char *target_dir, const char *target,
+                                   char **out_dir) {
+    char *manifest = join(crate, "Cargo.toml");
+    defer z::free(manifest);
+    process::Command cmd = process::Command::new("cargo");
+    defer cmd.free();
+    cmd.current_dir(cwd);
+    cmd.args("rustc", "--release", "--lib", "--manifest-path", manifest, "--target-dir", target_dir,
+             "--target", target, "--message-format=json", "--", "--print", "native-static-libs");
+    result<process::Output> r = cmd.output();
+    if (r.error) return err(fmt_str("Rust dependency `{}`: cannot run cargo rustc: {}", p->name, r.errmsg));
+    defer r.val.free();
+    char *archive = null;
+    defer { if (archive) z::free(archive); }
+    char *own_id = null;
+    defer { if (own_id) z::free(own_id); }
+    vec::Vec<char *> scripts = vec::Vec<char *>::new();
+    defer { for (size_t i = 0; i < scripts.length; i++) z::free(scripts.data[i]); scripts.free(); }
+    int have_link_info = 0;
+    for (const char *line = r.val.out.cstr(); line && *line;) {
+        const char *nl = string::chr(line, '\n');
+        char *text = trim_dup(line, nl ? (size_t)(nl - line) : string::len(line));
+        line = nl ? nl + 1 : null;
+        serial::Node *event = json::parse(text);
+        z::free(text);
+        if (!event) continue;
+        defer event->free();
+        const char *reason = json_str(event, "reason");
+        int own = string::cmp(json_str(event, "manifest_path"), manifest) == 0;
+        if (string::cmp(reason, "compiler-message") == 0) {
+            serial::Node *message = event->get("message");
+            const char *msg = json_str(message, "message");
+            const char *level = json_str(message, "level");
+            const char *prefix = "native-static-libs:";
+            if (own && starts(msg, prefix)) {
+                have_link_info = 1;
+                for (const char *flag = msg + string::len(prefix); *flag;) {
+                    if (*flag == ' ' || *flag == '\t') { flag++; continue; }
+                    const char *end = flag;
+                    while (*end && *end != ' ' && *end != '\t') end++;
+                    int is_lib = end - flag > 2 && starts(flag, "-l");
+                    const char *k = is_lib ? flag + 2 : end;
+                    while (k < end && (rust_name_char(*k, 1) || *k == '.' || *k == '-' || *k == '+')) k++;
+                    if (!is_lib || k != end) {
+                        return err(fmt_str("Rust dependency `{}`: unsupported Cargo native link flags: {}", p->name, msg));
+                    }
+                    p->cdeps.push(trim_dup(flag, (size_t)(end - flag)));
+                    flag = end;
+                }
+            } else if (!r.val.success() || string::cmp(level, "warning") == 0) {
+                io::eprintf("%s", json_str(message, "rendered"));
+            }
+        } else if (string::cmp(reason, "build-script-executed") == 0) {
+            scripts.push(string::dup(json_str(event, "package_id")));
+            scripts.push(string::dup(json_str(event, "out_dir")));
+        } else if (own && string::cmp(reason, "compiler-artifact") == 0 && !archive) {
+            if (!own_id) own_id = string::dup(json_str(event, "package_id"));
+            serial::Node *files = event->get("filenames");
+            for (size_t i = 0; files && i < files->count; i++) {
+                const char *file = files->at(i)->as_str();
+                size_t len = file ? string::len(file) : 0;
+                if (len >= 2 && string::cmp(file + len - 2, ".a") == 0) { archive = string::dup(file); break; }
+            }
+        }
+    }
+    if (!r.val.success()) return err(fmt_str("Rust dependency `{}`: cargo rustc failed:\n{}", p->name, r.val.errs.cstr()));
+    if (!archive || !fs::is_file(archive) || !have_link_info) {
+        return err(fmt_str("Rust dependency `{}`: Cargo did not report a static archive and its native link flags", p->name));
+    }
+    for (size_t i = 0; own_id && i + 1 < scripts.length; i += 2) {
+        if (string::cmp(scripts.data[i], own_id) == 0 && *scripts.data[i + 1]) *out_dir = string::dup(scripts.data[i + 1]);
+    }
+    char *path = archive;
+    archive = null;
+    return ok(path);
+}
+
+static int ends_with(const char *s, const char *suffix) {
+    size_t n = string::len(s), m = string::len(suffix);
+    return n >= m && string::cmp(s + n - m, suffix) == 0;
+}
+
+// Copies `from` into the shim's include/ directory and records its name.
+static int rust_copy_header(const char *from, const char *include, vec::Vec<char *> *names) {
+    const char *base = string::rchr(from, '/');
+    base = base ? base + 1 : from;
+    for (size_t i = 0; i < names->length; i++) {
+        if (string::cmp(names->data[i], base) == 0) return 1;
+    }
+    char *text = null;
+    if (!read_text(from, &text)) return 0;
+    defer z::free(text);
+    char *to = join(include, base);
+    defer z::free(to);
+    if (!write_changed(to, text)) return 0;
+    names->push(string::dup(base));
+    return 1;
+}
+
+// Headers an FFI crate ships itself: the `include` directory its build script
+// exports (`cargo:include=DIR`, the convention used with `links`), else the
+// header assets listed for cargo-c under [package.metadata.capi].
+static int rust_shipped_headers(serial::Node *pkg, const char *crate, const char *out_dir, const char *include,
+                                vec::Vec<char *> *names) {
+    if (out_dir) {
+        char *parent = dir_of(out_dir);
+        char *output = join(parent, "output");
+        z::free(parent);
+        char *text = null;
+        int have = read_text(output, &text);
+        z::free(output);
+        for (const char *line = have ? text : null; line && *line;) {
+            const char *nl = string::chr(line, '\n');
+            char *entry = trim_dup(line, nl ? (size_t)(nl - line) : string::len(line));
+            line = nl ? nl + 1 : null;
+            const char *dir = starts(entry, "cargo:include=") ? entry + 14
+                : starts(entry, "cargo::metadata=include=") ? entry + 24 : null;
+            result<vec::Vec<char *>> files = err("");
+            if (dir) files = fs::list(dir);
+            if (!files.error) {
+                for (size_t i = 0; i < files.val.length; i++) {
+                    if (!ends_with(files.val.data[i], ".h")) continue;
+                    char *from = join(dir, files.val.data[i]);
+                    int copied = rust_copy_header(from, include, names);
+                    z::free(from);
+                    if (!copied) { fs::free_list(&files.val); z::free(entry); z::free(text); return -1; }
+                }
+                fs::free_list(&files.val);
+            }
+            z::free(entry);
+        }
+        if (text) z::free(text);
+        if (names->length) return 1;
+    }
+    serial::Node *meta = pkg ? pkg->get("metadata") : null;
+    serial::Node *capi = meta ? meta->get("capi") : null;
+    serial::Node *install = capi ? capi->get("install") : null;
+    serial::Node *inc = install ? install->get("include") : null;
+    serial::Node *assets = inc ? inc->get("asset") : null;
+    for (size_t i = 0; assets && i < assets->count; i++) {
+        const char *from = json_str(assets->at(i), "from");
+        if (!ends_with(from, ".h") || string::chr(from, '*') || starts(from, "/") || string::find(from, "..")) continue;
+        char *path = join(crate, from);
+        int copied = !fs::is_file(path) || rust_copy_header(path, include, names);
+        z::free(path);
+        if (!copied) return -1;
+    }
+    return names->length ? 1 : 0;
+}
+
+// Removes entries of `dir` that are not in `keep` (stale generated files).
+static void rust_clean_dir(const char *dir, char **keep, size_t n) {
+    result<vec::Vec<char *>> files = fs::list(dir);
+    if (files.error) return;
+    for (size_t i = 0; i < files.val.length; i++) {
+        int kept = 0;
+        for (size_t k = 0; k < n && !kept; k++) kept = string::cmp(files.val.data[i], keep[k]) == 0;
+        if (kept) continue;
+        char *path = join(dir, files.val.data[i]);
+        fs::remove_all(path);
+        z::free(path);
+    }
+    fs::free_list(&files.val);
+}
+
+static result<serial::Node *> rust_crate_metadata(Pkg *p, const char *crate, const char *cwd) {
+    char *manifest = join(crate, "Cargo.toml");
+    defer z::free(manifest);
+    process::Command cmd = process::Command::new("cargo");
+    defer cmd.free();
+    cmd.current_dir(cwd);
+    cmd.args("metadata", "--no-deps", "--format-version", "1", "--manifest-path", manifest);
+    result<process::Output> r = cmd.output();
+    if (r.error) return err(fmt_str("Rust dependency `{}`: cannot run cargo metadata: {}", p->name, r.errmsg));
+    defer r.val.free();
+    if (!r.val.success()) return err(fmt_str("Rust dependency `{}`: cargo metadata failed:\n{}", p->name, r.val.errs.cstr()));
+    serial::Node *meta = json::parse(r.val.out.cstr());
+    if (!meta) return err(fmt_str("Rust dependency `{}`: invalid cargo metadata", p->name));
+    return ok(meta);
+}
+
+static serial::Node *rust_find_package(serial::Node *meta, const char *crate) {
+    char *manifest = join(crate, "Cargo.toml");
+    defer z::free(manifest);
+    serial::Node *packages = meta->get("packages");
+    for (size_t i = 0; packages && i < packages->count; i++) {
+        if (string::cmp(json_str(packages->at(i), "manifest_path"), manifest) == 0) return packages->at(i);
+    }
+    return null;
+}
+
+static const char *rust_bridge_source = @embed_str("rust_bridge.rs");
+
+// The bridge generator (src/rust_bridge.rs), compiled once per zc version.
+static result<char *> rust_bridge_tool(Ctx *x) {
+    char *key = hash::sha256_hex(rust_bridge_source, string::len(rust_bridge_source));
+    key[16] = '\0';
+    char *dir = fmt_str("{}/rust-bridge/{}", x->cache, key);
+    z::free(key);
+    defer z::free(dir);
+    char *bin = join(dir, "zc-rust-bridge");
+    if (fs::is_file(bin)) return ok(bin);
+    char *src = join(dir, "main.rs");
+    defer z::free(src);
+    char *tmp = fmt_str("{}.tmp", bin);
+    defer z::free(tmp);
+    if (fs::mkdir_all(dir).error || fs::write(src, rust_bridge_source).error) {
+        z::free(bin);
+        return err(fmt_str("cannot write the Rust bridge generator to {}", dir));
+    }
+    process::Command cmd = process::Command::new("rustc");
+    defer cmd.free();
+    cmd.args("--edition", "2021", "-O", "--crate-name", "zc_rust_bridge", "-o", tmp, src);
+    result<process::Output> r = cmd.output();
+    if (r.error) { z::free(bin); return err(fmt_str("cannot run rustc: {}", r.errmsg)); }
+    defer r.val.free();
+    if (!r.val.success() || fs::rename(tmp, bin).error) {
+        z::free(bin);
+        return err(fmt_str("cannot build the Rust bridge generator:\n{}", r.val.errs.cstr()));
+    }
+    return ok(bin);
+}
+
+// An ordinary Rust library: generate a bridge crate of `extern "C"` thunks and
+// Z modules mirroring the crate's public modules (see src/rust_bridge.rs).
+static result<char *> rust_bridge(Ctx *x, Pkg *p, serial::Node *pkg, const char *crate, const char *cwd,
+                                  const char *dir, const char *target, char **archive) {
+    serial::Node *lib = rust_lib_target(pkg);
+    if (!lib) return err(fmt_str("Rust dependency `{}` has no library target", p->name));
+    char *lib_name = string::dup(json_str(lib, "name"));
+    defer z::free(lib_name);
+    for (char *c = lib_name; *c; c++) if (*c == '-') *c = '_';
+    const char *pkg_name = json_str(pkg, "name");
+
+    char *bridge = join(dir, "bridge");
+    defer z::free(bridge);
+    char *src = join(dir, "src");
+    defer z::free(src);
+    char *include = join(dir, "include");
+    defer z::free(include);
+    rust_clean_dir(include, null, 0);
+    char *manifest = join(bridge, "Cargo.toml");
+    defer z::free(manifest);
+    char *lib_rs = join(bridge, "lib.rs");
+    defer z::free(lib_rs);
+    char *manifest_text = fmt_str("[package]\nname = \"zc_bridge_{}\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n"
+                                  "[lib]\ncrate-type = [\"staticlib\"]\npath = \"lib.rs\"\n[workspace]\n"
+                                  "[dependencies]\n{} = {{ package = \"{}\", path = \"{}\" }}\n",
+                                  p->name, lib_name, pkg_name, crate);
+    defer z::free(manifest_text);
+    if (fs::mkdir_all(bridge).error || !write_changed(manifest, manifest_text) ||
+        (!fs::is_file(lib_rs) && fs::write(lib_rs, "").error)) {
+        return err(fmt_str("cannot write the Rust bridge for `{}` in {}", p->name, bridge));
+    }
+    char *bridge_lock = join(bridge, "Cargo.lock");
+    defer z::free(bridge_lock);
+    char *crate_lock = join(crate, "Cargo.lock");
+    defer z::free(crate_lock);
+    if (!fs::is_file(bridge_lock) && fs::is_file(crate_lock)) fs::copy(crate_lock, bridge_lock);
+
+    // rustdoc's JSON output is unstable, so RUSTC_BOOTSTRAP enables it on a
+    // stable toolchain. A separate target dir keeps it out of the real build.
+    char *doc_dir = join(dir, "rustdoc");
+    defer z::free(doc_dir);
+    char *spec = fmt_str("{}@{}", pkg_name, json_str(pkg, "version"));
+    defer z::free(spec);
+    process::Command doc = process::Command::new("cargo");
+    defer doc.free();
+    doc.current_dir(cwd);
+    doc.env("RUSTC_BOOTSTRAP", "1");
+    doc.args("rustdoc", "--lib", "--quiet", "--manifest-path", manifest, "-p", spec, "--target-dir", doc_dir,
+             "--", "-Z", "unstable-options", "--output-format", "json");
+    result<process::Output> dr = doc.output();
+    if (dr.error) return err(fmt_str("Rust dependency `{}`: cannot run cargo rustdoc: {}", p->name, dr.errmsg));
+    defer dr.val.free();
+    if (!dr.val.success()) {
+        return err(fmt_str("Rust dependency `{}`: cargo rustdoc failed:\n{}", p->name, dr.val.errs.cstr()));
+    }
+    char *json_path = fmt_str("{}/doc/{}.json", doc_dir, lib_name);
+    defer z::free(json_path);
+    char *json_text = null;
+    if (!read_text(json_path, &json_text)) return err(fmt_str("Rust dependency `{}`: rustdoc wrote no {}", p->name, json_path));
+    char *json_hash = hash::sha256_hex(json_text, string::len(json_text));
+    z::free(json_text);
+    defer z::free(json_hash);
+
+    result<char *> tool = rust_bridge_tool(x);
+    if (tool.error) return err(fmt_str("Rust dependency `{}`: {}", p->name, tool.errmsg));
+    defer z::free(tool.val);
+    // The generator runs `cargo check`, so skip it when neither the crate's API
+    // nor the generator changed.
+    char *generics = join(bridge, "generics.conf");
+    defer z::free(generics);
+    if (!write_changed(generics, p->generics ? p->generics : "")) return err(fmt_str("cannot write {}", generics));
+    char *stamp = join(bridge, ".zc-stamp");
+    defer z::free(stamp);
+    char *stamp_text = fmt_str("{}\n{}\n{}", json_hash, tool.val, p->generics ? p->generics : "");
+    defer z::free(stamp_text);
+    char *old = null;
+    int fresh = read_text(stamp, &old) && string::cmp(old, stamp_text) == 0;
+    if (old) z::free(old);
+    char *target_dir = join(dir, "cargo");
+    defer z::free(target_dir);
+    if (!fresh) {
+        if (!x->quiet) io::printf("    Bridging Rust crate %s\n", pkg_name);
+        process::Command gen = process::Command::new(tool.val);
+        defer gen.free();
+        gen.current_dir(cwd);
+        gen.args(json_path, p->name, lib_name, bridge, src, target_dir, generics);
+        result<process::Output> gr = gen.output();
+        if (gr.error) return err(fmt_str("Rust dependency `{}`: cannot run the bridge generator: {}", p->name, gr.errmsg));
+        defer gr.val.free();
+        if (!gr.val.success()) {
+            return err(fmt_str("Rust dependency `{}`: {}{}", p->name, gr.val.errs.cstr(), gr.val.out.cstr()));
+        }
+        if (gr.val.errs.length()) io::eprintf("%s", gr.val.errs.cstr());
+        if (!write_changed(stamp, stamp_text)) return err(fmt_str("cannot write {}", stamp));
+    }
+
+    char *out_dir = null;
+    result<char *> built = rust_archive(p, bridge, cwd, target_dir, target, &out_dir);
+    if (out_dir) z::free(out_dir);
+    if (built.error) return built;
+    *archive = built.val;
+    return ok(string::dup(dir));
+}
+
+// Generate an ordinary Z static library source package so imports, headers and
+// archive timestamps are handled by the same build path as other dependencies.
+static result<char *> rust_project(Ctx *x, Pkg *p, char **archive) {
+    const char *system = string::chr(x->triple, '-');
+    if (!project_target_native(x->root) || !system ||
+        (string::cmp(system, "-unknown-linux-gnu") != 0 && string::cmp(system, "-pc-linux-gnu") != 0 &&
+         string::cmp(system, "-linux-gnu") != 0) ||
+        string::cmp(x->root->backend, "c") == 0) {
+        return err(fmt_str("Rust dependency `{}` requires a native Linux GNU target and the native or llvm backend", p->name));
+    }
+    char *arch = trim_dup(x->triple, (size_t)(system - x->triple));
+    defer z::free(arch);
+    char *target = fmt_str("{}-unknown-linux-gnu", arch);
+    defer z::free(target);
+
+    // Generated bindings, the shim project and Cargo's target dir live in the
+    // root project's build directory, like Cargo's own per-project target/.
+    char *path = fmt_str("{}/deps/{}", x->root->out_dir, p->name);
+    defer z::free(path);
+    if (fs::mkdir_all(path).error) return err(fmt_str("cannot create Rust dependency directory {}", path));
+    result<char *> dir = fs::canonical(path);
+    if (dir.error) return err(fmt_str("cannot resolve Rust dependency directory {}", path));
+    defer z::free(dir.val);
+    char *crate = p->kind == DEP_CARGO ? join(dir.val, "crate") : string::dup(p->src_dir);
+    defer z::free(crate);
+    if (p->kind == DEP_CARGO) {
+        // Cargo can create a lockfile when building a crate as the root project.
+        // Keep those writes out of Cargo's shared registry cache.
+        char *stamp = join(dir.val, ".crate-source");
+        defer z::free(stamp);
+        char *copied = null;
+        int fresh = read_text(stamp, &copied) && string::cmp(copied, p->src_dir) == 0;
+        if (copied) z::free(copied);
+        if (!fresh) {
+            char *contents = join(p->src_dir, ".");
+            defer z::free(contents);
+            if (sh("rm -rf {}", crate) != 0 || fs::mkdir_all(crate).error || sh("cp -R {} {}", contents, crate) != 0 ||
+                fs::write(stamp, p->src_dir).error) {
+                return err(fmt_str("cannot stage Cargo dependency `{}` in {}", p->name, crate));
+            }
+        }
+    }
+    const char *cwd = p->kind == DEP_CARGO ? x->root->base_dir : crate;
+    char *target_dir = join(dir.val, "cargo");
+    defer z::free(target_dir);
+    char *src = join(dir.val, "src");
+    defer z::free(src);
+    char *include = join(dir.val, "include");
+    defer z::free(include);
+    if (fs::mkdir_all(src).error || fs::mkdir_all(include).error) {
+        return err(fmt_str("cannot create shim directories for Rust dependency `{}`", p->name));
+    }
+    char *project = join(dir.val, "project.zproj");
+    defer z::free(project);
+    char *project_text = fmt_str("[project]\nname = rust::{}\noutput = {}\ntarget = stlib\n[build]\ninclude_dirs = include\n",
+                                 p->name, p->name);
+    defer z::free(project_text);
+    if (!write_changed(project, project_text)) return err(fmt_str("cannot write shim for Rust dependency `{}`", p->name));
+
+    result<serial::Node *> meta = rust_crate_metadata(p, crate, cwd);
+    if (meta.error) return err(meta.errmsg);
+    defer meta.val->free();
+    serial::Node *pkg = rust_find_package(meta.val, crate);
+    if (!pkg) return err(fmt_str("Rust dependency `{}`: cargo metadata did not describe {}", p->name, crate));
+    // A crate that already builds a staticlib exposes a C ABI: bind its header.
+    // Any other library crate gets a generated Rust bridge instead.
+    if (!rust_has_staticlib(pkg)) return rust_bridge(x, p, pkg, crate, cwd, dir.val, target, archive);
+
+    char *out_dir = null;
+    defer { if (out_dir) z::free(out_dir); }
+    result<char *> built = rust_archive(p, crate, cwd, target_dir, target, &out_dir);
+    if (built.error) return built;
+    *archive = built.val;
+
+    vec::Vec<char *> headers = vec::Vec<char *>::new();
+    defer fs::free_list(&headers);
+    int shipped = rust_shipped_headers(pkg, crate, out_dir, include, &headers);
+    if (shipped < 0) return err(fmt_str("cannot copy the C headers of Rust dependency `{}`", p->name));
+    if (!shipped) {
+        process::Command cmd = process::Command::new("cbindgen");
+        defer cmd.free();
+        cmd.current_dir(cwd);
+        cmd.args("--lang", "c", p->kind == DEP_CARGO ? crate : ".");
+        result<process::Output> r = cmd.output();
+        if (r.error) {
+            return err(fmt_str("Rust dependency `{}` ships no C header and cbindgen could not run (install it on PATH): {}",
+                               p->name, r.errmsg));
+        }
+        defer r.val.free();
+        if (!r.val.success()) return err(fmt_str("Rust dependency `{}`: cbindgen failed:\n{}", p->name, r.val.errs.cstr()));
+        if (r.val.errs.length()) io::eprintf("%s", r.val.errs.cstr());
+        char *header_name = fmt_str("zc_rust_{}.h", p->name);
+        char *header = join(include, header_name);
+        defer z::free(header);
+        char *header_text = fmt_str("#ifndef ZC_RUST_{}_H\n#define ZC_RUST_{}_H\n{}\n#endif\n", p->name, p->name,
+                                    r.val.out.cstr());
+        defer z::free(header_text);
+        headers.push(header_name);
+        if (!write_changed(header, header_text)) return err(fmt_str("cannot write the C header of Rust dependency `{}`", p->name));
+    }
+    rust_clean_dir(include, headers.data, headers.length);
+
+    string::String list = string::String::new();
+    defer list.free();
+    for (size_t i = 0; i < headers.length; i++) {
+        if (i) list.push(", ");
+        list.push_n(headers.data[i], string::len(headers.data[i]));
+    }
+    char *binding = join(src, "rust.zgen");
+    defer z::free(binding);
+    char *binding_text = fmt_str("[bindgen]\nmodule = rust::{}\nheaders = {}\n", p->name, list.cstr());
+    defer z::free(binding_text);
+    const char *keep = "rust.zgen";
+    rust_clean_dir(src, (char **)&keep, 1);
+    if (!write_changed(binding, binding_text)) {
+        return err(fmt_str("cannot write shim for Rust dependency `{}` in {}", p->name, dir.val));
+    }
+    return ok(string::dup(dir.val));
+}
+
+static result<int> build_pkg(Ctx *x, vec::Vec<Pkg *> *all, Pkg *p, int depth) {
+    if (p->built) return ok(1);
+    if (depth > 64) return err(fmt_str("dependency cycle through `{}`", p->name));
+    for (size_t i = 0; i < p->dep_names.length; i++) {
+        Pkg *d = find_pkg(all, p->dep_names.data[i]);
+        if (d) {
+            result<int> r = build_pkg(x, all, d, depth + 1);
+            if (r.error) return r;
+        }
+    }
+    p->built = 1;
+    char *src = null;
+    char *out = null;
+    char *archive = null;
+    defer { if (archive) z::free(archive); }
+    if (p->kind == DEP_REGISTRY) {
+        result<char *> fr = fetch_registry(x, p);
+        if (fr.error) return err(fr.errmsg);
+        src = fr.val;
+        char *abi = zpkg_field(src, "z_abi");
+        char *prebuilt = fmt_str("{}/targets/{}", src, x->triple);
+        char *want_abi = fmt_str("{}", ZC_PKG_ABI);
+        const char *force = io::env("ZC_BUILD_FROM_SOURCE");
+        int use = abi && string::cmp(abi, want_abi) == 0 && fs::is_dir(prebuilt) && !(force && *force && string::cmp(force, "0") != 0);
+        z::free(want_abi);
+        if (abi) z::free(abi);
+        if (use) {
+            char *cd = zpkg_field(src, "cdeps");
+            if (cd) {
+                // ["m", "z"]
+                const char *q = cd;
+                while ((q = string::chr(q, '"'))) {
+                    const char *end = string::chr(q + 1, '"');
+                    if (!end) break;
+                    char *lib = trim_dup(q + 1, (size_t)(end - q - 1));
+                    if (*lib) p->cdeps.push(fmt_str("-l{}", lib));
+                    z::free(lib);
+                    q = end + 1;
+                }
+                z::free(cd);
+            }
+            p->lib_dir = prebuilt;
+            z::free(src);
+            return ok(1);
+        }
+        z::free(prebuilt);
+        out = fmt_str("{}/build/{}/{}/{}", x->cache, x->triple, p->name, p->version);
+    } else if (p->kind == DEP_GIT) {
+        src = string::dup(p->src_dir);
+        const char *hashp = string::rchr(p->source, '#');
+        char *commit = string::dup(hashp ? hashp + 1 : "head");
+        if (string::len(commit) > 12) commit[12] = '\0';
+        out = fmt_str("{}/build/{}/git/{}-{}", x->cache, x->triple, p->name, commit);
+        z::free(commit);
+    } else if (p->kind == DEP_RUST || p->kind == DEP_CARGO) {
+        result<char *> r = rust_project(x, p, &archive);
+        if (r.error) return err(r.errmsg);
+        src = r.val;
+    } else {
+        src = string::dup(p->src_dir);
+    }
+
+    result<ProjectConfig *> cr = load_dir_project(src, x->root->triple ? x->root->triple : "");
+    if (cr.error) { z::free(src); if (out) z::free(out); return err(fmt_str("{} {}: {}", p->name, p->version, cr.errmsg)); }
+    ProjectConfig *cfg = cr.val;
+    if (archive) {
+        cfg->clib_archives.push(string::dup(archive));
+        cfg->c_includes.push(join(src, "include"));
+        for (size_t i = 0; i < p->cdeps.length; i++) cfg->c_links.push(string::dup(p->cdeps.data[i]));
+    }
+    if (string::cmp(cfg->target, "exe") == 0) {
+        char *msg = fmt_str("dependency `{}` is an executable project (target = exe); only libraries can be dependencies", p->name);
+        project_config_free(cfg); z::free(src); if (out) z::free(out);
+        return err(msg);
+    }
+    if (out) {
+        z::free(cfg->out_dir);
+        cfg->out_dir = out;
+    }
+    // Same toolchain and standard library as the root project.
+    if (cfg->backend) z::free(cfg->backend);
+    cfg->backend = string::dup(x->root->backend);
+    if (cfg->cc) { z::free(cfg->cc); cfg->cc = null; }
+    if (x->root->cc) cfg->cc = string::dup(x->root->cc);
+    size_t kept = 0;
+    for (size_t i = 0; i < cfg->num_lib_dirs; i++) {
+        if (fs::is_dir(cfg->lib_dirs[i])) cfg->lib_dirs[kept++] = cfg->lib_dirs[i];
+        else z::free(cfg->lib_dirs[i]);
+    }
+    cfg->num_lib_dirs = kept;
+    add_dep_dirs(cfg, all, p->dep_names.data, p->dep_names.length, 0);
+    for (size_t i = 0; i < x->root->num_lib_dirs; i++) cfg_add_lib_dir(cfg, x->root->lib_dirs[i]);
+
+    cfg->link_mode = x->root->link_mode;
+    for (size_t i = 0; i < x->root->linkage.length; i++) {
+        const LibraryLinkage *entry = &x->root->linkage.data[i];
+        LibraryLinkage inherited = {string::dup(entry->name), entry->mode};
+        cfg->linkage.push(inherited);
+    }
+    result<int> cl = clib::prepare(cfg, null, 0, 0);
+    if (cl.error) {
+        char *msg = fmt_str("dependency {} {}: {}", p->name, p->version, cl.errmsg);
+        project_config_free(cfg); z::free(src);
+        return err(msg);
+    }
+    result<void *> br = build_project(cfg);
+    if (br.error) {
+        char *msg = fmt_str("building dependency {} {} failed: {}", p->name, p->version, br.errmsg ? br.errmsg : "error");
+        project_config_free(cfg); z::free(src);
+        return err(msg);
+    }
+    p->lib_dir = string::dup(cfg->out_dir);
+    for (size_t i = 0; i < cfg->num_libs; i++) {
+        if (starts(cfg->libs[i], "-l")) p->cdeps.push(string::dup(cfg->libs[i]));
+    }
+    project_config_free(cfg);
+    z::free(src);
+    return ok(1);
+}
+
+static char *lock_text(Ctx *x, vec::Vec<Pkg *> *pkgs) {
+    // Sorted by name so the file is stable.
+    vec::Vec<Pkg *> sorted = vec::Vec<Pkg *>::new();
+    for (size_t i = 0; i < pkgs->length; i++) {
+        size_t at = sorted.length;
+        sorted.push(pkgs->data[i]);
+        while (at > 0 && string::cmp(sorted.data[at - 1]->name, sorted.data[at]->name) > 0) {
+            Pkg *t = sorted.data[at - 1]; sorted.data[at - 1] = sorted.data[at]; sorted.data[at] = t;
+            at--;
+        }
+    }
+    string::String s = string::new();
+    s.push("# zc.lock: the exact dependency versions zc resolved. Commit this file;\n");
+    s.push("# `zc update` rewrites it.\n");
+    for (size_t i = 0; i < sorted.length; i++) {
+        Pkg *p = sorted.data[i];
+        s.pushf("\n[[package]]\nname = \"{}\"\nversion = \"{}\"\nsource = \"{}\"\n", p->name, p->version, p->source);
+        if (p->checksum && *p->checksum) s.pushf("checksum = \"{}\"\n", p->checksum);
+        if (p->dep_names.length) {
+            s.push("deps = [");
+            for (size_t k = 0; k < p->dep_names.length; k++) {
+                s.pushf("{}\"{}\"", k ? ", " : "", p->dep_names.data[k]);
+            }
+            s.push("]\n");
+        }
+    }
+    sorted.free();
+    char *old_text = null;
+    if (read_text(x->lock_path, &old_text)) {
+        char *clibs = clib::lock_clib_blocks(old_text);
+        s.push(clibs);
+        z::free(clibs);
+        z::free(old_text);
+    }
+    return s.take();
+}
+
+static void ctx_init(Ctx *x, const ProjectConfig *cfg) {
+    x->root = cfg;
+    x->cache = cache_root();
+    x->triple = cfg->triple ? string::dup(cfg->triple) : llvmobj::host_triple();
+    x->lock_path = join(cfg->base_dir, "zc.lock");
+    x->indexes = vec::Vec<Index>::new();
+    x->git_regs = vec::Vec<GitReg>::new();
+    x->locked = vec::Vec<char *>::new();
+    x->unlock = vec::Vec<char *>::new();
+    x->update_all = 0;
+    x->quiet = 0;
+}
+
+static void ctx_free(Ctx *x) {
+    z::free(x->cache); z::free(x->triple); z::free(x->lock_path);
+    for (size_t i = 0; i < x->indexes.length; i++) {
+        z::free(x->indexes.data[i].registry);
+        z::free(x->indexes.data[i].name);
+        if (x->indexes.data[i].root) x->indexes.data[i].root->free();
+    }
+    x->indexes.free();
+    for (size_t i = 0; i < x->git_regs.length; i++) {
+        z::free(x->git_regs.data[i].registry);
+        z::free(x->git_regs.data[i].url);
+        if (x->git_regs.data[i].rev) z::free(x->git_regs.data[i].rev);
+        z::free(x->git_regs.data[i].dir);
+    }
+    x->git_regs.free();
+    for (size_t i = 0; i < x->locked.length; i++) z::free(x->locked.data[i]);
+    x->locked.free();
+    for (size_t i = 0; i < x->unlock.length; i++) z::free(x->unlock.data[i]);
+    x->unlock.free();
+}
+
+// Resolves, fetches and builds the dependencies of `cfg`, writes zc.lock and
+// appends each package's directory to cfg->lib_dirs.
+static result<int> run_deps(Ctx *x, ProjectConfig *cfg, int build_them) {
+    lock_read(x);
+    result<vec::Vec<Pkg *>> rr = resolve(x);
+    if (rr.error) return err(rr.errmsg);
+    vec::Vec<Pkg *> pkgs = rr.val;
+
+    for (size_t i = 0; i < pkgs.length; i++) {
+        Pkg *p = pkgs.data[i];
+        const char *old = lock_get(x, p->name, 1);
+        const char *old_src = lock_get(x, p->name, 2);
+        if (x->quiet) continue;
+        if (!old) io::printf("      Adding %s %s\n", p->name, p->version);
+        else if (string::cmp(old, p->version) != 0 || string::cmp(old_src, p->source) != 0) {
+            io::printf("    Updating %s %s -> %s\n", p->name, old, p->version);
+        }
+    }
+    for (size_t i = 0; i + 3 < x->locked.length; i += 4) {
+        if (!find_pkg(&pkgs, x->locked.data[i]) && !x->quiet) {
+            io::printf("    Removing %s %s\n", x->locked.data[i], x->locked.data[i + 1]);
+        }
+    }
+
+    char *text = lock_text(x, &pkgs);
+    char *old_text = null;
+    int same = read_text(x->lock_path, &old_text) && string::cmp(old_text, text) == 0;
+    if (old_text) z::free(old_text);
+    if (!same) fs::write(x->lock_path, text);
+    z::free(text);
+
+    if (build_them) {
+        for (size_t i = 0; i < pkgs.length; i++) {
+            result<int> br = build_pkg(x, &pkgs, pkgs.data[i], 0);
+            if (br.error) { pkgs_free(&pkgs); return err(br.errmsg); }
+        }
+        // The root's own deps come first; the bundled stdlib stays last.
+        size_t base_n = cfg->num_lib_dirs;
+        char **base = cfg->lib_dirs;
+        cfg->lib_dirs = (char **)z::malloc(sizeof(char *));
+        cfg->num_lib_dirs = 0;
+        add_dep_dirs(cfg, &pkgs, cfg->dep_names, cfg->num_pkg_deps, 0);
+        // Recorded for the language server, which does not resolve deps itself.
+        string::String list = string::new();
+        for (size_t i = 0; i < cfg->num_lib_dirs; i++) { list.push(cfg->lib_dirs[i]); list.push("\n"); }
+        fs::mkdir_all(cfg->out_dir);
+        char *deps_file = join(cfg->out_dir, ".deps");
+        fs::write(deps_file, list.cstr() ? list.cstr() : "");
+        z::free(deps_file);
+        list.free();
+        for (size_t i = 0; i < base_n; i++) {
+            cfg_add_lib_dir(cfg, base[i]);
+            z::free(base[i]);
+        }
+        z::free(base);
+        for (size_t i = 0; i < pkgs.length; i++) {
+            Pkg *p = pkgs.data[i];
+            for (size_t k = 0; k < p->cdeps.length; k++) {
+                int have = 0;
+                for (size_t j = 0; j < cfg->num_libs; j++) {
+                    if (string::cmp(cfg->libs[j], p->cdeps.data[k]) == 0) have = 1;
+                }
+                if (have) continue;
+                cfg->libs = (char **)z::realloc(cfg->libs, (cfg->num_libs + 2) * sizeof(char *));
+                cfg->libs[cfg->num_libs++] = string::dup(p->cdeps.data[k]);
+            }
+        }
+    }
+    size_t n = pkgs.length;
+    pkgs_free(&pkgs);
+    return ok((int)n);
+}
+
+// Called before build/run/test/install: makes every [deps] entry available.
+result<int> prepare(ProjectConfig *cfg) {
+    result<int> cr = clib::prepare(cfg, null, 0, 0);
+    if (cr.error) return cr;
+    if (cfg->num_pkg_deps == 0) return ok(0);
+    Ctx x;
+    ctx_init(&x, cfg);
+    result<int> r = run_deps(&x, cfg, 1);
+    ctx_free(&x);
+    return r;
+}
+
+// `zc fetch`: resolve and build every dependency without building the project.
+result<int> fetch(ProjectConfig *cfg) {
+    result<int> cr = clib::prepare(cfg, null, 0, 0);
+    if (cr.error) return cr;
+    Ctx x;
+    ctx_init(&x, cfg);
+    result<int> r = run_deps(&x, cfg, 1);
+    ctx_free(&x);
+    return r;
+}
+
+// `zc update [NAME...]`: re-resolve ignoring zc.lock (for NAMEs, or all).
+result<int> update(ProjectConfig *cfg, const char **names, int count) {
+    result<int> cr = clib::prepare(cfg, names, count, count == 0);
+    if (cr.error) return cr;
+    Ctx x;
+    ctx_init(&x, cfg);
+    if (count == 0) x.update_all = 1;
+    for (int i = 0; i < count; i++) x.unlock.push(string::dup(names[i]));
+    result<int> r = run_deps(&x, cfg, 0);
+    ctx_free(&x);
+    return r;
+}
+
+// ---- zc add ----
+
+// Writes `name = spec` into the [deps] section of the project file, replacing
+// an existing entry for `name` or creating the section.
+static result<int> write_dep(const char *config_path, const char *name, const char *spec) {
+    char *text = null;
+    if (!read_text(config_path, &text)) return err(fmt_str("cannot read {}", config_path));
+    string::String out = string::new();
+    int in_deps = 0, seen_deps = 0, written = 0;
+    const char *p = text;
+    while (*p) {
+        const char *nl = string::chr(p, '\n');
+        size_t n = nl ? (size_t)(nl - p) : string::len(p);
+        char *line = trim_dup(p, n);
+        if (line[0] == '[') {
+            if (in_deps && !written) { out.pushf("{} = {}\n", name, spec); written = 1; }
+            in_deps = string::cmp(line, "[deps]") == 0;
+            if (in_deps) seen_deps = 1;
+        } else if (in_deps && !written) {
+            char *eq = string::chr(line, '=');
+            if (eq) {
+                char *key = trim_dup(line, (size_t)(eq - line));
+                int match = string::cmp(key, name) == 0;
+                z::free(key);
+                if (match) {
+                    out.pushf("{} = {}\n", name, spec);
+                    written = 1;
+                    z::free(line);
+                    if (!nl) break;
+                    p = nl + 1;
+                    continue;
+                }
+            }
+        }
+        z::free(line);
+        out.push_n(p, n);
+        out.push_char('\n');
+        if (!nl) break;
+        p = nl + 1;
+    }
+    if (!written) {
+        if (!seen_deps) {
+            if (out.length() && out.at(out.length() - 1) == '\n' && out.length() > 1 && out.at(out.length() - 2) != '\n') out.push("\n");
+            out.push("[deps]\n");
+        }
+        out.pushf("{} = {}\n", name, spec);
+    }
+    z::free(text);
+    result<size_t> wr = fs::write(config_path, out.cstr());
+    out.free();
+    if (wr.error) return err(fmt_str("cannot write {}", config_path));
+    return ok(1);
+}
+
+static void append_dep(ProjectConfig *cfg, const char *name, const char *spec) {
+    for (size_t i = 0; i < cfg->num_pkg_deps; i++) {
+        if (string::cmp(cfg->dep_names[i], name) == 0) {
+            z::free(cfg->dep_specs[i]);
+            cfg->dep_specs[i] = string::dup(spec);
+            return;
+        }
+    }
+    cfg->dep_names = (char **)z::realloc(cfg->dep_names, (cfg->num_pkg_deps + 1) * sizeof(char *));
+    cfg->dep_specs = (char **)z::realloc(cfg->dep_specs, (cfg->num_pkg_deps + 1) * sizeof(char *));
+    cfg->dep_names[cfg->num_pkg_deps] = string::dup(name);
+    cfg->dep_specs[cfg->num_pkg_deps] = string::dup(spec);
+    cfg->num_pkg_deps++;
+}
+
+// `zc add NAME[@REQ]`, `zc add NAME --path=DIR`, `zc add NAME --git=URL[#rev]`.
+// A registry package without a requirement gets `^` + its newest version.
+result<char *> add(ProjectConfig *cfg, const char *what, const char *path, const char *git, const char *registry) {
+    char *name = string::dup(what);
+    char *req = null;
+    char *at = string::chr(name, '@');
+    if (at) { *at = '\0'; req = string::dup(at + 1); }
+    if (!*name) { z::free(name); return err(string::dup("missing package name")); }
+    char *spec = null;
+    if (path) spec = fmt_str("path:{}", path);
+    else if (git) spec = fmt_str("git:{}", git);
+    else {
+        if (!req) {
+            Ctx x;
+            ctx_init(&x, cfg);
+            result<serial::Node *> ir = index_load(&x, registry ? registry : "default", name);
+            if (ir.error || !ir.val) {
+                char *msg = ir.error ? string::dup(ir.errmsg)
+                    : fmt_str("package `{}` was not found in registry `{}`", name, registry ? registry : "default");
+                ctx_free(&x); z::free(name);
+                return err(msg);
+            }
+            const char *best = null;
+            serial::Node *vs = ir.val->get("versions");
+            for (size_t i = 0; vs && i < vs->count; i++) {
+                serial::Node *v = vs->at(i)->get("version");
+                serial::Node *y = vs->at(i)->get("yanked");
+                if (!v || !v->as_str() || (y && y->as_bool())) continue;
+                if (!best || ver_str_cmp(v->as_str(), best) > 0) best = v->as_str();
+            }
+            if (best) req = fmt_str("^{}", best);
+            ctx_free(&x);
+            if (!req) { char *msg = fmt_str("package `{}` has no published versions", name); z::free(name); return err(msg); }
+        }
+        if (registry && string::cmp(registry, "default") != 0) spec = fmt_str("{ version = \"{}\", registry = \"{}\" }", req, registry);
+        else spec = string::dup(req);
+    }
+    DepSpec check;
+    char *error = null;
+    if (!spec_parse(spec, cfg->base_dir, &check, &error)) {
+        z::free(name); z::free(spec); if (req) z::free(req);
+        return err(error);
+    }
+    spec_free(&check);
+    append_dep(cfg, name, spec);
+    Ctx x;
+    ctx_init(&x, cfg);
+    result<int> r = run_deps(&x, cfg, 0);
+    ctx_free(&x);
+    if (r.error) { z::free(name); z::free(spec); if (req) z::free(req); return err(r.errmsg); }
+    result<int> wr = write_dep(cfg->config_path, name, spec);
+    if (wr.error) { z::free(name); z::free(spec); if (req) z::free(req); return err(wr.errmsg); }
+    char *msg = fmt_str("{} = {}", name, spec);
+    z::free(name); z::free(spec); if (req) z::free(req);
+    return ok(msg);
+}
+
+// ---- zc package / zc publish ----
+
+static int is_inside(const char *dir, const char *base, char **rel) {
+    size_t n = string::len(base);
+    if (string::ncmp(dir, base, n) != 0 || (dir[n] != '/' && dir[n] != '\0')) return 0;
+    *rel = string::dup(dir[n] == '/' ? dir + n + 1 : ".");
+    return 1;
+}
+
+// Builds the project and writes OUT/pkg/NAME-VERSION.zpkg (a tar.gz of
+// zpkg.toml, project.zproj, the source dirs and targets/<triple>/).
+result<char *> package(ProjectConfig *cfg) {
+    if (string::cmp(cfg->target, "exe") == 0) return err(string::dup("only library projects can be packaged (target = exe)"));
+    const char *version = cfg->version ? cfg->version : null;
+    Ver v;
+    if (!version || !ver_parse(version, &v) || v.parts != 3) {
+        return err(string::dup("[project] version must be set to MAJOR.MINOR.PATCH (e.g. version = 0.1.0) to package"));
+    }
+    for (size_t i = 0; i < cfg->num_pkg_deps; i++) {
+        DepSpec s;
+        char *error = null;
+        if (!spec_parse(cfg->dep_specs[i], cfg->base_dir, &s, &error)) return err(error);
+        int local = s.kind != DEP_REGISTRY;
+        spec_free(&s);
+        if (local) {
+            return err(fmt_str("dependency `{}` is a {} dependency; packages may only depend on registry packages",
+                               cfg->dep_names[i], s.kind == DEP_CARGO ? "Cargo" : s.kind == DEP_RUST ? "local Rust" : "path/git"));
+        }
+    }
+    result<int> pr = prepare(cfg);
+    if (pr.error) return err(pr.errmsg);
+    result<void *> br = build_project(cfg);
+    if (br.error) return err(fmt_str("build failed: {}", br.errmsg ? br.errmsg : "error"));
+
+    result<char *> base_r = fs::canonical(cfg->base_dir);
+    if (base_r.error) return err(fmt_str("cannot resolve {}", cfg->base_dir));
+    char *base = base_r.val;
+    result<char *> stage_r = fs::temp_dir("zc-pkg");
+    if (stage_r.error) { z::free(base); return err(string::dup("cannot create a staging directory")); }
+    char *stage = stage_r.val;
+    char *triple = cfg->triple ? string::dup(cfg->triple) : llvmobj::host_triple();
+
+    string::String meta = string::new();
+    meta.pushf("name = \"{}\"\nversion = \"{}\"\n", cfg->name, version);
+    if (cfg->description) meta.pushf("description = \"{}\"\n", cfg->description);
+    if (cfg->license) meta.pushf("license = \"{}\"\n", cfg->license);
+    meta.pushf("target = \"{}\"\nz_abi = {}\n", cfg->target, ZC_PKG_ABI);
+    meta.push("deps = {");
+    for (size_t i = 0; i < cfg->num_pkg_deps; i++) meta.pushf("{} {} = \"{}\"", i ? "," : "", cfg->dep_names[i], cfg->dep_specs[i]);
+    meta.push(cfg->num_pkg_deps ? " }\n" : "}\n");
+    meta.push("cdeps = [");
+    int ncd = 0;
+    for (size_t i = 0; i < cfg->num_libs; i++) {
+        if (!starts(cfg->libs[i], "-l")) continue;
+        meta.pushf("{}\"{}\"", ncd++ ? ", " : "", cfg->libs[i] + 2);
+    }
+    meta.push("]\n");
+    meta.pushf("targets = [\"{}\"]\n", triple);
+    char *meta_path = join(stage, "zpkg.toml");
+    fs::write(meta_path, meta.cstr());
+    z::free(meta_path);
+    meta.free();
+
+    char *zproj = join(stage, "project.zproj");
+    fs::copy(cfg->config_path, zproj);
+    z::free(zproj);
+    char *error = null;
+    for (size_t i = 0; i < cfg->num_src_dirs && !error; i++) {
+        result<char *> sd = fs::canonical(cfg->src_dirs[i]);
+        char *rel = null;
+        if (sd.error || !is_inside(sd.val, base, &rel) || string::cmp(rel, ".") == 0) {
+            error = fmt_str("source dir {} must be a subdirectory of the project", cfg->src_dirs[i]);
+        } else {
+            char *dest = join(stage, rel);
+            char *parent = dir_of(dest);
+            fs::mkdir_all(parent);
+            if (sh("cp -R {} {}", sd.val, dest) != 0) error = fmt_str("cannot copy {}", sd.val);
+            z::free(parent); z::free(dest);
+        }
+        if (rel) z::free(rel);
+        if (!sd.error) z::free(sd.val);
+    }
+    char *tdir = fmt_str("{}/targets/{}", stage, triple);
+    char *tsym = join(tdir, "sym");
+    fs::mkdir_all(tsym);
+    if (!error) {
+        int rc;
+        if (project_builds_archive(cfg)) {
+            char *a = fmt_str("{}/lib{}.a", cfg->out_dir, cfg->output);
+            char *syms = fmt_str("{}/sym", cfg->out_dir);
+            rc = sh("cp {} {}/ && cp {}/*.sym {}/", a, tdir, syms, tsym);
+            z::free(a); z::free(syms);
+            if (!rc && project_builds_shared(cfg)) {
+                char *so = fmt_str("{}/lib{}.so", cfg->out_dir, cfg->output);
+                rc = sh("cp {} {}/", so, tdir);
+                z::free(so);
+            }
+        } else {
+            char *so = fmt_str("{}/lib{}.so", cfg->out_dir, cfg->output);
+            rc = sh("cp {} {}/ && cp {}/*.sym {}/", so, tdir, cfg->out_dir, tdir);
+            z::free(so);
+        }
+        if (rc != 0) error = string::dup("cannot copy the built library into the package");
+    }
+    z::free(tsym); z::free(tdir);
+    char *outdir = join(cfg->out_dir, "pkg");
+    char *file = fmt_str("{}/{}-{}.zpkg", outdir, cfg->name, version);
+    if (!error) {
+        fs::mkdir_all(outdir);
+        if (sh("tar -czf {} -C {} .", file, stage) != 0) error = fmt_str("cannot write {}", file);
+    }
+    fs::remove_all(stage);
+    z::free(stage); z::free(base); z::free(triple); z::free(outdir);
+    if (error) { z::free(file); return err(error); }
+    return ok(file);
+}
+
+static result<char *> file_sha256(const char *path) {
+    size_t len = 0;
+    result<char *> r = fs::read(path, &len);
+    if (r.error) return err(fmt_str("cannot read {}", path));
+    char *sum = hash::sha256_hex(r.val, len);
+    z::free(r.val);
+    return ok(sum);
+}
+
+result<char *> checksum(const char *path) {
+    return file_sha256(path);
+}
+
+// `zc publish`: package, then add the archive and an index entry to a
+// registry that is a local directory (or file:// URL).
+result<char *> publish(ProjectConfig *cfg, const char *registry) {
+    const char *reg = registry ? registry : "default";
+    char *url = registry_url(reg);
+    if (!url) {
+        char *cfgf = config_file();
+        char *msg = fmt_str("registry `{}` is not configured (set $ZC_REGISTRY or add it under [registries] in {})", reg, cfgf);
+        z::free(cfgf);
+        return err(msg);
+    }
+    if (is_remote(url)) {
+        char *msg = fmt_str("registry `{}` is remote ({}); publish to a local checkout of it and upload that tree", reg, url);
+        z::free(url);
+        return err(msg);
+    }
+    const char *root = local_root(url);
+    char *index_path = fmt_str("{}/index/{}.json", root, cfg->name);
+    serial::Node *index = null;
+    char *text = null;
+    if (read_text(index_path, &text)) {
+        index = json::parse(text);
+        z::free(text);
+        if (!index) {
+            char *msg = fmt_str("{}: invalid index: {}", index_path, serial::last_error());
+            z::free(index_path); z::free(url);
+            return err(msg);
+        }
+    }
+    if (index && index_version(index, cfg->version ? cfg->version : "")) {
+        char *msg = fmt_str("{} {} is already published in registry `{}`; bump [project] version", cfg->name, cfg->version, reg);
+        index->free(); z::free(index_path); z::free(url);
+        return err(msg);
+    }
+    result<char *> pr = package(cfg);
+    if (pr.error) { if (index) index->free(); z::free(index_path); z::free(url); return pr; }
+    char *archive = pr.val;
+    result<char *> sr = file_sha256(archive);
+    if (sr.error) { if (index) index->free(); z::free(index_path); z::free(url); z::free(archive); return sr; }
+    char *dest_dir = fmt_str("{}/pkg/{}", root, cfg->name);
+    fs::mkdir_all(dest_dir);
+    char *dest = fmt_str("{}/{}-{}.zpkg", dest_dir, cfg->name, cfg->version);
+    result<size_t> cr = fs::copy(archive, dest);
+    if (cr.error) {
+        char *msg = fmt_str("cannot write {}", dest);
+        if (index) index->free();
+        z::free(index_path); z::free(url); z::free(archive); z::free(dest_dir); z::free(dest); z::free(sr.val);
+        return err(msg);
+    }
+
+    if (!index) {
+        index = serial::new_object();
+        index->set("name", serial::new_string(cfg->name));
+        index->set("versions", serial::new_array());
+    }
+    serial::Node *entry = serial::new_object();
+    entry->set("version", serial::new_string(cfg->version));
+    serial::Node *deps = serial::new_object();
+    for (size_t i = 0; i < cfg->num_pkg_deps; i++) deps->set(cfg->dep_names[i], serial::new_string(cfg->dep_specs[i]));
+    entry->set("deps", deps);
+    entry->set("sha256", serial::new_string(sr.val));
+    entry->set("z_abi", serial::new_int(ZC_PKG_ABI));
+    if (cfg->description) entry->set("description", serial::new_string(cfg->description));
+    serial::Node *versions = index->get("versions");
+    if (!versions) { versions = serial::new_array(); index->set("versions", versions); }
+    versions->push(entry);
+    char *json_text = json::write(index, 2);
+    char *index_dir = fmt_str("{}/index", root);
+    fs::mkdir_all(index_dir);
+    string::String body = string::from(json_text);
+    body.push("\n");
+    fs::write(index_path, body.cstr());
+    body.free();
+    char *msg = fmt_str("{} {} to registry `{}` (sha256 {})", cfg->name, cfg->version, reg, sr.val);
+    index->free();
+    z::free(json_text); z::free(index_dir); z::free(index_path); z::free(url); z::free(archive);
+    z::free(dest_dir); z::free(dest); z::free(sr.val);
+    return ok(msg);
+}

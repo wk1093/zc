@@ -1,0 +1,222 @@
+// Child processes for parallel builds: CPU count, the running compiler's own
+// path, and starting/awaiting worker processes on POSIX and Windows.
+ns zc::proc;
+
+cdep "stdio.h";
+cdep "stdlib.h";
+cdep "string.h";
+#ifdef _WIN32
+cdep "windows.h";
+#else
+cdep "unistd.h";
+cdep "poll.h";
+cdep "sys/wait.h";
+#endif
+
+import z;
+import z::string;
+import z::vec;
+
+using namespace z;
+
+#ifdef _WIN32
+// WaitForMultipleObjects watches at most MAXIMUM_WAIT_OBJECTS handles.
+#define PROC_MAX_WORKERS 64
+#else
+#define PROC_MAX_WORKERS 4096
+#endif
+
+// A started child process.
+struct Proc {
+    long pid;
+    void *handle;   // Windows: the process handle
+    int notify;     // POSIX: read end of a pipe the child signals progress on, or -1
+};
+
+static char *proc_argv0 = null;
+
+// Remembers argv[0] for proc_self_path() where the OS cannot tell.
+void proc_set_argv0(const char *argv0) {
+    if (proc_argv0) z::free(proc_argv0);
+    proc_argv0 = argv0 ? string::dup(argv0) : null;
+}
+
+int proc_max_workers() {
+    return PROC_MAX_WORKERS;
+}
+
+// Processors this process may run on (at least 1).
+int proc_cpu_count() {
+#ifdef _WIN32
+    unsigned long n = c::GetActiveProcessorCount(0xffff);
+    if (!n) {
+        c::SYSTEM_INFO info;
+        c::GetSystemInfo(&info);
+        n = info.dwNumberOfProcessors;
+    }
+    return n > 0 ? (int)n : 1;
+#else
+    long n = c::sysconf(c::_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int)n : 1;
+#endif
+}
+
+// The running executable's path (caller frees), or null.
+char *proc_self_path() {
+    char buf[4096];
+#ifdef _WIN32
+    unsigned long n = c::GetModuleFileNameA(null, buf, (unsigned long)sizeof(buf));
+    if (n > 0 && n < sizeof(buf)) return string::dup(buf);
+#else
+    long n = c::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        return string::dup(buf);
+    }
+#endif
+    return proc_argv0 ? string::dup(proc_argv0) : null;
+}
+
+#ifdef _WIN32
+// Appends `arg` quoted the way the C runtime splits a command line.
+static void proc_quote_arg(vec::Vec<char> *cmd, const char *arg) {
+    cmd->push('"');
+    for (const char *p = arg;; p++) {
+        size_t slashes = 0;
+        while (*p == '\\') { slashes++; p++; }
+        if (!*p) {
+            for (size_t i = 0; i < slashes * 2; i++) cmd->push('\\');
+            break;
+        }
+        if (*p == '"') {
+            for (size_t i = 0; i < slashes * 2 + 1; i++) cmd->push('\\');
+        } else {
+            for (size_t i = 0; i < slashes; i++) cmd->push('\\');
+        }
+        cmd->push(*p);
+    }
+    cmd->push('"');
+}
+#endif
+
+// Runs `exe` with `argv` (null-terminated, argv[0] included) without waiting.
+// Returns 1 and fills *out, or 0.
+int proc_spawn(const char *exe, const char **argv, Proc *out) {
+    out->pid = -1;
+    out->handle = null;
+    out->notify = -1;
+    c::fflush(c::stdout);
+    c::fflush(c::stderr);
+#ifdef _WIN32
+    vec::Vec<char> cmd = vec::Vec<char>::new();
+    for (size_t i = 0; argv[i]; i++) {
+        if (i) cmd.push(' ');
+        proc_quote_arg(&cmd, argv[i]);
+    }
+    cmd.push('\0');
+    c::STARTUPINFOA si;
+    c::PROCESS_INFORMATION pi;
+    c::memset(&si, 0, sizeof(si));
+    c::memset(&pi, 0, sizeof(pi));
+    si.cb = (unsigned long)sizeof(si);
+    int ok = c::CreateProcessA(exe, cmd.data, null, null, 0, 0, null, null, &si, &pi);
+    cmd.free();
+    if (!ok) return 0;
+    c::CloseHandle(pi.hThread);
+    out->pid = (long)pi.dwProcessId;
+    out->handle = (void *)pi.hProcess;
+    return 1;
+#else
+    int pid = c::fork();
+    if (pid < 0) return 0;
+    if (pid == 0) {
+        c::execv(exe, (char *const *)argv);
+        c::_exit(127);
+    }
+    out->pid = pid;
+    return 1;
+#endif
+}
+
+// Waits for one of `procs` to end. Returns its slot (and closes it), or -1
+// when waiting failed. *code is the exit status, or -1 when the process
+// died abnormally; *sig is then the POSIX signal (0 when unknown).
+long proc_wait_any(const Proc *procs, size_t count, int *code, int *sig) {
+    *code = -1;
+    *sig = 0;
+    if (!count) return -1;
+#ifdef _WIN32
+    void *handles[PROC_MAX_WORKERS];
+    size_t n = count < PROC_MAX_WORKERS ? count : PROC_MAX_WORKERS;
+    for (size_t i = 0; i < n; i++) handles[i] = procs[i].handle;
+    unsigned long r = c::WaitForMultipleObjects((unsigned long)n, (c::HANDLE *)handles, 0, 0xffffffff);
+    if (r >= (unsigned long)n) return -1;
+    unsigned long status = 0;
+    if (c::GetExitCodeProcess((c::HANDLE)procs[r].handle, &status) && status <= 255) *code = (int)status;
+    c::CloseHandle((c::HANDLE)procs[r].handle);
+    return (long)r;
+#else
+    while (1) {
+        int status = 0;
+        int pid = c::waitpid(-1, &status, 0);
+        if (pid < 0) return -1;
+        for (size_t i = 0; i < count; i++) {
+            if (procs[i].pid != pid) continue;
+            if ((status & 0x7f) == 0) *code = (status >> 8) & 0xff;
+            else *sig = status & 0x7f;
+            return (long)i;
+        }
+    }
+#endif
+    return -1;
+}
+
+// Like proc_wait_any, but also wakes when a child writes a byte to its
+// `notify` pipe. Returns the slot, with *progress = 1 when the child is still
+// running and only reported progress. A child's pipe reaches end of file when
+// it exits; the pipe is then closed and the exit is reported as by
+// proc_wait_any. Without notify pipes it is proc_wait_any.
+long proc_wait_event(Proc *procs, size_t count, int *code, int *sig, int *progress) {
+    *progress = 0;
+#ifdef _WIN32
+    return proc_wait_any(procs, count, code, sig);
+#else
+    size_t piped = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (procs[i].notify >= 0) piped++;
+    }
+    if (piped != count) return proc_wait_any(procs, count, code, sig);
+    *code = -1;
+    *sig = 0;
+    if (!count) return -1;
+    c::struct_pollfd *fds = (c::struct_pollfd *)z::calloc(count, sizeof(c::struct_pollfd));
+    for (size_t i = 0; i < count; i++) {
+        fds[i].fd = procs[i].notify;
+        fds[i].events = c::POLLIN;
+    }
+    long slot = -1;
+    while (slot < 0) {
+        int n = c::poll(fds, (c::nfds_t)count, -1);
+        if (n < 0) {
+            z::free(fds);
+            return proc_wait_any(procs, count, code, sig);
+        }
+        for (size_t i = 0; i < count && slot < 0; i++) {
+            if (fds[i].revents) slot = (long)i;
+        }
+    }
+    z::free(fds);
+    char byte;
+    if (c::read(procs[slot].notify, &byte, 1) == 1) {
+        *progress = 1;
+        return slot;
+    }
+    c::close(procs[slot].notify);
+    procs[slot].notify = -1;
+    int status = 0;
+    if (c::waitpid((int)procs[slot].pid, &status, 0) < 0) return -1;
+    if ((status & 0x7f) == 0) *code = (status >> 8) & 0xff;
+    else *sig = status & 0x7f;
+    return slot;
+#endif
+}

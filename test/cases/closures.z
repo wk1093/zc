@@ -1,0 +1,99 @@
+// @backends: llvm c native
+import z::io;
+import z::vec;
+
+struct Big { int a[8]; };
+struct Counter { int n; };
+
+void Counter::bump_by(int k) {
+    auto f = fn() { self->n += k; };
+    f();
+    f();
+}
+
+int apply(fn<int(int)> f, int x) { return f(x); }
+void each(int[:] xs, fn<void(int)> f) { for (int x in xs) f(x); }
+int twice(int x) { return x * 2; }
+
+generic<T> T sum_with(T[:] xs, fn<T(T)> f) {
+    T s = 0;
+    for (T x in xs) s += f(x);
+    return s;
+}
+
+fn<int(int)> pick(bool dbl) {
+    if (dbl) return fn(int x) { return x * 2; };
+    return null;
+}
+
+struct Handler { fn<int(int)> on; };
+
+const char *greet(fn<const char *(int)> name, int i) { return name(i); }
+int twice_inc(int x) { return x * 2 + 1; }
+fn<fn<int(int)>(bool)> chooser() { return pick; }
+
+int c::main() {
+    int k = 5;
+    auto add = fn<int>(int x) { return x + k; };
+    io::println("add {}", add(10));
+    io::println("apply {}", apply(add, 1));
+    io::println("inline {}", apply(fn(int x) { return x * x; }, 7));
+    io::println("thunk {}", apply(twice, 21));
+
+    int xs[4] = {1, 2, 3, 4};
+    int total = 0;
+    each(xs, fn[&total](int x) { total += x; });
+    io::println("total {}", total);
+
+    Big b = {};
+    for (int i = 0; i < 8; i++) b.a[i] = i;
+    auto big = fn() { int s = 0; for (int x in b.a) s += x; return s; };
+    io::println("big {}", big());
+
+    int counter = 3;
+    auto bump = fn[counter]() { counter++; return counter; };
+    bump();
+    io::println("copy {} {}", bump(), counter);
+
+    auto outer = fn(int a) { return fn(int b) { return a * 100 + b; }(a + 1); };
+    io::println("nested {}", outer(4));
+
+    auto mk = fn(int n) { return fn(int x) { return x + n; }; };
+    auto add3 = mk(3);
+    io::println("mk {}", add3(4));
+
+    fn<int(int)> g = null;
+    g = add;
+    io::println("fn value {}", g(1));
+    io::println("picked {} {}", pick(true)(8), pick(false) == null);
+
+    Handler h = {fn(int x) { return -x; }};
+    io::println("field {}", h.on(9));
+
+    Counter c = {0};
+    c.bump_by(5);
+    io::println("method {}", c.n);
+    io::println("generic {}", sum_with<int>(xs, fn(int x) { return x * x; }));
+
+    vec::Vec<int> v = vec::Vec<int>::new();
+    auto push = fn[&v](int x) { v.push(x); };
+    for (int i = 0; i < 4; i++) push(i * 10);
+    io::println("vec len {}", v.length);
+    v.free();
+    io::println("immediate {}", fn(int a, int b) { return a - b; }(10, 4));
+
+    vec::Vec<fn<int(int)>> fs = vec::Vec<fn<int(int)>>::new();
+    fs.push(twice);
+    fs.push(twice_inc);
+    int acc = 0;
+    for (auto f in fs) acc = f(acc + 1);
+    io::println("fn vec {}", acc);
+    fs.free();
+    int hits = 0;
+    auto count = fn<long>[&hits](int a) { hits += a; return hits; };
+    count(2);
+    io::println("explicit {} {}", count(3), hits);
+    io::println("ptr ret {}", greet(fn<const char *>(int i) { return i ? "yes" : "no"; }, 1));
+    io::println("fn ret fn {}", chooser()(true)(5));
+    return 0;
+}

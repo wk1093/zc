@@ -1,0 +1,7 @@
+import z::io;
+
+int c::main() {
+    io::println("Hello World {}!", 42);
+
+    return 0;
+}

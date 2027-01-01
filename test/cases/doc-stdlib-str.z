@@ -1,0 +1,23 @@
+// From docs/stdlib.md, the `z::string` example.
+import z;
+import z::io;
+import z::string;
+import z::cstdio;
+
+void greet(str name) { io::println("hello, {} ({} chars)", name, name.len); }
+
+int c::main() {
+    greet("bob");                                // literal -> str
+    string::String s = string::String::from("  Ada  ");
+    defer s.free();
+    s.trim();
+    greet(s);                                     // String -> str
+    cstdio::puts(s);                              // String -> const char * (NUL-terminated)
+
+    str line = "key = value";
+    str k, v;
+    if (line.split_once("=", &k, &v)) io::println("[{}] [{}]", k.trim(), v.trim());
+    char *c = string::to_cstr(v.trim());          // str -> heap C string (free it)
+    z::free(c);
+    return 0;
+}

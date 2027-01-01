@@ -1,0 +1,9 @@
+[project]
+name = particlesim
+target = exe
+output = particlesim
+
+[build]
+src = src
+out = build
+ldflags = -lraylib

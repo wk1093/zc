@@ -1,0 +1,108 @@
+{
+  "name": "zc-syntax",
+  "displayName": "ZC Language Support",
+  "description": "Syntax highlighting and LSP client support for the Z language (zc).",
+  "version": "0.0.1",
+  "publisher": "local",
+  "main": "./extension.js",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Syntax highlighting remains available. The language server runs only in trusted workspaces."
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "zc.restartLanguageServer",
+        "title": "ZC: Restart Language Server"
+      }
+    ],
+    "configuration": {
+      "title": "ZC",
+      "properties": {
+        "zc.languageServer.command": {
+          "type": "string",
+          "default": "zc",
+          "description": "Path to the ZC executable (defaults to zc on PATH). Leave empty to disable the language server."
+        },
+        "zc.languageServer.args": {
+          "type": "array",
+          "default": [
+            "lsp"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "Arguments passed to the ZC language server command. ${workspaceFolder} is supported."
+        },
+        "zc.languageServer.cwd": {
+          "type": "string",
+          "default": "${workspaceFolder}",
+          "description": "Working directory for the ZC language server. ${workspaceFolder} is supported."
+        }
+      }
+    },
+    "languages": [
+      {
+        "id": "zc",
+        "aliases": [
+          "Z",
+          "zc"
+        ],
+        "extensions": [
+          ".z"
+        ],
+        "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "zc-config",
+        "aliases": [
+          "ZC Config",
+          "zgen",
+          "zproj"
+        ],
+        "extensions": [
+          ".zgen",
+          ".zproj"
+        ],
+        "configuration": "./zc-config-language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "zc",
+        "scopeName": "source.zc",
+        "path": "./syntaxes/zc.tmLanguage.json"
+      },
+      {
+        "scopeName": "source.zc.injection",
+        "path": "./syntaxes/zc.injection.tmLanguage.json",
+        "injectTo": [
+          "source.zc"
+        ]
+      },
+      {
+        "language": "zc-config",
+        "scopeName": "source.zc-config",
+        "path": "./syntaxes/zc-config.tmLanguage.json"
+      }
+    ],
+    "themes": [
+      {
+        "label": "ZC Default",
+        "uiTheme": "vs-dark",
+        "path": "./themes/zc-color-theme.json"
+      }
+    ]
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

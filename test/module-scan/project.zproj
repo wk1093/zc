@@ -1,0 +1,8 @@
+[project]
+name = modulescan
+target = exe
+output = modulescan
+
+[build]
+src = src
+out = build

@@ -1,0 +1,430 @@
+// JSON (RFC 8259) for Z values and serial::Node trees.
+//
+//     char *text = json::encode(user);          // {"id":1,"name":"ada"}
+//     char *pretty = json::encode_pretty(user); // indented with two spaces
+//     User back = {};
+//     if (!json::decode(text, &back)) io::eprintf("%s\n", serial::last_error());
+//
+// Struct fields use their `json:"..."` tags. Returned strings are owned by the
+// caller (z::free).
+ns z::json;
+
+import z;
+import z::reflect;
+import z::serial;
+import z::string;
+import cstring;
+import cstdio;
+import cstdlib;
+
+// ---- Writing ----
+
+static void write_string(string::String *out, const char *s, size_t n) {
+    out->push_char('"');
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"') out->push("\\\"");
+        else if (c == '\\') out->push("\\\\");
+        else if (c == '\n') out->push("\\n");
+        else if (c == '\r') out->push("\\r");
+        else if (c == '\t') out->push("\\t");
+        else if (c == '\b') out->push("\\b");
+        else if (c == '\f') out->push("\\f");
+        else if (c < 0x20) {
+            char tmp[8];
+            cstdio::snprintf(tmp, sizeof(tmp), "\\u%04x", (unsigned int)c);
+            out->push(tmp);
+        } else {
+            out->push_char((char)c);
+        }
+    }
+    out->push_char('"');
+}
+
+static void newline(string::String *out, int indent, int level) {
+    if (indent <= 0) return;
+    out->push_char('\n');
+    for (int i = 0; i < indent * level; i++) out->push_char(' ');
+}
+
+static void write_node(string::String *out, const serial::Node *n, int indent, int level) {
+    switch (n->kind) {
+    case serial::SERIAL_NULL:
+        out->push("null");
+        return;
+    case serial::SERIAL_BOOL:
+        out->push(n->b ? "true" : "false");
+        return;
+    case serial::SERIAL_INT: {
+        char tmp[32];
+        if (n->is_unsigned) cstdio::snprintf(tmp, sizeof(tmp), "%llu", (unsigned long long)n->i);
+        else cstdio::snprintf(tmp, sizeof(tmp), "%lld", n->i);
+        out->push(tmp);
+        return;
+    }
+    case serial::SERIAL_FLOAT: {
+        char tmp[40];
+        if (serial::format_float(n->f, tmp, sizeof(tmp))) out->push(tmp);
+        else out->push("null");
+        return;
+    }
+    case serial::SERIAL_STRING:
+        write_string(out, n->s, n->len);
+        return;
+    case serial::SERIAL_ARRAY:
+        if (!n->count) {
+            out->push("[]");
+            return;
+        }
+        out->push_char('[');
+        for (size_t i = 0; i < n->count; i++) {
+            if (i) out->push_char(',');
+            newline(out, indent, level + 1);
+            write_node(out, n->items[i], indent, level + 1);
+        }
+        newline(out, indent, level);
+        out->push_char(']');
+        return;
+    case serial::SERIAL_OBJECT:
+        if (!n->count) {
+            out->push("{}");
+            return;
+        }
+        out->push_char('{');
+        for (size_t i = 0; i < n->count; i++) {
+            if (i) out->push_char(',');
+            newline(out, indent, level + 1);
+            write_string(out, n->keys[i], cstring::strlen(n->keys[i]));
+            out->push(indent > 0 ? ": " : ":");
+            write_node(out, n->items[i], indent, level + 1);
+        }
+        newline(out, indent, level);
+        out->push_char('}');
+        return;
+    }
+}
+
+// The JSON text of a node tree; `indent` > 0 pretty-prints with that many
+// spaces per level. NaN and infinities are written as null.
+char *write(const serial::Node *n, int indent) {
+    string::String out = string::new();
+    if (n) write_node(&out, n, indent, 0);
+    else out.push("null");
+    return out.take();
+}
+
+static char *encode_with(reflect::Args args, int indent) {
+    if (!args.count) {
+        serial::clear_error();
+        serial::fail("json: no value to encode");
+        return null;
+    }
+    serial::Node *n = serial::to_node(args.items[0], "json");
+    if (!n) return null;
+    char *text = write(n, indent);
+    n->free();
+    return text;
+}
+
+// The compact JSON text of the first argument, or null on error.
+char *encode(...args) {
+    return encode_with(args, 0);
+}
+
+// Indented JSON (two spaces per level).
+char *encode_pretty(...args) {
+    return encode_with(args, 2);
+}
+
+// ---- Parsing ----
+
+struct Parser {
+    const char *src;
+    size_t pos;
+    size_t len;
+    int depth;
+};
+
+static int fail_at(Parser *p, const char *what) {
+    size_t line = 1;
+    size_t col = 1;
+    for (size_t i = 0; i < p->pos && i < p->len; i++) {
+        if (p->src[i] == '\n') {
+            line++;
+            col = 1;
+        } else {
+            col++;
+        }
+    }
+    return serial::fail("json: {} at line {}, column {}", what, line, col);
+}
+
+static void skip_ws(Parser *p) {
+    while (p->pos < p->len) {
+        char c = p->src[p->pos];
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r') break;
+        p->pos++;
+    }
+}
+
+static int hex4(Parser *p, unsigned int *out) {
+    if (p->pos + 4 > p->len) return 0;
+    unsigned int v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = p->src[p->pos + i];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= (unsigned int)(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= (unsigned int)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= (unsigned int)(c - 'A' + 10);
+        else return 0;
+    }
+    p->pos += 4;
+    *out = v;
+    return 1;
+}
+
+static serial::Node *parse_string(Parser *p) {
+    p->pos++;
+    string::String out = string::new();
+    while (1) {
+        if (p->pos >= p->len) {
+            out.free();
+            fail_at(p, "unterminated string");
+            return null;
+        }
+        char c = p->src[p->pos];
+        if (c == '"') {
+            p->pos++;
+            break;
+        }
+        if ((unsigned char)c < 0x20) {
+            out.free();
+            fail_at(p, "control character in string");
+            return null;
+        }
+        if (c != '\\') {
+            out.push_char(c);
+            p->pos++;
+            continue;
+        }
+        p->pos++;
+        char e = p->pos < p->len ? p->src[p->pos] : 0;
+        p->pos++;
+        if (e == '"') out.push_char('"');
+        else if (e == '\\') out.push_char('\\');
+        else if (e == '/') out.push_char('/');
+        else if (e == 'b') out.push_char('\b');
+        else if (e == 'f') out.push_char('\f');
+        else if (e == 'n') out.push_char('\n');
+        else if (e == 'r') out.push_char('\r');
+        else if (e == 't') out.push_char('\t');
+        else if (e == 'u') {
+            unsigned int cp;
+            if (!hex4(p, &cp)) {
+                out.free();
+                fail_at(p, "invalid \\u escape");
+                return null;
+            }
+            if (cp >= 0xD800 && cp <= 0xDBFF && p->pos + 1 < p->len && p->src[p->pos] == '\\' && p->src[p->pos + 1] == 'u') {
+                size_t save = p->pos;
+                p->pos += 2;
+                unsigned int lo;
+                if (hex4(p, &lo) && lo >= 0xDC00 && lo <= 0xDFFF) cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                else p->pos = save;
+            }
+            char buf[4];
+            int n = serial::utf8_encode(cp, buf);
+            out.push_n(buf, (size_t)n);
+        } else {
+            p->pos--;
+            out.free();
+            fail_at(p, "invalid escape in string");
+            return null;
+        }
+    }
+    serial::Node *n = serial::new_string_n(out.data ? out.data : "", out.len);
+    out.free();
+    return n;
+}
+
+static serial::Node *parse_number(Parser *p) {
+    size_t start = p->pos;
+    int is_float = 0;
+    if (p->src[p->pos] == '-') p->pos++;
+    if (p->pos >= p->len || p->src[p->pos] < '0' || p->src[p->pos] > '9') {
+        fail_at(p, "invalid number");
+        return null;
+    }
+    if (p->src[p->pos] == '0' && p->pos + 1 < p->len && p->src[p->pos + 1] >= '0' && p->src[p->pos + 1] <= '9') {
+        fail_at(p, "leading zero in number");
+        return null;
+    }
+    while (p->pos < p->len) {
+        char c = p->src[p->pos];
+        if (c >= '0' && c <= '9') {
+            p->pos++;
+        } else if (c == '.' || c == 'e' || c == 'E' || ((c == '+' || c == '-') && is_float)) {
+            is_float = 1;
+            p->pos++;
+        } else {
+            break;
+        }
+    }
+    size_t n = p->pos - start;
+    char tmp[64];
+    if (n >= sizeof(tmp)) {
+        fail_at(p, "number too long");
+        return null;
+    }
+    cstring::memcpy(tmp, p->src + start, n);
+    tmp[n] = 0;
+    if (!is_float) {
+        long long v;
+        int uns;
+        if (serial::parse_integer(tmp, n, 0, &v, &uns)) {
+            serial::Node *node = serial::new_int(v);
+            node->is_unsigned = uns;
+            return node;
+        }
+    }
+    char *end;
+    double d = cstdlib::strtod(tmp, &end);
+    if (*end) {
+        p->pos = start + (size_t)(end - tmp);
+        fail_at(p, "invalid number");
+        return null;
+    }
+    return serial::new_float(d);
+}
+
+static int literal(Parser *p, const char *word) {
+    size_t n = cstring::strlen(word);
+    if (p->pos + n > p->len || cstring::strncmp(p->src + p->pos, word, n) != 0) return 0;
+    p->pos += n;
+    return 1;
+}
+
+static serial::Node *parse_value(Parser *p) {
+    skip_ws(p);
+    if (p->pos >= p->len) {
+        fail_at(p, "unexpected end of input");
+        return null;
+    }
+    if (++p->depth > 512) {
+        fail_at(p, "nesting too deep");
+        return null;
+    }
+    serial::Node *out = null;
+    char c = p->src[p->pos];
+    if (c == '{') {
+        p->pos++;
+        out = serial::new_object();
+        skip_ws(p);
+        if (p->pos < p->len && p->src[p->pos] == '}') {
+            p->pos++;
+        } else {
+            while (1) {
+                skip_ws(p);
+                if (p->pos >= p->len || p->src[p->pos] != '"') {
+                    fail_at(p, "expected a string key");
+                    out->free();
+                    return null;
+                }
+                serial::Node *key = parse_string(p);
+                if (!key) { out->free(); return null; }
+                skip_ws(p);
+                if (p->pos >= p->len || p->src[p->pos] != ':') {
+                    key->free();
+                    out->free();
+                    fail_at(p, "expected `:` after the key");
+                    return null;
+                }
+                p->pos++;
+                serial::Node *value = parse_value(p);
+                if (!value) { key->free(); out->free(); return null; }
+                out->set(key->s, value);
+                key->free();
+                skip_ws(p);
+                if (p->pos < p->len && p->src[p->pos] == ',') { p->pos++; continue; }
+                if (p->pos < p->len && p->src[p->pos] == '}') { p->pos++; break; }
+                fail_at(p, "expected `,` or `}` in object");
+                out->free();
+                return null;
+            }
+        }
+    } else if (c == '[') {
+        p->pos++;
+        out = serial::new_array();
+        skip_ws(p);
+        if (p->pos < p->len && p->src[p->pos] == ']') {
+            p->pos++;
+        } else {
+            while (1) {
+                serial::Node *value = parse_value(p);
+                if (!value) { out->free(); return null; }
+                out->push(value);
+                skip_ws(p);
+                if (p->pos < p->len && p->src[p->pos] == ',') { p->pos++; continue; }
+                if (p->pos < p->len && p->src[p->pos] == ']') { p->pos++; break; }
+                fail_at(p, "expected `,` or `]` in array");
+                out->free();
+                return null;
+            }
+        }
+    } else if (c == '"') {
+        out = parse_string(p);
+    } else if (c == '-' || (c >= '0' && c <= '9')) {
+        out = parse_number(p);
+    } else if (literal(p, "true")) {
+        out = serial::new_bool(1);
+    } else if (literal(p, "false")) {
+        out = serial::new_bool(0);
+    } else if (literal(p, "null")) {
+        out = serial::new_null();
+    } else {
+        fail_at(p, "unexpected character");
+        return null;
+    }
+    p->depth--;
+    return out;
+}
+
+// Parses `len` bytes of JSON text. Returns null on error (see serial::last_error()).
+serial::Node *parse_n(const char *text, size_t len) {
+    serial::clear_error();
+    Parser p;
+    p.src = text;
+    p.pos = 0;
+    p.len = len;
+    p.depth = 0;
+    serial::Node *n = parse_value(&p);
+    if (!n) return null;
+    skip_ws(&p);
+    if (p.pos < p.len) {
+        n->free();
+        fail_at(&p, "unexpected text after the value");
+        return null;
+    }
+    return n;
+}
+
+serial::Node *parse(const char *text) {
+    if (!text) {
+        serial::clear_error();
+        serial::fail("json: no input");
+        return null;
+    }
+    return parse_n(text, cstring::strlen(text));
+}
+
+// Parses `text` and stores it into `*args[0]`: `json::decode(text, &user)`.
+// Returns 1 on success; on failure serial::last_error() describes the problem.
+int decode(const char *text, ...args) {
+    reflect::Any target;
+    if (!serial::target_of(args, &target)) return 0;
+    serial::Node *n = parse(text);
+    if (!n) return 0;
+    int ok = serial::from_node(n, target, "json");
+    n->free();
+    return ok;
+}

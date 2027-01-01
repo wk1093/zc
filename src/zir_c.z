@@ -1,0 +1,955 @@
+ns zc::zir_c;
+
+// ZIR -> self-contained C.
+//
+// The output only includes <stdarg.h> and relies on nothing but the target
+// layout ZIR was built for: every record that crosses a call boundary is
+// re-declared with the exact size/alignment (checked at compile time), all
+// other memory is plain bytes accessed through may_alias scalar types, and
+// integers are unsigned so arithmetic wraps exactly like LLVM's. Compile the
+// result with -fno-strict-aliasing -fwrapv for belt and braces.
+
+cdep "stdio.h";
+cdep "stdarg.h";
+cdep "stdlib.h";
+cdep "string.h";
+
+import z;
+import z::string;
+import zc::mangle as ::;
+import zc::zir as ::;
+
+using namespace z;
+using namespace zc;
+
+struct CW {
+    ZMod *m;
+    char *error;
+    int *rec_state;     // per type: 0 = not emitted, 1 = in progress, 2 = done
+    const char **cname; // per symbol: C identifier
+    StrBuf types;
+    int uses_i128;
+    int uses_ld;       // bit width of `long double` if used (80 or 128)
+    // current function
+    ZFunc *f;
+    ZSig *sig;
+};
+
+static void cw_fail(CW *w, const char *fmt, ...) {
+    if (w->error) return;
+    char message[1024];
+    c::va_list ap;
+    c::va_start(ap, fmt);
+    c::vsnprintf(message, sizeof(message), fmt, ap);
+    c::va_end(ap);
+    w->error = string::dup(message);
+}
+
+// ---- Types ----
+
+static ZType *ty_of(CW *w, int ty) {
+    return &w->m->types[ty];
+}
+
+static int is_agg(CW *w, int ty) {
+    int k = ty_of(w, ty)->kind;
+    return k == ZT_RECORD || k == ZT_ARRAY;
+}
+
+static int int_bits(CW *w, int ty) {
+    int bits = ty_of(w, ty)->bits;
+    return bits <= 8 ? 8 : bits;
+}
+
+// Storage type of a scalar ZIR type: integers are unsigned.
+static const char *cty(CW *w, int ty) {
+    ZType *t = ty_of(w, ty);
+    if (t->kind == ZT_VOID) return "void";
+    if (t->kind == ZT_PTR) return "char *";
+    if (t->kind == ZT_FLOAT) {
+        if (t->bits == 32) return "float";
+        if (t->bits == 64) return "double";
+        w->uses_ld = t->bits;
+        return "long double";
+    }
+    if (t->kind == ZT_INT) {
+        int bits = int_bits(w, ty);
+        if (bits == 128) w->uses_i128 = 1;
+        return zir_fmt(w->m, "zir_u%d", bits);
+    }
+    return zir_fmt(w->m, "%s zr_%d", t->is_union ? "union" : "struct", ty);
+}
+
+// Short scalar tag used by the may_alias / packed access typedefs.
+static const char *access_tag(CW *w, int ty) {
+    ZType *t = ty_of(w, ty);
+    if (t->kind == ZT_PTR) return "ptr";
+    if (t->kind == ZT_FLOAT) return zir_fmt(w->m, "f%d", t->bits);
+    if (int_bits(w, ty) == 128) w->uses_i128 = 1;
+    return zir_fmt(w->m, "u%d", int_bits(w, ty));
+}
+
+static const char *signed_ty(CW *w, int ty) {
+    return zir_fmt(w->m, "zir_i%d", int_bits(w, ty));
+}
+
+static void emit_record(CW *w, int ty);
+
+// Type used in function signatures: small integers carry their C
+// signedness so the C compiler extends them like clang would.
+static const char *sig_cty(CW *w, int ty, int ext) {
+    ZType *t = ty_of(w, ty);
+    if (t->kind == ZT_INT) {
+        if (ext == ZE_ZEXT || ext == ZE_BOOL || ext == ZE_ZEXT32) return cty(w, ty);
+        return signed_ty(w, ty);
+    }
+    if (t->kind == ZT_RECORD) emit_record(w, ty);
+    else if (t->kind == ZT_ARRAY) cw_fail(w, "the C backend cannot pass arrays by value");
+    return cty(w, ty);
+}
+
+// Declarator "T name[a][b]" for a record member.
+static void member_decl(CW *w, StrBuf *out, int ty, const char *name) {
+    int base = ty;
+    StrBuf dims; dims.init();
+    while (ty_of(w, base)->kind == ZT_ARRAY) {
+        zir_buf_fmt(&dims, "[%lld]", ty_of(w, base)->count);
+        base = ty_of(w, base)->elem;
+    }
+    if (ty_of(w, base)->kind == ZT_RECORD) emit_record(w, base);
+    zir_buf_fmt(out, "%s %s%s", cty(w, base), name, dims.as_str());
+    dims.drop();
+}
+
+struct CMember {
+    long long off;
+    long long size;
+    long long align;
+    int ty;             // -1: byte run (bitfields)
+};
+
+static long long align_up(long long v, long long a) {
+    if (a <= 1) return v;
+    return (v + a - 1) / a * a;
+}
+
+static long long pow2_dividing(long long v, long long cap) {
+    long long r = 1;
+    while (r < cap && v % (r * 2) == 0) r *= 2;
+    return r;
+}
+
+// Re-declares a record with exactly the layout ZIR recorded, mirroring its
+// member types so the C compiler classifies it for calls like clang does.
+static void emit_record(CW *w, int ty) {
+    if (w->rec_state[ty] == 2) return;
+    if (w->rec_state[ty] == 1) {
+        cw_fail(w, "recursive record layout");
+        return;
+    }
+    w->rec_state[ty] = 1;
+    ZMod *m = w->m;
+    int nf = ty_of(w, ty)->nfields;
+    int is_union = ty_of(w, ty)->is_union;
+    long long size = ty_of(w, ty)->size;
+    long long align = ty_of(w, ty)->align < 1 ? 1 : ty_of(w, ty)->align;
+    CMember *mem = (CMember *)zir_alloc(m, (size_t)(nf + 1) * sizeof(CMember));
+    int n = 0;
+    for (int i = 0; i < nf; i++) {
+        ZField f = ty_of(w, ty)->fields[i];
+        if (f.bit_width > 0) {
+            long long first = f.off + f.bit_off / 8;
+            long long last = f.off + (f.bit_off + f.bit_width - 1) / 8;
+            if (!is_union && n > 0 && mem[n - 1].ty < 0 && mem[n - 1].off + mem[n - 1].size > first) {
+                long long end = mem[n - 1].off + mem[n - 1].size;
+                if (last + 1 > end) mem[n - 1].size = last + 1 - mem[n - 1].off;
+                continue;
+            }
+            mem[n].off = first;
+            mem[n].size = last + 1 - first;
+            mem[n].align = 1;
+            mem[n].ty = -1;
+            n++;
+            continue;
+        }
+        long long fsize = ty_of(w, f.ty)->size;
+        if (fsize <= 0) continue;
+        mem[n].off = f.off;
+        mem[n].size = fsize;
+        mem[n].align = ty_of(w, f.ty)->align < 1 ? 1 : ty_of(w, f.ty)->align;
+        mem[n].ty = f.ty;
+        n++;
+    }
+    // Sort by offset (insertion sort keeps declaration order for ties).
+    for (int i = 1; i < n; i++) {
+        CMember cur = mem[i];
+        int j = i - 1;
+        while (j >= 0 && mem[j].off > cur.off) {
+            mem[j + 1] = mem[j];
+            j--;
+        }
+        mem[j + 1] = cur;
+    }
+    // Packed when natural placement would move a member or over-align.
+    int packed = 0;
+    long long cur = 0;
+    for (int i = 0; i < n; i++) {
+        if (mem[i].align > align) packed = 1;
+        if (!is_union && align_up(cur, mem[i].align) > mem[i].off) packed = 1;
+        if (!is_union) cur = mem[i].off + mem[i].size;
+    }
+    StrBuf body; body.init();
+    cur = 0;
+    long long max_align = 1;
+    long long max_end = 0;
+    int pad = 0;
+    for (int i = 0; i < n && !w->error; i++) {
+        long long a = packed ? 1 : mem[i].align;
+        const char *attr = "";
+        if (!is_union) {
+            long long pos = align_up(cur, a);
+            if (pos < mem[i].off) {
+                long long r = pow2_dividing(mem[i].off, align);
+                if (r > a && align_up(cur, r) == mem[i].off) {
+                    attr = zir_fmt(m, " ZIR_ALIGNED(%lld)", r);
+                    a = r;
+                } else {
+                    zir_buf_fmt(&body, "    unsigned char zp%d[%lld];\n", pad++, mem[i].off - cur);
+                }
+            } else if (pos > mem[i].off) {
+                cw_fail(w, "the C backend cannot reproduce the layout of record '%s'",
+                        ty_of(w, ty)->name ? ty_of(w, ty)->name : "?");
+                break;
+            }
+        }
+        body.push("    ");
+        const char *name = zir_fmt(m, "zf%d", i);
+        if (mem[i].ty < 0) zir_buf_fmt(&body, "unsigned char %s[%lld]", name, mem[i].size);
+        else member_decl(w, &body, mem[i].ty, name);
+        body.push(attr);
+        body.push(";\n");
+        if (a > max_align) max_align = a;
+        cur = mem[i].off + mem[i].size;
+        if (cur > max_end) max_end = cur;
+    }
+    if (max_end < size) {
+        long long natural = align_up(max_end, align);
+        if (natural < size || n == 0) {
+            if (is_union) zir_buf_fmt(&body, "    unsigned char zp%d[%lld];\n", pad++, size);
+            else zir_buf_fmt(&body, "    unsigned char zp%d[%lld];\n", pad++, size - max_end);
+        }
+    }
+    StrBuf *out = &w->types;
+    zir_buf_fmt(out, "%s ZIR_MAY_ALIAS%s zr_%d {\n", is_union ? "union" : "struct", packed ? " ZIR_PACKED" : "", ty);
+    out.push(body.as_str());
+    out.push("}");
+    if (max_align != align || packed) zir_buf_fmt(out, " ZIR_ALIGNED(%lld)", align);
+    out.push(";\n");
+    zir_buf_fmt(out, "typedef char zir_chk_r%d[(sizeof(%s zr_%d) == %lld && ZIR_ALIGNOF(%s zr_%d) == %lld) ? 1 : -1];\n",
+                ty, is_union ? "union" : "struct", ty, size, is_union ? "union" : "struct", ty, align);
+    body.drop();
+    w->rec_state[ty] = 2;
+}
+
+// "struct zr_N" or "union zr_N".
+static const char *rec_ty(CW *w, int ty) {
+    emit_record(w, ty);
+    return zir_fmt(w->m, "%s zr_%d", ty_of(w, ty)->is_union ? "union" : "struct", ty);
+}
+
+static const char *val_ty(CW *w, int ty, int ext) {
+    if (ty_of(w, ty)->kind == ZT_RECORD) return rec_ty(w, ty);
+    return sig_cty(w, ty, ext);
+}
+
+// ---- Symbols ----
+
+static int is_ident(const char *s) {
+    if (!*s) return 0;
+    if (!((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') || *s == '_')) return 0;
+    for (const char *p = s; *p; p++) {
+        char ch = *p;
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_')) return 0;
+    }
+    const char *kw[] = {
+        "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum",
+        "extern", "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return",
+        "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void",
+        "volatile", "while", "bool", "true", "false", "nullptr", "alignas", "alignof", "constexpr",
+        "static_assert", "thread_local", "typeof", "typeof_unqual", "asm", "typeof", null
+    };
+    for (int i = 0; kw[i]; i++) {
+        if (c::strcmp(s, kw[i]) == 0) return 0;
+    }
+    if (c::strncmp(s, "zir_", 4) == 0 || c::strncmp(s, "ZIR_", 4) == 0) return 0;
+    return 1;
+}
+
+// asm label for symbols whose name is not a usable C identifier.
+static const char *asm_label(CW *w, int sym) {
+    const char *name = w->m->syms[sym].name;
+    if (is_ident(name)) return "";
+    StrBuf b; b.init();
+    b.push(" __asm__(\"");
+    const char *p = name;
+    if (*p == '\x01') p++;
+    else if (w->m->darwin) b.push("_");
+    for (; *p; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch == '"' || ch == '\\') {
+            b.push_char('\\');
+            b.push_char((char)ch);
+        } else if (ch < 32 || ch >= 127) {
+            zir_buf_fmt(&b, "\\%03o", ch);
+        } else {
+            b.push_char((char)ch);
+        }
+    }
+    b.push("\")");
+    char *out = zir_strdup(w->m, b.as_str());
+    b.drop();
+    return out;
+}
+
+// C requires `char **` for main's argv/envp; ZIR only has an opaque pointer type.
+static int main_argv(CW *w, const char *name, int sig, int i) {
+    return name && i >= 1 && strcmp(name, "main") == 0 && ty_of(w, w->m->sigs[sig].params[i])->kind == ZT_PTR;
+}
+
+// Function type "RT (*)(P...)" (or a declarator when `name` is set).
+static const char *fn_type(CW *w, int sig, const char *name, int named_params) {
+    ZSig *s = &w->m->sigs[sig];
+    StrBuf b; b.init();
+    const char *rt = s->ret >= 0 && ty_of(w, s->ret)->kind != ZT_VOID ? val_ty(w, s->ret, s->ret_ext) : "void";
+    if (name) zir_buf_fmt(&b, "%s %s(", rt, name);
+    else zir_buf_fmt(&b, "%s (*)(", rt);
+    if (s->nparams == 0) {
+        b.push(s->variadic || s->noproto ? "ZIR_KR" : "void");
+    }
+    for (int i = 0; i < s->nparams; i++) {
+        if (i) b.push(", ");
+        if (main_argv(w, name, sig, i)) {
+            b.push("char **");
+            if (named_params) zir_buf_fmt(&b, " zir_pm%d", i);
+            continue;
+        }
+        b.push(val_ty(w, s->params[i], s->exts[i]));
+        if (named_params) zir_buf_fmt(&b, " zir_p%d", i);
+    }
+    if (s->variadic && s->nparams > 0) b.push(", ...");
+    b.push(")");
+    char *out = zir_strdup(w->m, b.as_str());
+    b.drop();
+    return out;
+}
+
+// ---- Values ----
+
+static int vtype(CW *w, ZV v) {
+    if (v.k == ZV_TMP) return w->f->temp_ty[v.n];
+    if (v.k == ZV_PARAM) return w->sig->params[v.n];
+    return v.ty;
+}
+
+static int vkind_ptr(ZV v) {
+    return v.k == ZV_ALLOCA || v.k == ZV_GLOBAL || v.k == ZV_NULL;
+}
+
+static const char *int_const(CW *w, int ty, long long n) {
+    int bits = int_bits(w, ty);
+    ZMod *m = w->m;
+    if (ty_of(w, ty)->bits == 1) n &= 1;
+    if (bits == 128) {
+        w->uses_i128 = 1;
+        if (n == (-9223372036854775807LL - 1)) return "((zir_u128)(-9223372036854775807LL - 1))";
+        return zir_fmt(m, "((zir_u128)%lldLL)", n);
+    }
+    unsigned long long u = (unsigned long long)n;
+    if (bits < 64) u &= (1ULL << bits) - 1;
+    return zir_fmt(m, "((zir_u%d)0x%llXULL)", bits, u);
+}
+
+static const char *flt_const(CW *w, int ty, double d) {
+    ZMod *m = w->m;
+    int bits = ty_of(w, ty)->bits;
+    const char *cast = bits == 32 ? "float" : (bits == 64 ? "double" : "long double");
+    if (bits > 64) w->uses_ld = bits;
+    if (d != d) {
+        unsigned long long bits64;
+        c::memcpy(&bits64, &d, 8);
+        return zir_fmt(m, "((%s)%s__builtin_nan(\"\"))", cast, bits64 >> 63 ? "-" : "");
+    }
+    if (d - d != 0.0) return zir_fmt(m, "((%s)%s__builtin_inf())", cast, d < 0 ? "-" : "");
+    if (bits == 32) return zir_fmt(m, "((float)%a)", (double)(float)d);
+    return zir_fmt(m, "((%s)%a)", cast, d);
+}
+
+static const char *val(CW *w, ZV v) {
+    ZMod *m = w->m;
+    switch (v.k) {
+    case ZV_TMP: return zir_fmt(m, "zir_t%lld", v.n);
+    case ZV_PARAM: {
+        int ty = w->sig->params[v.n];
+        if (is_agg(w, ty)) return zir_fmt(m, "((char *)&zir_p%lld)", v.n);
+        if (ty_of(w, ty)->kind == ZT_INT) return zir_fmt(m, "((%s)zir_p%lld)", cty(w, ty), v.n);
+        return zir_fmt(m, "zir_p%lld", v.n);
+    }
+    case ZV_ALLOCA: return zir_fmt(m, "((char *)zir_a%lld)", v.n);
+    case ZV_GLOBAL: return zir_fmt(m, "((char *)&%s)", w->cname[v.n]);
+    case ZV_NULL: return "((char *)0)";
+    case ZV_UNDEF:
+        if (ty_of(w, v.ty)->kind == ZT_PTR) return "((char *)0)";
+        return zir_fmt(m, "((%s)0)", cty(w, v.ty));
+    case ZV_INT: return int_const(w, v.ty, v.n);
+    case ZV_FLT: return flt_const(w, v.ty, v.f);
+    }
+    return "0";
+}
+
+// Value converted to the C type of `ty` with extension `ext`.
+static const char *val_as(CW *w, ZV v, int ty, int ext) {
+    if (is_agg(w, ty)) return zir_fmt(w->m, "(*(%s *)%s)", rec_ty(w, ty), val(w, v));
+    return zir_fmt(w->m, "((%s)%s)", sig_cty(w, ty, ext), val(w, v));
+}
+
+// ---- Instructions ----
+
+static const char *bin_op(int op) {
+    switch (op) {
+    case ZB_ADD: case ZB_FADD: return "+";
+    case ZB_SUB: case ZB_FSUB: return "-";
+    case ZB_MUL: case ZB_FMUL: return "*";
+    case ZB_SDIV: case ZB_UDIV: case ZB_FDIV: return "/";
+    case ZB_SREM: case ZB_UREM: return "%";
+    case ZB_SHL: return "<<";
+    case ZB_LSHR: case ZB_ASHR: return ">>";
+    case ZB_AND: return "&";
+    case ZB_OR: return "|";
+    case ZB_XOR: return "^";
+    }
+    return "+";
+}
+
+static const char *cmp_op(int op) {
+    switch (op) {
+    case ZC_EQ: case ZC_OEQ: return "==";
+    case ZC_NE: case ZC_UNE: return "!=";
+    case ZC_SLT: case ZC_ULT: case ZC_OLT: return "<";
+    case ZC_SLE: case ZC_ULE: case ZC_OLE: return "<=";
+    case ZC_SGT: case ZC_UGT: case ZC_OGT: return ">";
+    case ZC_SGE: case ZC_UGE: case ZC_OGE: return ">=";
+    }
+    return "==";
+}
+
+static void gen_bin(CW *w, StrBuf *out, ZInst *in) {
+    const char *dst = zir_fmt(w->m, "zir_t%d", in->dst);
+    const char *t = cty(w, in->ty);
+    const char *a = val(w, in->a);
+    const char *b = val(w, in->b);
+    const char *op = bin_op(in->sub);
+    if (ty_of(w, in->ty)->kind == ZT_FLOAT) {
+        zir_buf_fmt(out, "    %s = %s %s %s;\n", dst, a, op, b);
+        return;
+    }
+    int bits = int_bits(w, in->ty);
+    if (in->sub == ZB_SDIV || in->sub == ZB_SREM || in->sub == ZB_ASHR) {
+        const char *st = signed_ty(w, in->ty);
+        if (in->sub == ZB_ASHR) zir_buf_fmt(out, "    %s = (%s)((%s)%s >> %s);\n", dst, t, st, a, b);
+        else zir_buf_fmt(out, "    %s = (%s)((%s)%s %s (%s)%s);\n", dst, t, st, a, op, st, b);
+        return;
+    }
+    if (bits < 32) {
+        // Avoid promotion to (signed) int.
+        zir_buf_fmt(out, "    %s = (%s)((zir_u32)%s %s (zir_u32)%s);\n", dst, t, a, op, b);
+        return;
+    }
+    zir_buf_fmt(out, "    %s = %s %s %s;\n", dst, a, op, b);
+}
+
+static void gen_cmp(CW *w, StrBuf *out, ZInst *in) {
+    int ty = vtype(w, in->a);
+    const char *a = val(w, in->a);
+    const char *b = val(w, in->b);
+    int s = in->sub;
+    if (s == ZC_SLT || s == ZC_SLE || s == ZC_SGT || s == ZC_SGE) {
+        const char *st = signed_ty(w, ty);
+        zir_buf_fmt(out, "    zir_t%d = (zir_u8)((%s)%s %s (%s)%s);\n", in->dst, st, a, cmp_op(s), st, b);
+        return;
+    }
+    zir_buf_fmt(out, "    zir_t%d = (zir_u8)(%s %s %s);\n", in->dst, a, cmp_op(s), b);
+}
+
+static void gen_cast(CW *w, StrBuf *out, ZInst *in) {
+    int from = vtype(w, in->a);
+    int to = in->ty;
+    const char *a = val(w, in->a);
+    const char *t = cty(w, to);
+    const char *dst = zir_fmt(w->m, "zir_t%d", in->dst);
+    switch (in->sub) {
+    case ZK_TRUNC:
+        if (ty_of(w, to)->bits == 1) zir_buf_fmt(out, "    %s = (zir_u8)(%s & 1);\n", dst, a);
+        else zir_buf_fmt(out, "    %s = (%s)%s;\n", dst, t, a);
+        return;
+    case ZK_ZEXT:
+        zir_buf_fmt(out, "    %s = (%s)%s;\n", dst, t, a);
+        return;
+    case ZK_SEXT:
+        if (ty_of(w, from)->bits == 1) zir_buf_fmt(out, "    %s = (%s)-(%s)(%s & 1);\n", dst, t, signed_ty(w, to), a);
+        else zir_buf_fmt(out, "    %s = (%s)(%s)(%s)%s;\n", dst, t, signed_ty(w, to), signed_ty(w, from), a);
+        return;
+    case ZK_FPTOSI:
+        zir_buf_fmt(out, "    %s = (%s)(%s)%s;\n", dst, t, signed_ty(w, to), a);
+        return;
+    case ZK_SITOFP:
+        zir_buf_fmt(out, "    %s = (%s)(%s)%s;\n", dst, t, signed_ty(w, from), a);
+        return;
+    case ZK_PTRTOINT:
+        zir_buf_fmt(out, "    %s = (%s)(zir_uptr)%s;\n", dst, t, a);
+        return;
+    case ZK_INTTOPTR:
+        zir_buf_fmt(out, "    %s = (char *)(zir_uptr)%s;\n", dst, a);
+        return;
+    }
+    // fptoui, uitofp, fpext, fptrunc
+    zir_buf_fmt(out, "    %s = (%s)%s;\n", dst, t, a);
+}
+
+// Address expression for an access of `ty` with alignment `align`.
+static const char *access(CW *w, int ty, ZV p, long long align, int vol) {
+    const char *tag = access_tag(w, ty);
+    const char *q = vol ? "volatile " : "";
+    if (align < ty_of(w, ty)->align) return zir_fmt(w->m, "((%szir_pk_%s *)%s)->v", q, tag, val(w, p));
+    return zir_fmt(w->m, "*(%szir_a_%s *)%s", q, tag, val(w, p));
+}
+
+static void gen_call(CW *w, StrBuf *out, ZInst *in) {
+    ZMod *m = w->m;
+    ZSig *s = &m->sigs[in->sig];
+    const char *callee;
+    if (in->a.k == ZV_GLOBAL && m->syms[in->a.n].is_func && m->syms[in->a.n].sig == in->sig) {
+        callee = w->cname[in->a.n];
+    } else {
+        callee = zir_fmt(m, "((%s)%s)", fn_type(w, in->sig, null, 0), val(w, in->a));
+    }
+    StrBuf args; args.init();
+    for (int i = 0; i < in->nargs; i++) {
+        if (i) args.push(", ");
+        if (i < s->nparams) args.push(val_as(w, in->args[i], s->params[i], s->exts[i]));
+        else if (is_agg(w, in->argty[i])) args.push(val_as(w, in->args[i], in->argty[i], ZE_NONE));
+        else args.push(zir_fmt(m, "((%s)%s)", cty(w, in->argty[i]), val(w, in->args[i])));
+    }
+    const char *call = zir_fmt(m, "%s(%s)", callee, args.as_str());
+    args.drop();
+    if (is_agg(w, s->ret)) {
+        const char *rt = rec_ty(w, s->ret);
+        if (in->c.k != ZV_NONE) {
+            zir_buf_fmt(out, "    { %s zir_r = %s; zir_memcpy(%s, &zir_r, sizeof zir_r); }\n", rt, call, val(w, in->c));
+        } else {
+            zir_buf_fmt(out, "    %s;\n", call);
+        }
+        return;
+    }
+    if (in->dst >= 0) zir_buf_fmt(out, "    zir_t%d = (%s)%s;\n", in->dst, cty(w, in->ty), call);
+    else zir_buf_fmt(out, "    %s;\n", call);
+}
+
+static void gen_intrin(CW *w, StrBuf *out, ZInst *in) {
+    if (in->sub == ZN_TRAP) {
+        out.push("    __builtin_trap();\n");
+        return;
+    }
+    if (in->sub == ZN_STACKSAVE) {
+        zir_buf_fmt(out, "    zir_t%d = zir_stacksave();\n", in->dst);
+        return;
+    }
+    if (in->sub == ZN_STACKRESTORE) {
+        zir_buf_fmt(out, "    zir_stackrestore(%s);\n", val(w, in->a));
+        return;
+    }
+    int bits = int_bits(w, in->ty);
+    const char *a = val(w, in->a);
+    const char *t = cty(w, in->ty);
+    const char *dst = zir_fmt(w->m, "zir_t%d", in->dst);
+    if (bits == 128 || (in->sub == ZN_BSWAP && bits == 8)) {
+        cw_fail(w, "the C backend cannot lower this %d-bit bit intrinsic", bits);
+        return;
+    }
+    const char *suffix = bits == 64 ? "ll" : "";
+    if (in->sub == ZN_BSWAP) {
+        zir_buf_fmt(out, "    %s = (%s)__builtin_bswap%d(%s);\n", dst, t, bits, a);
+    } else if (in->sub == ZN_CTPOP) {
+        zir_buf_fmt(out, "    %s = (%s)__builtin_popcount%s(%s);\n", dst, t, suffix, a);
+    } else if (in->sub == ZN_CTLZ) {
+        if (bits < 32) zir_buf_fmt(out, "    %s = (%s)(__builtin_clz((zir_u32)%s) - %d);\n", dst, t, a, 32 - bits);
+        else zir_buf_fmt(out, "    %s = (%s)__builtin_clz%s(%s);\n", dst, t, suffix, a);
+    } else {
+        if (bits < 32) zir_buf_fmt(out, "    %s = (%s)__builtin_ctz((zir_u32)%s);\n", dst, t, a);
+        else zir_buf_fmt(out, "    %s = (%s)__builtin_ctz%s(%s);\n", dst, t, suffix, a);
+    }
+}
+
+// GNU C __atomic builtins; ZO_* orderings equal the __ATOMIC_* values.
+static void gen_atomic(CW *w, StrBuf *out, ZInst *in) {
+    if (in->sub == ZA_FENCE) {
+        zir_buf_fmt(out, "    __atomic_thread_fence(%lld);\n", in->imm);
+        return;
+    }
+    const char *p = zir_fmt(w->m, "(%s *)%s", cty(w, in->ty), val(w, in->a));
+    switch (in->sub) {
+    case ZA_LOAD:
+        zir_buf_fmt(out, "    zir_t%d = __atomic_load_n(%s, %lld);\n", in->dst, p, in->imm);
+        return;
+    case ZA_STORE:
+        zir_buf_fmt(out, "    __atomic_store_n(%s, %s, %lld);\n", p, val(w, in->b), in->imm);
+        return;
+    case ZA_CMPXCHG:
+        zir_buf_fmt(out, "    zir_t%d = %s;\n    __atomic_compare_exchange_n(%s, &zir_t%d, %s, %d, %lld, %lld);\n", in->dst,
+                    val(w, in->b), p, in->dst, val(w, in->c), (int)(in->imm2 >> 8), in->imm, in->imm2 & 255);
+        return;
+    }
+    static const char *ops[] = {"", "", "exchange_n", "fetch_add", "fetch_sub", "fetch_and", "fetch_or", "fetch_xor", "fetch_nand"};
+    zir_buf_fmt(out, "    zir_t%d = __atomic_%s(%s, %s, %lld);\n", in->dst, ops[in->sub], p, val(w, in->b), in->imm);
+}
+
+static void gen_inst(CW *w, StrBuf *out, ZInst *in) {
+    ZMod *m = w->m;
+    switch (in->op) {
+    case ZI_LABEL:
+        zir_buf_fmt(out, "zir_L%d:;\n", in->t1);
+        return;
+    case ZI_BIN:
+        gen_bin(w, out, in);
+        return;
+    case ZI_FNEG:
+        zir_buf_fmt(out, "    zir_t%d = -%s;\n", in->dst, val(w, in->a));
+        return;
+    case ZI_CMP:
+        gen_cmp(w, out, in);
+        return;
+    case ZI_CAST:
+        gen_cast(w, out, in);
+        return;
+    case ZI_LOAD:
+        zir_buf_fmt(out, "    zir_t%d = %s;\n", in->dst, access(w, in->ty, in->a, in->imm, in->vol));
+        return;
+    case ZI_STORE:
+        zir_buf_fmt(out, "    %s = %s;\n", access(w, in->ty, in->a, in->imm, in->vol), val(w, in->b));
+        return;
+    case ZI_PTRADD:
+        if (in->b.k == ZV_INT) {
+            zir_buf_fmt(out, "    zir_t%d = %s + %lldLL;\n", in->dst, val(w, in->a), in->b.n * in->imm);
+        } else {
+            zir_buf_fmt(out, "    zir_t%d = %s + (zir_i64)%s * %lldLL;\n", in->dst, val(w, in->a), val(w, in->b), in->imm);
+        }
+        return;
+    case ZI_MEMCPY:
+        if (in->imm > 0) zir_buf_fmt(out, "    zir_memcpy(%s, %s, %lld);\n", val(w, in->a), val(w, in->b), in->imm);
+        return;
+    case ZI_MEMSET:
+        if (in->imm > 0) zir_buf_fmt(out, "    zir_memset(%s, %s, %lld);\n", val(w, in->a), val(w, in->b), in->imm);
+        return;
+    case ZI_CALL:
+        gen_call(w, out, in);
+        return;
+    case ZI_VASTART: {
+        const char *last = w->sig->nparams > 0 ? zir_fmt(m, "zir_p%d", w->sig->nparams - 1) : "0";
+        zir_buf_fmt(out, "    va_start(*(va_list *)%s, %s);\n", val(w, in->a), last);
+        return;
+    }
+    case ZI_VAEND:
+        zir_buf_fmt(out, "    va_end(*(va_list *)%s);\n", val(w, in->a));
+        return;
+    case ZI_VACOPY:
+        zir_buf_fmt(out, "    va_copy(*(va_list *)%s, *(va_list *)%s);\n", val(w, in->a), val(w, in->b));
+        return;
+    case ZI_VAARG:
+        zir_buf_fmt(out, "    zir_t%d = va_arg(*(va_list *)%s, %s);\n", in->dst, val(w, in->a), cty(w, in->ty));
+        return;
+    case ZI_INTRIN:
+        gen_intrin(w, out, in);
+        return;
+    case ZI_DYNALLOCA:
+        zir_buf_fmt(out, "    zir_t%d = (char *)__builtin_alloca(%s);\n", in->dst, val(w, in->a));
+        return;
+    case ZI_BR:
+        zir_buf_fmt(out, "    goto zir_L%d;\n", in->t1);
+        return;
+    case ZI_CONDBR:
+        zir_buf_fmt(out, "    if (%s) goto zir_L%d; else goto zir_L%d;\n", val(w, in->a), in->t1, in->t2);
+        return;
+    case ZI_SWITCH: {
+        int ty = vtype(w, in->a);
+        zir_buf_fmt(out, "    switch (%s) {\n", val(w, in->a));
+        for (int i = 0; i < in->ncases; i++) {
+            zir_buf_fmt(out, "    case %s: goto zir_L%d;\n", int_const(w, ty, in->case_vals[i]), in->case_blocks[i]);
+        }
+        zir_buf_fmt(out, "    default: goto zir_L%d;\n    }\n", in->t1);
+        return;
+    }
+    case ZI_RET:
+        if (in->a.k == ZV_NONE || ty_of(w, w->sig->ret)->kind == ZT_VOID) out.push("    return;\n");
+        else zir_buf_fmt(out, "    return %s;\n", val_as(w, in->a, w->sig->ret, w->sig->ret_ext));
+        return;
+    case ZI_RETAGG: {
+        const char *rt = rec_ty(w, w->sig->ret);
+        zir_buf_fmt(out, "    { %s zir_r; zir_memcpy(&zir_r, %s, sizeof zir_r); return zir_r; }\n", rt, val(w, in->a));
+        return;
+    }
+    case ZI_UNREACHABLE:
+        out.push("    __builtin_unreachable();\n");
+        return;
+    case ZI_ATOMIC:
+        gen_atomic(w, out, in);
+        return;
+    }
+    cw_fail(w, "the C backend cannot lower ZIR instruction %d", in->op);
+}
+
+// ---- Functions and globals ----
+
+static const char *storage(ZSym *s) {
+    return s->linkage == ZL_INTERNAL || s->linkage == ZL_PRIVATE ? "static " : "";
+}
+
+static void gen_function(CW *w, StrBuf *out, int symi) {
+    ZMod *m = w->m;
+    ZSym *s = &m->syms[symi];
+    ZFunc *f = s->fn;
+    w->f = f;
+    w->sig = &m->sigs[s->sig];
+    zir_buf_fmt(out, "%s%s%s {\n", storage(s), s->linkage == ZL_LINKONCE ? "ZIR_WEAK " : "",
+                fn_type(w, s->sig, w->cname[symi], 1));
+    for (int i = 1; i < w->sig->nparams; i++)
+        if (main_argv(w, w->cname[symi], s->sig, i)) zir_buf_fmt(out, "    char *zir_p%d = (char *)zir_pm%d;\n", i, i);
+    for (int t = 0; t < f->ntemps; t++) {
+        int ty = f->temp_ty[t];
+        if (ty_of(w, ty)->kind == ZT_VOID) continue;
+        zir_buf_fmt(out, "    %s zir_t%d;\n", cty(w, ty), t);
+    }
+    for (int a = 0; a < f->nallocas; a++) {
+        long long size = f->allocas[a].size < 1 ? 1 : f->allocas[a].size;
+        long long align = f->allocas[a].align < 1 ? 1 : f->allocas[a].align;
+        zir_buf_fmt(out, "    unsigned char zir_a%d[%lld] ZIR_ALIGNED(%lld);\n", a, size, align);
+    }
+    for (size_t k = 0; k < f->n && !w->error; k++) gen_inst(w, out, &f->insts[k]);
+    out.push("}\n\n");
+    w->f = null;
+}
+
+static void bytes_init(StrBuf *out, const unsigned char *bytes, long long n) {
+    int zero = 1;
+    for (long long i = 0; i < n; i++) {
+        if (bytes[i]) zero = 0;
+    }
+    if (zero) {
+        out.push("{0}");
+        return;
+    }
+    out.push("\"");
+    int col = 0;
+    for (long long i = 0; i < n; i++) {
+        unsigned char ch = bytes[i];
+        if (ch >= 32 && ch < 127 && ch != '"' && ch != '\\' && ch != '?') out.push_char((char)ch);
+        else zir_buf_fmt(out, "\\%03o", ch);
+        if (++col >= 100 && i + 1 < n) {
+            out.push("\"\n    \"");
+            col = 0;
+        }
+    }
+    out.push("\"");
+}
+
+// Data symbols with relocations are packed structs of byte runs and pointers.
+static void global_type(CW *w, StrBuf *types, int symi) {
+    ZSym *s = &w->m->syms[symi];
+    if (s->nrel == 0) return;
+    zir_buf_fmt(types, "struct ZIR_PACKED zg_%d {", symi);
+    long long pos = 0;
+    for (int i = 0; i <= s->nrel; i++) {
+        long long end = i < s->nrel ? s->relocs[i].off : s->size;
+        if (end > pos) zir_buf_fmt(types, " unsigned char b%lld[%lld];", pos, end - pos);
+        if (i < s->nrel) {
+            zir_buf_fmt(types, " char *r%lld;", end);
+            pos = end + w->m->ptr_size;
+        }
+    }
+    types.push(" };\n");
+}
+
+static int static_tls(const ZSym *s) {
+    return s->tls && (s->linkage == ZL_INTERNAL || s->linkage == ZL_PRIVATE);
+}
+
+static const char *global_decl(CW *w, int symi) {
+    ZSym *s = &w->m->syms[symi];
+    const char *q = s->is_const ? "const " : "";
+    const char *tls = s->tls ? "ZIR_TLS " : "";
+    if (s->nrel == 0) {
+        return zir_fmt(w->m, "%s%sunsigned char %s[%lld]", tls, q, w->cname[symi], s->size);
+    }
+    return zir_fmt(w->m, "%s%sstruct zg_%d %s", tls, q, symi, w->cname[symi]);
+}
+
+static void gen_global(CW *w, StrBuf *out, int symi) {
+    ZSym *s = &w->m->syms[symi];
+    zir_buf_fmt(out, "%s%s%s ZIR_ALIGNED(%lld) = ", storage(s), s->linkage == ZL_LINKONCE ? "ZIR_WEAK " : "",
+                global_decl(w, symi), s->align < 1 ? 1 : s->align);
+    if (s->nrel == 0) {
+        bytes_init(out, s->bytes, s->size);
+        out.push(";\n");
+        return;
+    }
+    out.push("{ ");
+    long long pos = 0;
+    int first = 1;
+    for (int i = 0; i <= s->nrel; i++) {
+        long long end = i < s->nrel ? s->relocs[i].off : s->size;
+        if (end > pos) {
+            if (!first) out.push(", ");
+            bytes_init(out, s->bytes + pos, end - pos);
+            first = 0;
+        }
+        if (i < s->nrel) {
+            if (!first) out.push(", ");
+            ZReloc *r = &s->relocs[i];
+            zir_buf_fmt(out, "(char *)&%s + %lldLL", w->cname[r->sym], r->addend);
+            first = 0;
+            pos = end + w->m->ptr_size;
+        }
+    }
+    out.push(" };\n");
+}
+
+static const char *PREAMBLE =
+    "#include <stdarg.h>\n"
+    "#if defined(__GNUC__) || defined(__clang__)\n"
+    "#define ZIR_MAY_ALIAS __attribute__((may_alias))\n"
+    "#define ZIR_PACKED __attribute__((packed))\n"
+    "#define ZIR_ALIGNED(n) __attribute__((aligned(n)))\n"
+    "#define ZIR_WEAK __attribute__((weak))\n"
+    "#define ZIR_TLS __thread\n"
+    "#define ZIR_ALIGNOF(t) __alignof__(t)\n"
+    "#define zir_memcpy __builtin_memcpy\n"
+    "#define zir_memset __builtin_memset\n"
+    "#else\n"
+    "#include <string.h>\n"
+    "#define ZIR_MAY_ALIAS\n"
+    "#define ZIR_PACKED\n"
+    "#define ZIR_ALIGNED(n) _Alignas(n)\n"
+    "#define ZIR_WEAK\n"
+    "#define ZIR_TLS _Thread_local\n"
+    "#define ZIR_ALIGNOF(t) _Alignof(t)\n"
+    "#define zir_memcpy memcpy\n"
+    "#define zir_memset memset\n"
+    "#endif\n"
+    "/* Variable length arrays release their stack at scope exit where the\n"
+    "   compiler can (GCC); elsewhere it is released when the function returns. */\n"
+    "#if defined(__GNUC__) && !defined(__clang__)\n"
+    "#define zir_stacksave() ((char *)__builtin_stack_save())\n"
+    "#define zir_stackrestore(p) __builtin_stack_restore(p)\n"
+    "#else\n"
+    "#define zir_stacksave() ((char *)0)\n"
+    "#define zir_stackrestore(p) ((void)(p))\n"
+    "#endif\n"
+    "#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n"
+    "#define ZIR_KR ...\n"
+    "#else\n"
+    "#define ZIR_KR\n"
+    "#endif\n"
+    "typedef signed char zir_i8;\n"
+    "typedef unsigned char zir_u8;\n"
+    "typedef short zir_i16;\n"
+    "typedef unsigned short zir_u16;\n"
+    "typedef int zir_i32;\n"
+    "typedef unsigned int zir_u32;\n"
+    "typedef long long zir_i64;\n"
+    "typedef unsigned long long zir_u64;\n"
+    "#ifdef __UINTPTR_TYPE__\n"
+    "typedef __UINTPTR_TYPE__ zir_uptr;\n"
+    "#else\n"
+    "typedef unsigned long zir_uptr;\n"
+    "#endif\n";
+
+static void access_typedefs(StrBuf *out, const char *ctype, const char *tag) {
+    zir_buf_fmt(out, "typedef %s ZIR_MAY_ALIAS zir_a_%s;\n", ctype, tag);
+    zir_buf_fmt(out, "typedef struct ZIR_PACKED { %s v; } ZIR_MAY_ALIAS zir_pk_%s;\n", ctype, tag);
+}
+
+// Lowers a verified ZIR module to C. Returns null and sets *error_out (heap
+// allocated) on failure.
+char *zir_to_c(ZMod *m, char **error_out) {
+    *error_out = null;
+    CW cw;
+    c::memset(&cw, 0, sizeof(CW));
+    CW *w = &cw;
+    w->m = m;
+    w->rec_state = (int *)zir_alloc(m, (size_t)(m->ntypes + 1) * sizeof(int));
+    w->cname = (const char **)zir_alloc(m, (size_t)(m->nsyms + 1) * sizeof(char *));
+    w->types.init();
+    for (int i = 0; i < m->nsyms; i++) {
+        w->cname[i] = is_ident(m->syms[i].name) ? m->syms[i].name : zir_fmt(m, "zir_s%d", i);
+    }
+    StrBuf decls; decls.init();
+    StrBuf defs; defs.init();
+    StrBuf gtypes; gtypes.init();
+    // Declarations for every symbol first: initializers and bodies may refer
+    // to anything in the module.
+    for (int i = 0; i < m->nsyms && !w->error; i++) {
+        ZSym *s = &m->syms[i];
+        if (!s->defined && !s->referenced) continue;
+        if (s->is_func) {
+            if (s->sig < 0) continue;
+            zir_buf_fmt(&decls, "%s%s%s;\n", s->defined ? storage(s) : "", fn_type(w, s->sig, w->cname[i], 0), asm_label(w, i));
+        } else if (s->defined) {
+            global_type(w, &gtypes, i);
+            if (static_tls(s)) continue;
+            const char *linkage = s->linkage == ZL_INTERNAL || s->linkage == ZL_PRIVATE ? "static " : "extern ";
+            zir_buf_fmt(&decls, "%s%s%s;\n", linkage, global_decl(w, i), asm_label(w, i));
+        } else {
+            zir_buf_fmt(&decls, "extern %sunsigned char %s[]%s;\n", s->tls ? "ZIR_TLS " : "", w->cname[i], asm_label(w, i));
+        }
+    }
+    // C has no tentative definitions of thread-local objects: these are
+    // defined once, after everything they may point to is declared.
+    for (int i = 0; i < m->nsyms && !w->error; i++) {
+        if (!m->syms[i].is_func && m->syms[i].defined && static_tls(&m->syms[i])) gen_global(w, &decls, i);
+    }
+    for (int o = 0; o < m->norder && !w->error; o++) {
+        int i = m->order[o];
+        if (m->syms[i].is_func) gen_function(w, &defs, i);
+        else if (!static_tls(&m->syms[i])) gen_global(w, &defs, i);
+    }
+    char *result = null;
+    if (w->error) {
+        *error_out = w->error;
+    } else {
+        StrBuf out; out.init();
+        zir_buf_fmt(&out, "/* generated by zc from %s (ZIR -> C, target %s) */\n", m->source_name, m->triple);
+        out.push(PREAMBLE);
+        if (w->uses_i128) out.push("typedef __int128 zir_i128;\ntypedef unsigned __int128 zir_u128;\n");
+        zir_buf_fmt(&out, "typedef char zir_chk_ptr[sizeof(char *) == %d ? 1 : -1];\n", m->ptr_size);
+        access_typedefs(&out, "zir_u8", "u8");
+        access_typedefs(&out, "zir_u16", "u16");
+        access_typedefs(&out, "zir_u32", "u32");
+        access_typedefs(&out, "zir_u64", "u64");
+        if (w->uses_i128) access_typedefs(&out, "zir_u128", "u128");
+        access_typedefs(&out, "float", "f32");
+        access_typedefs(&out, "double", "f64");
+        access_typedefs(&out, "char *", "ptr");
+        if (w->uses_ld) access_typedefs(&out, "long double", w->uses_ld == 80 ? "f80" : "f128");
+        out.push("\n");
+        out.push(w->types.as_str());
+        out.push(gtypes.as_str());
+        out.push("\n");
+        out.push(decls.as_str());
+        out.push("\n");
+        out.push(defs.as_str());
+        result = out.take();
+    }
+    decls.drop();
+    defs.drop();
+    gtypes.drop();
+    w->types.drop();
+    return result;
+}

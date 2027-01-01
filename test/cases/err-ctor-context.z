@@ -1,0 +1,4 @@
+// @error
+import z::io;
+void show(int x) { io::printf("%d\n", x); }
+int c::main() { show(some(3)); return 0; }

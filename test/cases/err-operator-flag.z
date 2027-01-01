@@ -1,0 +1,6 @@
+// @error
+struct V2 { float x; float y; };
+
+V2 operator+(V2 a, V2 b) { return (V2){a.x + b.x, a.y + b.y}; }
+
+int c::main() { return 0; }

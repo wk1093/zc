@@ -1,0 +1,8 @@
+[project]
+name = embed
+target = exe
+output = embed
+
+[build]
+src = src
+out = build

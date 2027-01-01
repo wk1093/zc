@@ -1,0 +1,116 @@
+== publish
+Build complete: build/libshapes.so
+Published shapes 1.0.0 to registry `default` (sha256 HASH)
+Build complete: build/libshapes.so
+Published shapes 1.1.0 to registry `default` (sha256 HASH)
+error: shapes 1.1.0 is already published in registry `default`; bump [project] version
+Build complete: build/libshapes.so
+Published shapes 2.0.0 to registry `default` (sha256 HASH)
+      Adding shapes 1.1.0
+ Downloading shapes 1.1.0
+Build complete: build/libextra.so
+Published extra 1.0.0 to registry `default` (sha256 HASH)
+./index/extra.json
+./index/shapes.json
+./pkg/extra/extra-1.0.0.zpkg
+./pkg/shapes/shapes-1.0.0.zpkg
+./pkg/shapes/shapes-1.1.0.zpkg
+./pkg/shapes/shapes-2.0.0.zpkg
+3
+== resolve (registry, path, git)
+    Cloning file://gitlib
+      Adding extra 1.0.0
+      Adding shapes 1.0.0
+      Adding local 0.3.0
+      Adding gitlib 0.1.0
+ Downloading shapes 1.0.0
+ Downloading extra 1.0.0
+Build complete: build/liblocal.so
+Build complete: cache/build/TRIPLE/git/gitlib-HASH/libgitlib.so
+Build complete: build/app
+24 10 15 7
+name = "extra" version = "1.0.0" source = "registry+default" deps = ["shapes"]
+name = "gitlib" version = "0.1.0" source = "git+file://gitlib#HASH"
+name = "local" version = "0.3.0" source = "path+local"
+name = "shapes" version = "1.0.0" source = "registry+default"
+== the lock wins over newer versions
+name = "shapes" version = "1.0.0" source = "registry+default"
+    Updating shapes 1.0.0 -> 1.1.0
+Resolved 4 package(s); zc.lock is up to date
+name = "shapes" version = "1.1.0" source = "registry+default"
+10
+== fetch from a clean cache
+    Cloning file://gitlib
+ Downloading shapes 1.1.0
+ Downloading extra 1.0.0
+Build complete: build/liblocal.so
+Build complete: cache/build/TRIPLE/git/gitlib-HASH/libgitlib.so
+Fetched 4 package(s)
+== registry packages built from source
+Build complete: cache/build/TRIPLE/shapes/1.1.0/libshapes.so
+Build complete: cache/build/TRIPLE/extra/1.0.0/libextra.so
+Build complete: build/liblocal.so
+Build complete: cache/build/TRIPLE/git/gitlib-HASH/libgitlib.so
+Build complete: build/app
+10
+extra
+git
+shapes
+== add
+      Adding shapes 2.0.0
+Added shapes = ^2.0.0
+      Adding local 0.3.0
+Added local = path:../local
+[deps]
+shapes = ^2.0.0
+local = path:../local
+42
+error: package `nope` was not found in registry `default`
+error: no version of `shapes` satisfies every requirement:
+    tool requires shapes ^9
+    (available: 1.0.0, 1.1.0, 2.0.0)
+== named registry
+Build complete: build/liblocal.so
+Published local 0.3.0 to registry `company` (sha256 HASH)
+name = "local"
+z_abi = 1
+deps = {}
+cdeps = ["m"]
+42
+name = "local" version = "0.3.0" source = "registry+company"
+== conflicts
+error: no version of `shapes` satisfies every requirement:
+    bad requires shapes 2
+    bad -> extra 1.0.0 requires shapes ^1.0
+    (available: 1.0.0, 1.1.0, 2.0.0)
+error: no version of `shapes` satisfies every requirement:
+    bad2 requires shapes >=3
+    (available: 1.0.0, 1.1.0, 2.0.0)
+error: bad3: dependency `shapes`: invalid version requirement `banana` (expected e.g. 1.2, ^1.2, ~1.2.3, =1.0.0, >=1.0, <2)
+== checksum
+    Cloning file://gitlib
+ Downloading shapes 1.1.0
+ Downloading extra 1.0.0
+error: checksum mismatch for extra 1.0.0: expected HASH, got HASH
+== git registry (in-tree and external git with subdir)
+    Cloning registry gitreg
+    Cloning cache/registry/gitreg-HASH
+      Adding inpkg 1.0.0
+Added inpkg = { version = "^1.0.0", registry = "gitreg" }
+    Cloning file://extrepo
+      Adding extpkg 1.0.0
+Added extpkg = { version = "^1.0.0", registry = "gitreg" }
+10 42
+name = "extpkg" version = "1.0.0" source = "git+file://extrepo#HASH"
+name = "inpkg" version = "1.0.0" source = "registry+gitreg+in-tree#HASH"
+10 42
+    Updating inpkg 1.0.0 -> 1.1.0
+Resolved 2 package(s); zc.lock is up to date
+20 42
+name = "inpkg" version = "1.1.0" source = "registry+gitreg+in-tree#HASH"
+    Cloning registry gitreg
+    Cloning cache/registry/gitreg-HASH
+    Cloning file://extrepo
+Build complete: cache/build/TRIPLE/git/inpkg-HASH/libinpkg.so
+Build complete: cache/build/TRIPLE/git/extpkg-HASH/libextpkg.so
+Fetched 2 package(s)

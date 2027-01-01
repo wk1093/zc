@@ -1,0 +1,14 @@
+[bindgen]
+module = glad
+headers = glad/glad.h
+prepend_comment = true
+import_macros = true
+
+allow = ^gl, ^GL
+
+# gladLoadGLLoader -> gl::loadGLLoader, glClearColor -> gl::clearColor
+rename = ^glad([A-Z]) -> \l$1
+rename = ^gl([A-Z]) -> \l$1
+# GLuint -> gl::Uint, GL_COLOR_BUFFER_BIT -> gl::COLOR_BUFFER_BIT
+strip_type_prefix = GL
+strip_macro_prefix = GL_

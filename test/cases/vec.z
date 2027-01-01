@@ -1,0 +1,24 @@
+import z::io;
+import z::vec;
+
+struct Item { int id; const char *name; };
+
+int c::main() {
+    vec::Vec<int> v = vec::Vec<int>::new();
+    for (int i = 0; i < 5; i++) v.push(i * 10);
+    v.insert(1, 5);
+    v.remove(3);
+    v.pop();
+    v.set(0, -1);
+    for (size_t i = 0; i < v.length; i++) io::printf("%d ", v.get(i));
+    io::printf("| %zu %d\n", v.length, v.get(99));
+    vec::Vec<Item> items = vec::Vec<Item>::new();
+    Item it = { 1, "one" };
+    items.push(it);
+    it.id = 2; it.name = "two";
+    items.push(it);
+    io::printf("%d %s %d %s\n", items.data[0].id, items.data[0].name, items.get(1).id, items.get(1).name);
+    v.free();
+    items.free();
+    return 0;
+}

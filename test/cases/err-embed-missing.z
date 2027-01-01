@@ -1,0 +1,7 @@
+// @error
+
+static const unsigned char[:] data = @embed("missing.bin");
+
+int c::main() {
+    return (int)data.len;
+}

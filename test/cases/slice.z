@@ -1,0 +1,51 @@
+// @lp64
+// @backends: llvm c native
+cdep "stdio.h";
+import z::io;
+import z::reflect;
+
+int sum(const int s[:]) {
+    int t = 0;
+    for (c::size_t i = 0; i < s.len; i++) t += s[i];
+    return t;
+}
+
+int[:] tail(int[:] s) { return s[1:]; }
+
+void fill(int s[:], int v) {
+    for (c::size_t i = 0; i < s.len; i++) s[i] = v + (int)i;
+}
+
+int garr[4] = {1, 2, 3, 4};
+int gmid[:] = garr[1:3];
+const char greet[:] = "hey";
+
+int c::main() {
+    int arr[5] = {1, 2, 3, 4, 5};
+    int s[:] = arr;
+    c::printf("%d %zu\n", sum(s), s.len);
+    c::printf("%d\n", sum(arr));
+    c::printf("%d\n", sum(arr[1:3]));
+    c::printf("%d\n", sum(tail(tail(s))));
+    int *p = arr;
+    auto ps = p[2:5];
+    c::printf("%d %zu\n", ps[0], ps.len);
+    fill(arr[3:], 40);
+    io::println("{} {}", s, arr[:2]);
+    const char msg[:] = "hello";
+    io::println("{} {:?} {}", msg, msg, msg.len);
+    char *names[3] = {"a", "bb", "ccc"};
+    char *ns[:] = names;
+    io::println("{:?} {}", ns, sizeof(ns));
+    s[0] = 100;
+    c::printf("%d\n", arr[0]);
+    int[:] e = s[2:2];
+    c::printf("%zu\n", e.len);
+    io::println("{} {} {}", gmid, greet, sizeof(int[:]));
+    char buf[32];
+    reflect::demangle("LKi", buf, sizeof(buf));
+    c::printf("%s\n", buf);
+    reflect::demangle("WiQcE", buf, sizeof(buf));
+    c::printf("%s\n", buf);
+    return 0;
+}

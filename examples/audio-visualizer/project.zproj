@@ -1,0 +1,22 @@
+[project]
+name = audio_visualizer
+target = exe
+output = audio_visualizer
+
+[build]
+src = src
+out = build
+
+[deps]
+glfw = path:../lib/glfw
+glad = path:../lib/glad46core
+miniaudio = path:../lib/miniaudio
+rustfft = cargo:rustfft
+symphonia = cargo:symphonia
+
+[rust.rustfft]
+FftPlanner = f32
+num_complex::Complex = f32
+
+[rust.symphonia]
+core::audio::GenericAudioBufferRef::copy_to_vec_interleaved = f32

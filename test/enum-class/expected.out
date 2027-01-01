@@ -1,0 +1,10 @@
+Square 4 2
+Triangle 3 7
+1 0
+1
+Square ec::shapes::Shape { kind: Triangle, size: 7 }
+triangle
+num 7
+op +
+end 9
+1 4

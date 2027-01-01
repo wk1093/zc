@@ -1,0 +1,953 @@
+/// @file
+/// @brief Running other programs: arguments, environment, working directory, piped or
+/// captured standard streams and exit codes.
+///
+/// Programs are started directly, never through a shell, so arguments are passed exactly as
+/// given and cannot be used for shell injection.
+///
+/// ```c
+/// process::Output r = process::run("git", "rev-parse", "HEAD").unwrap();
+/// defer r.free();
+/// if (r.success()) io::print("{}", r.out.cstr());
+///
+/// process::Command cmd = process::Command::new("sort");
+/// defer cmd.free();
+/// cmd.arg("-r");
+/// cmd.input("b\na\nc\n", 6);
+/// process::Output sorted = cmd.output().unwrap();      // sorted.out == "c\nb\na\n"
+/// ```
+ns z::process;
+
+import z;
+import z::vec;
+import z::string;
+import z::reflect;
+import cstring;
+cdep "stdlib.h";
+cdep "string.h";
+cdep "stdio.h";
+cdep "errno.h";
+#ifdef _WIN32
+cdep "windows.h";
+#else
+cdep "unistd.h";
+cdep "fcntl.h";
+cdep "poll.h";
+cdep "signal.h";
+cdep "sys/types.h";
+cdep "sys/stat.h";
+cdep "sys/wait.h";
+extern char **c::environ;
+#endif
+
+/// @brief What a child's standard stream is connected to.
+enum Stdio {
+    /// `spawn` and `status`: inherit; `output`: capture stdout/stderr, discard stdin (or feed `input`).
+    STDIO_DEFAULT,
+    /// The parent's stream.
+    STDIO_INHERIT,
+    /// A pipe the parent reads from or writes to through the `Child`.
+    STDIO_PIPE,
+    /// The null device: reads see end of file, writes are discarded.
+    STDIO_NULL,
+};
+
+/// @brief How a child finished.
+struct ExitStatus {
+    /// The exit code, or `-1` if the process was killed by a signal.
+    int code;
+    /// The signal that killed the process (Unix), or `0`.
+    int signal;
+};
+
+/// @brief Whether the process exited normally with code 0.
+bool ExitStatus::success() {
+    return self->code == 0 && self->signal == 0;
+}
+
+/// @brief The result of `Command::output` or `process::run`.
+struct Output {
+    ExitStatus status;
+    /// Everything the child wrote to standard output.
+    string::String out;
+    /// Everything the child wrote to standard error.
+    string::String errs;
+};
+
+/// @brief Whether the process exited normally with code 0.
+bool Output::success() {
+    return self->status.success();
+}
+
+/// @brief Releases the captured text.
+void Output::free() {
+    self->out.free();
+    self->errs.free();
+}
+
+/// @brief A program to run, with its arguments, environment and stream setup.
+struct Command {
+    vec::Vec<char *> argv;
+    vec::Vec<char *> env_names;
+    vec::Vec<char *> env_values;
+    bool env_cleared;
+    char *dir;
+    Stdio in_mode;
+    Stdio out_mode;
+    Stdio err_mode;
+    char *input_data;
+    size_t input_len;
+};
+
+/// @brief A running child process.
+struct Child {
+    long pid;
+#ifdef _WIN32
+    void *process;
+    void *in_h;
+    void *out_h;
+    void *err_h;
+#else
+    int in_fd;
+    int out_fd;
+    int err_fd;
+#endif
+    bool waited;
+    ExitStatus status;
+};
+
+result<Child> Command::spawn();
+result<ExitStatus> Child::wait();
+result<Output> Child::wait_output(const char *input, size_t input_len);
+
+static _Thread_local char message[1024];
+
+static const char *fail(const char *what, const char *detail) {
+    c::snprintf(message, sizeof(message), "%s: %s", what, detail);
+    return message;
+}
+
+static char *dup_str(const char *s) {
+    size_t n = cstring::strlen(s);
+    char *out = (char *)z::malloc(n + 1);
+    cstring::memcpy(out, s, n + 1);
+    return out;
+}
+
+// ---- Command ----
+
+/// @brief A command that runs `program`. A name without a path separator is looked up in
+/// `PATH`.
+static Command Command::new(const char *program) {
+    Command cmd;
+    cstring::memset(&cmd, 0, sizeof(cmd));
+    cmd.argv = vec::Vec<char *>::new();
+    cmd.env_names = vec::Vec<char *>::new();
+    cmd.env_values = vec::Vec<char *>::new();
+    cmd.argv.push(dup_str(program));
+    cmd.in_mode = Stdio::STDIO_DEFAULT;
+    cmd.out_mode = Stdio::STDIO_DEFAULT;
+    cmd.err_mode = Stdio::STDIO_DEFAULT;
+    return cmd;
+}
+
+/// @brief Adds one argument.
+void Command::arg(const char *a) {
+    self->argv.push(dup_str(a));
+}
+
+/// @brief Adds every value as an argument, formatted with `{}`: `cmd.args("-n", 5)`.
+void Command::args(...args) {
+    for (size_t i = 0; i < args.count; i++) self->argv.push(reflect::sformat("{}", args.items[i]));
+}
+
+/// @brief Sets the variable `name` to `value` in the child's environment.
+void Command::env(const char *name, const char *value) {
+    self->env_names.push(dup_str(name));
+    self->env_values.push(dup_str(value));
+}
+
+/// @brief Removes the variable `name` from the child's environment.
+void Command::env_remove(const char *name) {
+    self->env_names.push(dup_str(name));
+    self->env_values.push(null);
+}
+
+/// @brief Starts the child with an empty environment, plus any variables set with `env`.
+void Command::env_clear() {
+    self->env_cleared = true;
+    for (size_t i = 0; i < self->env_names.length; i++) {
+        z::free(self->env_names.data[i]);
+        z::free(self->env_values.data[i]);
+    }
+    self->env_names.clear();
+    self->env_values.clear();
+}
+
+/// @brief Runs the child in the directory `path`.
+void Command::current_dir(const char *path) {
+    z::free(self->dir);
+    self->dir = dup_str(path);
+}
+
+/// @brief Connects the child's standard input.
+void Command::set_stdin(Stdio mode) {
+    self->in_mode = mode;
+}
+
+/// @brief Connects the child's standard output.
+void Command::set_stdout(Stdio mode) {
+    self->out_mode = mode;
+}
+
+/// @brief Connects the child's standard error.
+void Command::set_stderr(Stdio mode) {
+    self->err_mode = mode;
+}
+
+/// @brief Bytes `output` writes to the child's standard input (which is then closed).
+void Command::input(const char *data, size_t n) {
+    z::free(self->input_data);
+    self->input_data = (char *)z::malloc(n + 1);
+    cstring::memcpy(self->input_data, data, n);
+    self->input_len = n;
+}
+
+/// @brief Releases everything the command owns.
+void Command::free() {
+    for (char *a in self->argv.iter()) z::free(a);
+    self->argv.free();
+    for (size_t i = 0; i < self->env_names.length; i++) {
+        z::free(self->env_names.data[i]);
+        z::free(self->env_values.data[i]);
+    }
+    self->env_names.free();
+    self->env_values.free();
+    z::free(self->dir);
+    z::free(self->input_data);
+    self->dir = null;
+    self->input_data = null;
+}
+
+static Stdio effective(Stdio mode, Stdio fallback) {
+    return mode == Stdio::STDIO_DEFAULT ? fallback : mode;
+}
+
+static bool env_name_matches(const char *entry, const char *name) {
+    size_t n = cstring::strlen(name);
+#ifdef _WIN32
+    return c::_strnicmp(entry, name, n) == 0 && entry[n] == '=';
+#else
+    return cstring::strncmp(entry, name, n) == 0 && entry[n] == '=';
+#endif
+}
+
+static bool env_overridden(const Command *cmd, const char *entry) {
+    for (char *name in cmd->env_names.iter()) {
+        if (env_name_matches(entry, name)) return true;
+    }
+    return false;
+}
+
+static char *env_entry(const char *name, const char *value) {
+    size_t a = cstring::strlen(name);
+    size_t b = cstring::strlen(value);
+    char *out = (char *)z::malloc(a + b + 2);
+    cstring::memcpy(out, name, a);
+    out[a] = '=';
+    cstring::memcpy(out + a + 1, value, b + 1);
+    return out;
+}
+
+// The child's environment as NAME=VALUE strings, or false if it is the parent's unchanged.
+static bool child_env(const Command *cmd, vec::Vec<char *> *out) {
+    if (!cmd->env_cleared && cmd->env_names.length == 0) return false;
+    if (!cmd->env_cleared) {
+#ifdef _WIN32
+        char *block = c::GetEnvironmentStringsA();
+        for (char *p = block; p && *p; p += cstring::strlen(p) + 1) {
+            if (p[0] != '=' && !env_overridden(cmd, p)) out->push(dup_str(p));
+        }
+        if (block) c::FreeEnvironmentStringsA(block);
+#else
+        for (char **p = c::environ; p && *p; p++) {
+            if (!env_overridden(cmd, *p)) out->push(dup_str(*p));
+        }
+#endif
+    }
+    // The last setting of a name wins.
+    for (size_t i = 0; i < cmd->env_names.length; i++) {
+        const char *name = cmd->env_names.data[i];
+        bool later = false;
+        for (size_t j = i + 1; j < cmd->env_names.length; j++) {
+            if (cstring::strcmp(cmd->env_names.data[j], name) == 0) later = true;
+        }
+        if (!later && cmd->env_values.data[i]) out->push(env_entry(name, cmd->env_values.data[i]));
+    }
+    return true;
+}
+
+static void free_strings(vec::Vec<char *> *list) {
+    for (char *s in list->iter()) z::free(s);
+    list->free();
+}
+
+static const char *env_lookup(vec::Vec<char *> *env, bool custom, const char *name) {
+    if (!custom) return c::getenv(name);
+    for (char *e in env->iter()) {
+        if (env_name_matches(e, name)) return e + cstring::strlen(name) + 1;
+    }
+    return null;
+}
+
+/// @brief Runs the command with inherited streams (unless set otherwise) and waits for it.
+result<ExitStatus> Command::status() {
+    result<Child> child = self->spawn();
+    if (child.error) return err(child.errmsg);
+    return child.val.wait();
+}
+
+/// @brief Runs the command, captures its standard output and error, and waits for it.
+///
+/// Standard input reads from the data given to `input`, or from the null device.
+result<Output> Command::output() {
+    Stdio in = self->in_mode, out = self->out_mode, errs = self->err_mode;
+    if (self->input_data) self->in_mode = Stdio::STDIO_PIPE;
+    else self->in_mode = effective(in, Stdio::STDIO_NULL);
+    self->out_mode = effective(out, Stdio::STDIO_PIPE);
+    self->err_mode = effective(errs, Stdio::STDIO_PIPE);
+    result<Child> child = self->spawn();
+    self->in_mode = in;
+    self->out_mode = out;
+    self->err_mode = errs;
+    if (child.error) return err(child.errmsg);
+    return child.val.wait_output(self->input_data, self->input_len);
+}
+
+/// @brief Runs `program` with `args` (each formatted with `{}`), captures its output and
+/// waits for it: `process::run("ls", "-l", dir)`.
+result<Output> run(const char *program, ...args) {
+    Command cmd = Command::new(program);
+    cmd.args(args);
+    result<Output> r = cmd.output();
+    cmd.free();
+    return r;
+}
+
+/// @brief Runs `program` with `args` and inherited streams and waits for it.
+result<ExitStatus> call(const char *program, ...args) {
+    Command cmd = Command::new(program);
+    cmd.args(args);
+    result<ExitStatus> r = cmd.status();
+    cmd.free();
+    return r;
+}
+
+/// @brief Ends the current process with `code`, flushing C stdio streams.
+void exit(int code) {
+    c::exit(code);
+}
+
+// ---- POSIX ----
+#ifndef _WIN32
+
+static bool is_executable(const char *path) {
+    c::struct_stat st;
+    if (c::stat(path, &st) != 0) return false;
+    if ((st.st_mode & c::S_IFMT) == c::S_IFDIR) return false;
+    return c::access(path, c::X_OK) == 0;
+}
+
+// The program's path: as given if it contains '/', else the first match in PATH.
+static char *find_program(const char *program, const char *path_var) {
+    if (cstring::strchr(program, '/')) return dup_str(program);
+    const char *p = path_var ? path_var : "/usr/local/bin:/usr/bin:/bin";
+    size_t plen = cstring::strlen(program);
+    while (true) {
+        const char *end = cstring::strchr(p, ':');
+        size_t n = end ? (size_t)(end - p) : cstring::strlen(p);
+        char *candidate = (char *)z::malloc(n + plen + 3);
+        if (n == 0) {
+            candidate[0] = '.';
+            n = 1;
+        } else {
+            cstring::memcpy(candidate, p, n);
+        }
+        candidate[n] = '/';
+        cstring::memcpy(candidate + n + 1, program, plen + 1);
+        if (is_executable(candidate)) return candidate;
+        z::free(candidate);
+        if (!end) return null;
+        p = end + 1;
+    }
+    return null;
+}
+
+static char *locate_program(const char *program) {
+    char *path = find_program(program, c::getenv("PATH"));
+    if (path && !is_executable(path)) {
+        z::free(path);
+        return null;
+    }
+    return path;
+}
+
+static void close_fd(int *fd) {
+    if (*fd >= 0) c::close(*fd);
+    *fd = -1;
+}
+
+static bool make_pipe(int fds[2]) {
+    if (c::pipe(fds) != 0) return false;
+    c::fcntl(fds[0], c::F_SETFD, c::FD_CLOEXEC);
+    c::fcntl(fds[1], c::F_SETFD, c::FD_CLOEXEC);
+    return true;
+}
+
+// Runs in the forked child, so it only makes async-signal-safe calls.
+static void child_redirect(int fd, int target) {
+    if (fd < 0) return;
+    if (fd == target) c::fcntl(target, c::F_SETFD, 0);
+    else c::dup2(fd, target);
+}
+
+// Reports which step failed (0: exec, 1: chdir) and errno to the parent.
+static void child_fail(int report, int step) {
+    int code[2] = {step, errno};
+    c::write(report, code, sizeof(code));
+    c::_exit(127);
+}
+
+/// @brief Starts the command without waiting for it.
+result<Child> Command::spawn() {
+    vec::Vec<char *> env = vec::Vec<char *>::new();
+    bool custom = child_env(self, &env);
+    char *program = find_program(self->argv.data[0], env_lookup(&env, custom, "PATH"));
+    if (!program) {
+        free_strings(&env);
+        return err(fail(self->argv.data[0], "program not found"));
+    }
+    char **argv = (char **)z::malloc(sizeof(char *) * (self->argv.length + 1));
+    for (size_t i = 0; i < self->argv.length; i++) argv[i] = self->argv.data[i];
+    argv[self->argv.length] = null;
+    char **envp = c::environ;
+    if (custom) {
+        envp = (char **)z::malloc(sizeof(char *) * (env.length + 1));
+        for (size_t i = 0; i < env.length; i++) envp[i] = env.data[i];
+        envp[env.length] = null;
+    }
+
+    Stdio modes[3] = {effective(self->in_mode, Stdio::STDIO_INHERIT), effective(self->out_mode, Stdio::STDIO_INHERIT),
+                      effective(self->err_mode, Stdio::STDIO_INHERIT)};
+    int parent_end[3] = {-1, -1, -1};
+    int child_end[3] = {-1, -1, -1};
+    int report[2] = {-1, -1};
+    const char *error = null;
+    for (int i = 0; i < 3 && !error; i++) {
+        if (modes[i] == Stdio::STDIO_PIPE) {
+            int fds[2];
+            if (!make_pipe(fds)) {
+                error = c::strerror(errno);
+                break;
+            }
+            parent_end[i] = i == 0 ? fds[1] : fds[0];
+            child_end[i] = i == 0 ? fds[0] : fds[1];
+        } else if (modes[i] == Stdio::STDIO_NULL) {
+            child_end[i] = c::open("/dev/null", (i == 0 ? c::O_RDONLY : c::O_WRONLY) | c::O_CLOEXEC);
+            if (child_end[i] < 0) error = c::strerror(errno);
+        }
+    }
+    if (!error && !make_pipe(report)) error = c::strerror(errno);
+
+    long pid = -1;
+    if (!error) {
+        pid = (long)c::fork();
+        if (pid < 0) error = c::strerror(errno);
+    }
+    if (pid == 0) {
+        for (int i = 0; i < 3; i++) child_redirect(child_end[i], i);
+        if (self->dir && c::chdir(self->dir) != 0) child_fail(report[1], 1);
+        c::execve(program, argv, envp);
+        child_fail(report[1], 0);
+    }
+
+    for (int i = 0; i < 3; i++) close_fd(&child_end[i]);
+    close_fd(&report[1]);
+    int failed[2] = {0, 0};
+    if (!error) {
+        long n;
+        do n = (long)c::read(report[0], failed, sizeof(failed));
+        while (n < 0 && errno == c::EINTR);
+        if (n != sizeof(failed)) failed[1] = 0;
+    }
+    close_fd(&report[0]);
+    z::free(argv);
+    if (custom) z::free(envp);
+    free_strings(&env);
+
+    const char *subject = self->argv.data[0];
+    if (!error && failed[1] != 0) {
+        int status;
+        while (c::waitpid((c::pid_t)pid, &status, 0) < 0 && errno == c::EINTR) {
+        }
+        error = c::strerror(failed[1]);
+        if (failed[0] == 1) subject = self->dir;
+    }
+    if (error) {
+        for (int i = 0; i < 3; i++) close_fd(&parent_end[i]);
+        z::free(program);
+        return err(fail(subject, error));
+    }
+    z::free(program);
+    Child child;
+    cstring::memset(&child, 0, sizeof(child));
+    child.pid = pid;
+    child.in_fd = parent_end[0];
+    child.out_fd = parent_end[1];
+    child.err_fd = parent_end[2];
+    return ok(child);
+}
+
+// write() with SIGPIPE blocked for this thread, so a child that exits without reading its
+// input makes the write fail with EPIPE instead of killing the parent.
+static long write_nosignal(int fd, const char *data, size_t n) {
+    c::sigset_t block, old, pending;
+    c::sigemptyset(&block);
+    c::sigaddset(&block, c::SIGPIPE);
+    c::sigpending(&pending);
+    bool was_pending = c::sigismember(&pending, c::SIGPIPE) == 1;
+    c::pthread_sigmask(c::SIG_BLOCK, &block, &old);
+    long w;
+    do w = (long)c::write(fd, data, n);
+    while (w < 0 && errno == c::EINTR);
+    int saved = errno;
+    if (w < 0 && saved == c::EPIPE && !was_pending) {
+        c::sigpending(&pending);
+        if (c::sigismember(&pending, c::SIGPIPE) == 1) {
+            int sig;
+            c::sigwait(&block, &sig);
+        }
+    }
+    c::pthread_sigmask(c::SIG_SETMASK, &old, null);
+    errno = saved;
+    return w;
+}
+
+/// @brief Writes all of `data` to the child's standard input (which must be piped).
+result<size_t> Child::write_stdin(const char *data, size_t n) {
+    if (self->in_fd < 0) return err("standard input is not piped");
+    size_t done = 0;
+    while (done < n) {
+        long w = write_nosignal(self->in_fd, data + done, n - done);
+        if (w < 0) return err(c::strerror(errno));
+        done += (size_t)w;
+    }
+    return ok(done);
+}
+
+/// @brief Closes the child's standard input, so it reads end of file.
+void Child::close_stdin() {
+    close_fd(&self->in_fd);
+}
+
+static result<size_t> read_fd(int fd, char *buf, size_t n) {
+    if (fd < 0) return err("stream is not piped");
+    long r;
+    do r = (long)c::read(fd, buf, n);
+    while (r < 0 && errno == c::EINTR);
+    if (r < 0) return err(c::strerror(errno));
+    return ok((size_t)r);
+}
+
+/// @brief Reads up to `n` bytes of the child's standard output; `0` means end of file.
+result<size_t> Child::read_stdout(char *buf, size_t n) {
+    return read_fd(self->out_fd, buf, n);
+}
+
+/// @brief Reads up to `n` bytes of the child's standard error; `0` means end of file.
+result<size_t> Child::read_stderr(char *buf, size_t n) {
+    return read_fd(self->err_fd, buf, n);
+}
+
+/// @brief Waits for the child to finish. Closes its standard input first; any piped output
+/// not read yet is discarded.
+result<ExitStatus> Child::wait() {
+    if (self->waited) return ok(self->status);
+    close_fd(&self->in_fd);
+    int raw = 0;
+    while (c::waitpid((c::pid_t)self->pid, &raw, 0) < 0) {
+        if (errno != c::EINTR) return err(c::strerror(errno));
+    }
+    close_fd(&self->out_fd);
+    close_fd(&self->err_fd);
+    ExitStatus st;
+    if ((raw & 0x7f) == 0) {
+        st.code = (raw >> 8) & 0xff;
+        st.signal = 0;
+    } else {
+        st.code = -1;
+        st.signal = raw & 0x7f;
+    }
+    self->status = st;
+    self->waited = true;
+    return ok(st);
+}
+
+/// @brief Feeds `input` to standard input (if piped), collects standard output and error
+/// (if piped) until the child closes them, and waits for it.
+result<Output> Child::wait_output(const char *input, size_t input_len) {
+    Output o;
+    o.out = string::String::new();
+    o.errs = string::String::new();
+    size_t sent = 0;
+    if (self->in_fd >= 0) {
+        if (input_len == 0) close_fd(&self->in_fd);
+        else c::fcntl(self->in_fd, c::F_SETFL, c::fcntl(self->in_fd, c::F_GETFL) | c::O_NONBLOCK);
+    }
+    char buf[8192];
+    while (self->in_fd >= 0 || self->out_fd >= 0 || self->err_fd >= 0) {
+        c::struct_pollfd fds[3];
+        int which[3];
+        int n = 0;
+        if (self->in_fd >= 0) {
+            fds[n].fd = self->in_fd;
+            fds[n].events = c::POLLOUT;
+            which[n++] = 0;
+        }
+        if (self->out_fd >= 0) {
+            fds[n].fd = self->out_fd;
+            fds[n].events = c::POLLIN;
+            which[n++] = 1;
+        }
+        if (self->err_fd >= 0) {
+            fds[n].fd = self->err_fd;
+            fds[n].events = c::POLLIN;
+            which[n++] = 2;
+        }
+        for (int i = 0; i < n; i++) fds[i].revents = 0;
+        if (c::poll(fds, (c::nfds_t)n, -1) < 0) {
+            if (errno == c::EINTR) continue;
+            o.free();
+            return err(c::strerror(errno));
+        }
+        for (int i = 0; i < n; i++) {
+            if (fds[i].revents == 0) continue;
+            if (which[i] == 0) {
+                long w = write_nosignal(self->in_fd, input + sent, input_len - sent);
+                if (w > 0) sent += (size_t)w;
+                // A child that stops reading early (EPIPE) just doesn't get the rest.
+                if (sent == input_len || (w < 0 && errno != c::EAGAIN && errno != c::EWOULDBLOCK)) close_fd(&self->in_fd);
+                continue;
+            }
+            int *fd = which[i] == 1 ? &self->out_fd : &self->err_fd;
+            long r = (long)c::read(*fd, buf, sizeof(buf));
+            if (r < 0 && (errno == c::EINTR || errno == c::EAGAIN)) continue;
+            if (r <= 0) close_fd(fd);
+            else if (which[i] == 1) o.out.push_n(buf, (size_t)r);
+            else o.errs.push_n(buf, (size_t)r);
+        }
+    }
+    result<ExitStatus> st = self->wait();
+    if (st.error) {
+        o.free();
+        return err(st.errmsg);
+    }
+    o.status = st.val;
+    return ok(o);
+}
+
+/// @brief Forcibly stops the child (`SIGKILL`). Call `wait` afterwards to reap it.
+result<void> Child::kill() {
+    if (self->waited) return ok();
+    if (c::kill((c::pid_t)self->pid, c::SIGKILL) != 0) return err(c::strerror(errno));
+    return ok();
+}
+
+// ---- Windows ----
+#else
+
+static const char *win_error(const char *what) {
+    c::DWORD code = c::GetLastError();
+    char detail[512];
+    c::DWORD n = c::FormatMessageA(c::FORMAT_MESSAGE_FROM_SYSTEM | c::FORMAT_MESSAGE_IGNORE_INSERTS, null, code, 0,
+                                   detail, sizeof(detail), null);
+    if (n == 0) c::snprintf(detail, sizeof(detail), "error %lu", (unsigned long)code);
+    while (n > 0 && (detail[n - 1] == '\n' || detail[n - 1] == '\r' || detail[n - 1] == '.')) detail[--n] = 0;
+    return fail(what, detail);
+}
+
+// Quotes one argument the way the Microsoft C runtime splits command lines.
+static void quote_arg(string::String *out, const char *a) {
+    if (a[0] && !cstring::strpbrk(a, " \t\n\v\"")) {
+        out->push_n(a, cstring::strlen(a));
+        return;
+    }
+    out->push_char('"');
+    for (const char *p = a;; p++) {
+        size_t slashes = 0;
+        while (*p == '\\') {
+            p++;
+            slashes++;
+        }
+        if (!*p) {
+            for (size_t i = 0; i < slashes * 2; i++) out->push_char('\\');
+            break;
+        }
+        if (*p == '"') {
+            for (size_t i = 0; i < slashes * 2 + 1; i++) out->push_char('\\');
+        } else {
+            for (size_t i = 0; i < slashes; i++) out->push_char('\\');
+        }
+        out->push_char(*p);
+    }
+    out->push_char('"');
+}
+
+static void close_handle(void **h) {
+    if (*h) c::CloseHandle((c::HANDLE)*h);
+    *h = null;
+}
+
+static void *open_null(bool for_read) {
+    c::SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = null;
+    sa.bInheritHandle = 1;
+    c::HANDLE h = c::CreateFileA("NUL", for_read ? c::GENERIC_READ : c::GENERIC_WRITE, c::FILE_SHARE_READ | c::FILE_SHARE_WRITE,
+                                 &sa, c::OPEN_EXISTING, 0, null);
+    return h == c::INVALID_HANDLE_VALUE ? null : (void *)h;
+}
+
+/// @brief Starts the command without waiting for it.
+result<Child> Command::spawn() {
+    string::String line = string::String::new();
+    for (size_t i = 0; i < self->argv.length; i++) {
+        if (i) line.push_char(' ');
+        quote_arg(&line, self->argv.data[i]);
+    }
+    vec::Vec<char *> env = vec::Vec<char *>::new();
+    bool custom = child_env(self, &env);
+    string::String block = string::String::new();
+    if (custom) {
+        for (char *e in env.iter()) block.push_n(e, cstring::strlen(e) + 1);
+        block.push_char(0);
+        if (env.length == 0) block.push_char(0);
+    }
+    free_strings(&env);
+
+    Stdio modes[3] = {effective(self->in_mode, Stdio::STDIO_INHERIT), effective(self->out_mode, Stdio::STDIO_INHERIT),
+                      effective(self->err_mode, Stdio::STDIO_INHERIT)};
+    c::DWORD std_ids[3] = {c::STD_INPUT_HANDLE, c::STD_OUTPUT_HANDLE, c::STD_ERROR_HANDLE};
+    void *parent_end[3] = {null, null, null};
+    void *child_end[3] = {null, null, null};
+    const char *error = null;
+    for (int i = 0; i < 3 && !error; i++) {
+        if (modes[i] == Stdio::STDIO_PIPE) {
+            c::SECURITY_ATTRIBUTES sa;
+            sa.nLength = sizeof(sa);
+            sa.lpSecurityDescriptor = null;
+            sa.bInheritHandle = 1;
+            c::HANDLE r, w;
+            if (!c::CreatePipe(&r, &w, &sa, 0)) {
+                error = win_error("cannot create pipe");
+                break;
+            }
+            parent_end[i] = i == 0 ? (void *)w : (void *)r;
+            child_end[i] = i == 0 ? (void *)r : (void *)w;
+            c::SetHandleInformation((c::HANDLE)parent_end[i], c::HANDLE_FLAG_INHERIT, 0);
+        } else if (modes[i] == Stdio::STDIO_NULL) {
+            child_end[i] = open_null(i == 0);
+            if (!child_end[i]) error = win_error("cannot open NUL");
+        }
+    }
+
+    c::PROCESS_INFORMATION pi;
+    cstring::memset(&pi, 0, sizeof(pi));
+    if (!error) {
+        c::STARTUPINFOA si;
+        cstring::memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        si.dwFlags = c::STARTF_USESTDHANDLES;
+        si.hStdInput = child_end[0] ? (c::HANDLE)child_end[0] : c::GetStdHandle(std_ids[0]);
+        si.hStdOutput = child_end[1] ? (c::HANDLE)child_end[1] : c::GetStdHandle(std_ids[1]);
+        si.hStdError = child_end[2] ? (c::HANDLE)child_end[2] : c::GetStdHandle(std_ids[2]);
+        if (!c::CreateProcessA(null, line.cstr(), null, null, 1, 0, custom ? (void *)block.cstr() : null, self->dir, &si, &pi))
+            error = win_error(self->argv.data[0]);
+    }
+    for (int i = 0; i < 3; i++) close_handle(&child_end[i]);
+    line.free();
+    block.free();
+    if (error) {
+        for (int i = 0; i < 3; i++) close_handle(&parent_end[i]);
+        return err(error);
+    }
+    c::CloseHandle(pi.hThread);
+    Child child;
+    cstring::memset(&child, 0, sizeof(child));
+    child.pid = (long)pi.dwProcessId;
+    child.process = (void *)pi.hProcess;
+    child.in_h = parent_end[0];
+    child.out_h = parent_end[1];
+    child.err_h = parent_end[2];
+    return ok(child);
+}
+
+/// @brief Writes all of `data` to the child's standard input (which must be piped).
+result<size_t> Child::write_stdin(const char *data, size_t n) {
+    if (!self->in_h) return err("standard input is not piped");
+    size_t done = 0;
+    while (done < n) {
+        c::DWORD chunk = n - done > 0x10000000 ? 0x10000000 : (c::DWORD)(n - done);
+        c::DWORD w = 0;
+        if (!c::WriteFile((c::HANDLE)self->in_h, data + done, chunk, &w, null)) return err(win_error("write failed"));
+        done += w;
+    }
+    return ok(done);
+}
+
+/// @brief Closes the child's standard input, so it reads end of file.
+void Child::close_stdin() {
+    close_handle(&self->in_h);
+}
+
+static result<size_t> read_handle(void *h, char *buf, size_t n) {
+    if (!h) return err("stream is not piped");
+    c::DWORD got = 0;
+    c::DWORD want = n > 0x10000000 ? 0x10000000 : (c::DWORD)n;
+    if (!c::ReadFile((c::HANDLE)h, buf, want, &got, null)) {
+        if (c::GetLastError() == c::ERROR_BROKEN_PIPE) return ok((size_t)0);
+        return err(win_error("read failed"));
+    }
+    return ok((size_t)got);
+}
+
+/// @brief Reads up to `n` bytes of the child's standard output; `0` means end of file.
+result<size_t> Child::read_stdout(char *buf, size_t n) {
+    return read_handle(self->out_h, buf, n);
+}
+
+/// @brief Reads up to `n` bytes of the child's standard error; `0` means end of file.
+result<size_t> Child::read_stderr(char *buf, size_t n) {
+    return read_handle(self->err_h, buf, n);
+}
+
+/// @brief Waits for the child to finish. Closes its standard input first; any piped output
+/// not read yet is discarded.
+result<ExitStatus> Child::wait() {
+    if (self->waited) return ok(self->status);
+    close_handle(&self->in_h);
+    if (c::WaitForSingleObject((c::HANDLE)self->process, c::INFINITE) != 0) return err(win_error("wait failed"));
+    c::DWORD code = 0;
+    c::GetExitCodeProcess((c::HANDLE)self->process, &code);
+    close_handle(&self->process);
+    close_handle(&self->out_h);
+    close_handle(&self->err_h);
+    self->status.code = (int)code;
+    self->status.signal = 0;
+    self->waited = true;
+    return ok(self->status);
+}
+
+struct Feeder {
+    void *h;
+    const char *data;
+    size_t n;
+};
+
+static c::DWORD feed_stdin(void *arg) {
+    Feeder *f = (Feeder *)arg;
+    size_t done = 0;
+    while (done < f->n) {
+        c::DWORD chunk = f->n - done > 0x10000000 ? 0x10000000 : (c::DWORD)(f->n - done);
+        c::DWORD w = 0;
+        if (!c::WriteFile((c::HANDLE)f->h, f->data + done, chunk, &w, null)) break;
+        done += w;
+    }
+    c::CloseHandle((c::HANDLE)f->h);
+    return 0;
+}
+
+struct Drain {
+    void *h;
+    string::String text;
+};
+
+static c::DWORD drain_pipe(void *arg) {
+    Drain *d = (Drain *)arg;
+    char buf[8192];
+    while (true) {
+        result<size_t> r = read_handle(d->h, buf, sizeof(buf));
+        if (r.error || r.val == 0) break;
+        d->text.push_n(buf, r.val);
+    }
+    return 0;
+}
+
+/// @brief Feeds `input` to standard input (if piped), collects standard output and error
+/// (if piped) until the child closes them, and waits for it.
+result<Output> Child::wait_output(const char *input, size_t input_len) {
+    Output o;
+    o.out = string::String::new();
+    o.errs = string::String::new();
+    // Feeding stdin and draining stderr on threads keeps a child that fills one pipe while
+    // the parent waits on another from deadlocking.
+    Feeder feeder = {self->in_h, input, input_len};
+    c::HANDLE feed_thread = null;
+    if (self->in_h) {
+        self->in_h = null;
+        if (input_len == 0) c::CloseHandle((c::HANDLE)feeder.h);
+        else feed_thread = c::CreateThread(null, 0, (c::LPTHREAD_START_ROUTINE)feed_stdin, &feeder, 0, null);
+    }
+    Drain errs = {self->err_h, string::String::new()};
+    c::HANDLE err_thread = null;
+    if (self->err_h) err_thread = c::CreateThread(null, 0, (c::LPTHREAD_START_ROUTINE)drain_pipe, &errs, 0, null);
+    Drain outs = {self->out_h, string::String::new()};
+    if (self->out_h) drain_pipe(&outs);
+    if (err_thread) {
+        c::WaitForSingleObject(err_thread, c::INFINITE);
+        c::CloseHandle(err_thread);
+    }
+    if (feed_thread) {
+        c::WaitForSingleObject(feed_thread, c::INFINITE);
+        c::CloseHandle(feed_thread);
+    }
+    o.out = outs.text;
+    o.errs = errs.text;
+    result<ExitStatus> st = self->wait();
+    if (st.error) {
+        o.free();
+        return err(st.errmsg);
+    }
+    o.status = st.val;
+    return ok(o);
+}
+
+/// @brief Forcibly stops the child (`TerminateProcess`). Call `wait` afterwards to reap it.
+result<void> Child::kill() {
+    if (self->waited) return ok();
+    if (!c::TerminateProcess((c::HANDLE)self->process, 1)) return err(win_error("cannot kill process"));
+    return ok();
+}
+
+static char *locate_program(const char *program) {
+    char buf[32768];
+    c::DWORD n = c::SearchPathA(null, program, ".exe", sizeof(buf), buf, null);
+    if (n == 0 || n >= sizeof(buf)) return null;
+    return dup_str(buf);
+}
+
+#endif
+
+/// @brief Finds `program` the way `Command` does: as given if it names a path, otherwise
+/// searched for in `PATH` (adding `.exe` on Windows). The caller frees the result with
+/// `z::free`: `char *cc = process::which("cc").unwrap_or(null);`
+result<char *> which(const char *program) {
+    char *path = locate_program(program);
+    if (!path) return err(fail(program, "program not found"));
+    return ok(path);
+}
+
+/// @brief The child's process id.
+long Child::id() {
+    return self->pid;
+}

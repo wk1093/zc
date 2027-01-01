@@ -1,0 +1,5 @@
+// @error
+// @implicit_casts
+implicit int truncate(double v) { return (int)v; }
+
+int c::main() { return 0; }

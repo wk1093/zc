@@ -1,0 +1,3 @@
+// @error
+// @backends: llvm c native
+int c::main() { return undefined_thing; }

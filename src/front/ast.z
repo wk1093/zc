@@ -1,0 +1,728 @@
+ns zc::front::ast;
+
+// Data model of the typed front end: syntax trees produced by the parser,
+// the semantic types and symbols the checker attaches to them, and the arena
+// everything is allocated from. All nodes live until the arena is released.
+
+cdep "stdio.h";
+cdep "stdarg.h";
+cdep "stdlib.h";
+cdep "string.h";
+export cdep "clang-c/Index.h";
+
+import z;
+import z::string;
+import zc::mangle as ::;
+
+// Constants shared by the typed front end (exported: importers use them unqualified via `import ... as ::`).
+// Token kinds (front lexer)
+#Xdefine TK_EOF        0
+#Xdefine TK_IDENT      1
+#Xdefine TK_NUM        2
+#Xdefine TK_STR        3
+#Xdefine TK_CHAR       4
+#Xdefine TK_PUNCT      5
+
+// Written types (TypeName.kind)
+#Xdefine TN_BUILTIN    1      // spec: TS_* bitmask
+#Xdefine TN_NAMED      2      // name: path ("Point", "io::File", "c::FILE", "size_t")
+#Xdefine TN_STRUCT     3      // name: tag (may be null), def: record decl or null
+#Xdefine TN_UNION      4
+#Xdefine TN_ENUM       5
+#Xdefine TN_PTR        6
+#Xdefine TN_ARRAY      7      // bound may be null
+#Xdefine TN_FUNC       8
+#Xdefine TN_RESULT     9
+#Xdefine TN_OPTION     10
+#Xdefine TN_HOLE       11     // placeholder while parsing nested declarators
+#Xdefine TN_TYPEOF     12     // expr
+#Xdefine TN_TUPLE      13     // params: D_PARAM decls holding the element types
+#Xdefine TN_AUTO       14     // `auto`: type inferred from the initializer
+#Xdefine TN_SLICE      15     // T[:]: base is the element type
+#Xdefine TN_GENERIC    16     // Name<args>: name is the template path, params: D_PARAM decls with the type arguments
+#Xdefine TN_FNTYPE     17     // fn<R(A, ...)>: params: D_PARAM decls, base: R
+#Xdefine TN_TYPE       18     // an already resolved type (synthesized by the checker): rty
+
+// Builtin specifier bits (counted for long)
+#Xdefine TS_VOID       0x0001
+#Xdefine TS_CHAR       0x0002
+#Xdefine TS_SHORT      0x0004
+#Xdefine TS_INT        0x0008
+#Xdefine TS_LONG       0x0010
+#Xdefine TS_LONGLONG   0x0020
+#Xdefine TS_SIGNED     0x0040
+#Xdefine TS_UNSIGNED   0x0080
+#Xdefine TS_FLOAT      0x0100
+#Xdefine TS_DOUBLE     0x0200
+#Xdefine TS_BOOL       0x0400
+#Xdefine TS_INT128     0x0800
+#Xdefine TS_COMPLEX    0x1000
+#Xdefine TS_VALIST     0x2000
+
+// Qualifiers
+#Xdefine Q_CONST       1
+#Xdefine Q_VOLATILE    2
+#Xdefine Q_RESTRICT    4
+
+// Storage
+#Xdefine SC_STATIC     1
+#Xdefine SC_EXTERN     2
+#Xdefine SC_TYPEDEF    4
+#Xdefine SC_INLINE     8
+#Xdefine SC_THREAD     16
+#Xdefine SC_REGISTER   32
+#Xdefine SC_NORETURN   64
+#Xdefine SC_IMPLICIT   128    // `implicit R f(P)`: an implicit conversion from P to R
+
+// Expressions
+#Xdefine E_INT         1
+#Xdefine E_FLOAT       2
+#Xdefine E_STRING      3      // op: STR_BYTES for `@embed` data (unsigned char[slen], no terminator)
+#Xdefine E_NAME        4
+#Xdefine E_UNARY       5      // op: '-', '+', '!', '~', '*', '&'
+#Xdefine E_PREINC      6
+#Xdefine E_PREDEC      7
+#Xdefine E_POSTINC     8
+#Xdefine E_POSTDEC     9
+#Xdefine E_BINARY      10
+#Xdefine E_ASSIGN      11     // op: 0 for '=', else the binary op of a compound assignment
+#Xdefine E_COND        12
+#Xdefine E_COMMA       13
+#Xdefine E_CALL        14
+#Xdefine E_INDEX       15
+#Xdefine E_MEMBER      16     // arrow: 1 for '->'
+#Xdefine E_CAST        17
+#Xdefine E_SIZEOF_T    18
+#Xdefine E_SIZEOF_E    19
+#Xdefine E_ALIGNOF_T   20
+#Xdefine E_COMPOUND    21     // (T){...}
+#Xdefine E_INIT        22     // { ... }
+#Xdefine E_TYPE        23     // a type used as a call argument
+#Xdefine E_LOGAND      24
+#Xdefine E_LOGOR       25
+#Xdefine E_STMTEXPR    26
+// introduced by the checker
+#Xdefine E_CONV        40     // implicit conversion of a to ty
+#Xdefine E_DECAY       41     // array/function to pointer
+#Xdefine E_LOAD_NONE   42
+#Xdefine E_RESULT_CTOR 43     // ok/err/some/none: op = which
+#Xdefine E_UNWRAP_OR   44
+#Xdefine E_BUILTIN     45     // op: BI_*
+#Xdefine E_PACK        46     // typed variadic pack
+#Xdefine E_TEMP        47     // materialized struct rvalue
+#Xdefine E_SLICE       48     // a[b:c]; b, c optional. a is an array, pointer or slice
+// E_SLICE `op` for implicit conversions to `str` (0: the whole array or slice)
+#Xdefine SL_LIT        1      // a string literal, without its NUL
+#Xdefine SL_CSTR       2      // a `char *`: up to its NUL (`strlen`); null is empty
+#Xdefine SL_CARRAY     3      // a `char` array: up to its first NUL, at most its size
+#Xdefine E_OPLHS       49     // the loaded left operand of an overloaded compound assignment
+#Xdefine E_LABELADDR   50     // &&label: name; ival = the label's token (1-based) in its function
+// fn<R>[caps](params) { body }: tn = TN_FUNC (base null: inferred), body, args = explicit
+// captures (E_NAME, or E_UNARY `&` of one), ival = identifier count of the body (bounds captures)
+#Xdefine E_CLOSURE     51
+
+#Xdefine STR_BYTES     1
+
+// Binary operators (Expr.op)
+#Xdefine OP_ADD        1
+#Xdefine OP_SUB        2
+#Xdefine OP_MUL        3
+#Xdefine OP_DIV        4
+#Xdefine OP_MOD        5
+#Xdefine OP_SHL        6
+#Xdefine OP_SHR        7
+#Xdefine OP_AND        8
+#Xdefine OP_OR         9
+#Xdefine OP_XOR        10
+#Xdefine OP_EQ         11
+#Xdefine OP_NE         12
+#Xdefine OP_LT         13
+#Xdefine OP_LE         14
+#Xdefine OP_GT         15
+#Xdefine OP_GE         16
+#Xdefine OP_NEG        17
+#Xdefine OP_POS        18
+#Xdefine OP_NOT        19
+#Xdefine OP_BITNOT     20
+#Xdefine OP_DEREF      21
+#Xdefine OP_ADDR       22
+
+// result/option constructors
+#Xdefine CTOR_OK       1
+#Xdefine CTOR_ERR      2
+#Xdefine CTOR_SOME     3
+#Xdefine CTOR_NONE     4
+
+// Builtins
+#Xdefine BI_VA_START   1
+#Xdefine BI_VA_END     2
+#Xdefine BI_VA_COPY    3
+#Xdefine BI_VA_ARG     4
+#Xdefine BI_OFFSETOF   5
+#Xdefine BI_EXPECT     6
+#Xdefine BI_UNREACHABLE 7
+#Xdefine BI_TRAP       8
+#Xdefine BI_BSWAP      9
+#Xdefine BI_CLZ        10
+#Xdefine BI_CTZ        11
+#Xdefine BI_POPCOUNT   12
+#Xdefine BI_CONSTANT_P 13
+#Xdefine BI_ALLOCA     14
+#Xdefine BI_HUGE_VAL   15
+#Xdefine BI_INF        16
+#Xdefine BI_NAN        17
+#Xdefine BI_ASSUME     18
+#Xdefine BI_ENUM_NAME  19     // `e.name()` on an enum class value
+#Xdefine BI_VLA_SIZEOF 20     // runtime sizeof of the variably modified type opty
+#Xdefine BI_ATOMIC     21     // __atomic_* / __sync_*: extra = AtomicInfo *
+
+// Statements
+#Xdefine S_BLOCK       1
+#Xdefine S_EXPR        2
+#Xdefine S_DECL        3
+#Xdefine S_IF          4
+#Xdefine S_WHILE       5
+#Xdefine S_DO          6
+#Xdefine S_FOR         7
+#Xdefine S_SWITCH      8
+#Xdefine S_CASE        9
+#Xdefine S_DEFAULT     10
+#Xdefine S_BREAK       11
+#Xdefine S_CONTINUE    12
+#Xdefine S_RETURN      13
+#Xdefine S_GOTO        14
+#Xdefine S_LABEL       15
+#Xdefine S_EMPTY       16
+#Xdefine S_DEFER       17
+#Xdefine S_VLARESTORE  18     // synthetic: restores the stack saved in alloca slot cval
+// for (T x in e): init = S_DECL of the binders, e = sequence, cval = 1 for an
+// `auto (i, x)` pattern. Desugared by the checker.
+#Xdefine S_FOREACH     19
+
+// Declarations
+#Xdefine D_VAR         1
+#Xdefine D_FUNC        2
+#Xdefine D_TYPEDEF     3
+#Xdefine D_RECORD      4      // struct/union definition or forward declaration
+#Xdefine D_ENUM        5
+#Xdefine D_NS          6
+#Xdefine D_IMPORT      7
+#Xdefine D_CDEP        8
+#Xdefine D_USING       9
+#Xdefine D_FIELD       10
+#Xdefine D_PARAM       11
+#Xdefine D_STATIC_ASSERT 12
+#Xdefine D_GENERIC     13     // generic<T, ...> block: members = D_PARAM (path: constraint), inner = body decls when expanded
+#Xdefine D_INTERFACE   14     // interface Name { prototypes }: inner = D_FUNC decls
+
+// Semantic types (Type.kind)
+#Xdefine TY_VOID       1
+#Xdefine TY_BOOL       2
+#Xdefine TY_CHAR       3
+#Xdefine TY_SCHAR      4
+#Xdefine TY_UCHAR      5
+#Xdefine TY_SHORT      6
+#Xdefine TY_USHORT     7
+#Xdefine TY_INT        8
+#Xdefine TY_UINT       9
+#Xdefine TY_LONG       10
+#Xdefine TY_ULONG      11
+#Xdefine TY_LLONG      12
+#Xdefine TY_ULLONG     13
+#Xdefine TY_INT128     14
+#Xdefine TY_UINT128    15
+#Xdefine TY_FLOAT      16
+#Xdefine TY_DOUBLE     17
+#Xdefine TY_LDOUBLE    18
+#Xdefine TY_PTR        19
+#Xdefine TY_ARRAY      20
+#Xdefine TY_FUNC       21
+#Xdefine TY_RECORD     22
+#Xdefine TY_ENUM       23
+#Xdefine TY_TYPEDEF    24     // sugar: name + base
+#Xdefine TY_VALIST     25     // builtin va_list (target specific layout)
+
+// Symbol kinds (Sym.kind)
+#Xdefine SY_VAR        1
+#Xdefine SY_FUNC       2
+#Xdefine SY_TYPE       3      // typedef or tag-less type name
+#Xdefine SY_ENUMC      4      // enumeration constant
+#Xdefine SY_RECORD     5      // struct/union (Z: usable without keyword)
+#Xdefine SY_PARAM      6
+#Xdefine SY_LOCAL      7
+#Xdefine SY_OVERLOAD   8      // set of functions with one name
+#Xdefine SY_MACRO      9      // C header macro
+#Xdefine SY_GENERIC    10     // generic template (extra: GenBlock *)
+
+// mangle::Thing kinds (mirrors src/mangle.z)
+
+using namespace z;
+using namespace zc;
+
+// ---- Arena ----
+
+struct FArenaBlock {
+    FArenaBlock *next;
+    size_t used;
+    size_t size;
+};
+
+struct FArena {
+    FArenaBlock *head;
+    void *embeds;      // PList * of char *: files read by `@embed`/`@embed_str` (absolute paths)
+};
+
+static void fa_oom() {
+    c::fprintf(c::stderr, "zc: out of memory\n");
+    c::abort();
+}
+
+void *fa_alloc(FArena *a, size_t size) {
+    size = (size + 15) & ~((size_t)15);
+    FArenaBlock *block = a->head;
+    if (!block || block->used + size > block->size) {
+        size_t cap = size > 262144 ? size : 262144;
+        FArenaBlock *fresh = (FArenaBlock *)c::malloc(sizeof(FArenaBlock) + 16 + cap);
+        if (!fresh) fa_oom();
+        fresh->next = block;
+        fresh->used = 0;
+        fresh->size = cap;
+        a->head = fresh;
+        block = fresh;
+    }
+    char *base = (char *)block + ((sizeof(FArenaBlock) + 15) & ~((size_t)15));
+    void *out = base + block->used;
+    block->used += size;
+    c::memset(out, 0, size);
+    return out;
+}
+
+void fa_free(FArena *a) {
+    FArenaBlock *block = a->head;
+    while (block) {
+        FArenaBlock *next = block->next;
+        c::free(block);
+        block = next;
+    }
+    a->head = null;
+}
+
+char *fa_strn(FArena *a, const char *text, size_t n) {
+    char *out = (char *)fa_alloc(a, n + 1);
+    if (n) c::memcpy(out, text, n);
+    out[n] = '\0';
+    return out;
+}
+
+char *fa_str(FArena *a, const char *text) {
+    return fa_strn(a, text, c::strlen(text));
+}
+
+char *fa_fmt(FArena *a, const char *fmt, ...) {
+    char small[256];
+    c::va_list ap;
+    c::va_start(ap, fmt);
+    int n = c::vsnprintf(small, sizeof(small), fmt, ap);
+    c::va_end(ap);
+    char *out = (char *)fa_alloc(a, (size_t)n + 1);
+    if (n < (int)sizeof(small)) {
+        c::memcpy(out, small, (size_t)n + 1);
+        return out;
+    }
+    c::va_start(ap, fmt);
+    c::vsnprintf(out, (size_t)n + 1, fmt, ap);
+    c::va_end(ap);
+    return out;
+}
+
+// Growable pointer list whose storage lives in the arena.
+struct PList {
+    void **v;
+    int n;
+    int cap;
+};
+
+void pl_push(FArena *a, PList *l, void *item) {
+    if (l->n == l->cap) {
+        int cap = l->cap ? l->cap * 2 : 4;
+        void **items = (void **)fa_alloc(a, (size_t)cap * sizeof(void *));
+        if (l->n) c::memcpy(items, l->v, (size_t)l->n * sizeof(void *));
+        l->v = items;
+        l->cap = cap;
+    }
+    l->v[l->n++] = item;
+}
+
+// ---- Locations ----
+
+struct Loc {
+    const char *file;
+    int line;
+    int col;
+};
+
+// ---- Semantic types ----
+
+struct Type;
+struct Expr;
+struct Stmt;
+struct Decl;
+
+struct Field {
+    char *name;
+    Type *ty;
+    long long off;
+    int bit_off;
+    int bit_width;     // 0: not a bitfield
+    int line;
+    char *tag;         // field tag (`json:"id"`), null if none
+};
+
+struct Record {
+    char *tag;         // spelling used in diagnostics
+    char *mname;       // name used in mangling (unqualified)
+    Namespace *ns;     // namespace for mangling, null for C or unqualified
+    int is_union;
+    int complete;
+    int laid_out;
+    int origin;        // 0 local, 1 imported Z, 2 C header
+    Field *fields;
+    int nfields;
+    long long size;
+    long long align;
+    int zid;           // ZIR record type id, -1 until lowered
+    void *decl;        // Decl * for local records
+    int anon;
+    int packed;
+    long long req_align;   // __attribute__((aligned(n))) on the record
+    int sum;           // 1: result<T>, 2: option<T>
+    Type *sum_val;     // T of result<T>/option<T>
+    int tuple;         // tuple type: fields `0`..`n-1`, interned per element list
+    int slice;         // slice type T[:]: struct { T *ptr; size_t len; }, sum_val = T
+    int fnval;         // fn<R(A...)>: struct { R (*code)(void *, A...); void *env; }, sum_val = code's function type
+    void *closure;     // the record of a closure literal's captures: Closure * (checker)
+    c::CXCursor cdecl; // C header records
+    char *ctag;        // C tag spelling (`stat` for struct stat)
+    char *gname;       // generic instance: template name (`Box` of `Box<int>`)
+    Type **gargs;      // generic instance: type arguments
+    int ngargs;
+    void *ginst;       // GenInst * once instantiated in this module
+};
+
+struct EnumConst {
+    char *name;
+    long long value;
+};
+
+struct EnumT {
+    char *tag;
+    int complete;
+    EnumConst *items;
+    int nitems;
+    Type *base;        // underlying integer type
+    int is_c;          // enum from a C header (mangles as c::enum_tag)
+    Namespace *ns;
+    int is_class;      // `enum class`: scoped, strongly typed
+};
+
+struct Type {
+    int kind;
+    int quals;
+    Type *base;        // pointee, element, return type, typedef target
+    long long count;   // arrays: element count, -1 when incomplete
+    Type **params;     // functions
+    int nparams;
+    int variadic;      // C variadic `...`
+    int pack;          // Z typed pack `...name` as last parameter
+    int noproto;
+    int zabi;          // function using the Z calling convention
+    Record *rec;
+    EnumT *en;
+    char *name;        // typedefs: spelling; for C typedefs the C name
+    int c_typedef;     // typedef comes from a C header (mangles as c::name)
+    void *vla;         // Expr * for a variable length array bound
+};
+
+// ---- Syntax ----
+
+struct TypeName {
+    int kind;
+    int quals;
+    int spec;          // TN_BUILTIN: TS_* bits
+    int longs;         // number of `long` specifiers
+    char *name;        // TN_NAMED path, struct/union/enum tag
+    TypeName *base;
+    Expr *bound;       // arrays
+    PList params;      // TN_FUNC: Decl * (D_PARAM)
+    int variadic;
+    int pack;
+    int noproto;
+    Decl *def;         // inline struct/union/enum definition
+    Expr *expr;        // typeof
+    Loc loc;
+    int cctx;          // written in a C macro body: names are C names
+    int is_class;      // `enum class`
+    Type *rty;         // TN_TYPE
+};
+
+struct Desig {
+    int is_index;
+    char *field;
+    Expr *index;
+    Expr *hi;          // GNU range designator
+    Desig *next;
+    Loc loc;
+};
+
+struct InitItem {
+    Desig *desig;
+    Expr *value;
+};
+
+struct Sym {
+    int kind;
+    char *name;        // name as written/declared (may be qualified)
+    char *link;        // linker symbol name
+    Type *ty;
+    Decl *decl;
+    Sym *next;         // next overload / next in scope chain
+    long long ival;    // enum constants, and the value of `has_cval` globals
+    int has_cval;      // a `const` integer global with a constant initializer
+    int zsym;          // ZIR symbol index, -1 when none yet
+    int slot;          // locals: alloca index
+    int storage;
+    int is_c;          // c:: entity (C linkage)
+    int defined;
+    int method;        // functions declared Type::name
+    int has_self;      // method with implicit self
+    int implicit;      // an `implicit` conversion function
+    int imported;
+    int order;         // declaration order for overload tie breaks
+    int used;
+    int pack_param;    // parameter is a typed variadic pack
+    Record *owner;     // method owner record
+    void *macro;       // header macro descriptor
+    void *extra;
+};
+
+// BI_ATOMIC: a = address (T *), b = operand (or, for AF_CAS_PTR, the T * of the
+// expected value), c = desired value of a compare-exchange.
+#Xdefine AF_VALUE      0      // yields the old value (or the new one when post)
+#Xdefine AF_CAS_PTR    1      // __atomic_compare_exchange_n: bool, writes the old value to *b on failure
+#Xdefine AF_CAS_BOOL   2      // __sync_bool_compare_and_swap: bool
+#Xdefine AF_TEST_SET   3      // __atomic_test_and_set: bool (old byte != 0)
+
+// Atomic operations and memory orders; the values equal ZIR's ZA_* and ZO_*
+// (and GCC's __ATOMIC_* for the orders).
+#Xdefine AO_LOAD       0
+#Xdefine AO_STORE      1
+#Xdefine AO_XCHG       2
+#Xdefine AO_ADD        3
+#Xdefine AO_SUB        4
+#Xdefine AO_AND        5
+#Xdefine AO_OR         6
+#Xdefine AO_XOR        7
+#Xdefine AO_NAND       8
+#Xdefine AO_CMPXCHG    9
+#Xdefine AO_FENCE      10
+#Xdefine MO_RELAXED    0
+#Xdefine MO_CONSUME    1
+#Xdefine MO_ACQUIRE    2
+#Xdefine MO_RELEASE    3
+#Xdefine MO_ACQ_REL    4
+#Xdefine MO_SEQ_CST    5
+
+struct AtomicInfo {
+    int aop;           // AO_*
+    int order;         // MO_*
+    int fail;          // compare-exchange failure ordering
+    int weak;
+    int post;          // __atomic_OP_fetch / __sync_OP_and_fetch: yield the new value
+    int form;          // AF_*
+};
+
+struct Expr {
+    int kind;
+    int op;
+    Loc loc;
+    Expr *a;
+    Expr *b;
+    Expr *c;
+    PList args;        // Expr *
+    TypeName *tn;
+    TypeName *otn;     // `Type<Args>::name`: the owner type of `name`
+    char *name;
+    long long ival;
+    double fval;
+    int lit_unsigned;
+    int lit_longs;
+    int lit_float;     // float literal suffix: 0 double, 1 float, 2 long double
+    char *str;
+    long long slen;    // string literal length without the terminator
+    int char_width;    // 1, 2 or 4 for string/char literals
+    PList items;       // InitItem *
+    Stmt *body;
+    int arrow;
+    int paren;
+    int cctx;          // from a C macro body: names are C names
+    int sl;            // source extent (start line/col, end line/col one past
+    int sc;            //   the last token); 0 when unknown
+    int el;
+    int ec;
+    const char *stext; // call arguments: source text (for C macro `#`/`##`)
+    int stext_len;
+    // filled by the checker
+    Type *ty;
+    int lvalue;
+    Sym *sym;
+    Field *field;
+    long long fpath_off;
+    int folded;
+    Type *opty;        // compound assignment / ++ --: type the operation is done in
+    int checked;
+    void *extra;
+};
+
+struct Stmt {
+    int kind;
+    Loc loc;
+    Expr *e;
+    Expr *cond;
+    Expr *step;
+    Expr *hi;          // GNU case ranges
+    Stmt *body;
+    Stmt *els;
+    Stmt *init;
+    PList items;       // S_BLOCK: Stmt *
+    PList decls;       // S_DECL: Decl *
+    char *label;
+    // filled by the checker
+    long long cval;
+    long long cval_hi;
+    void *extra;
+};
+
+struct Decl {
+    int kind;
+    Loc loc;
+    int storage;
+    char *name;
+    TypeName *tn;
+    Expr *init;
+    Stmt *body;
+    Expr *bits;
+    PList members;     // records: D_FIELD; enums: D_FIELD with init; Decl *
+    int is_union;
+    int has_body;
+    char *path;        // import/cdep/ns path
+    char *alias;
+    int exported;
+    int assoc;         // `static T Type::f()`: an associated function (no `self`)
+    int pack;
+    int attr_unused;
+    int attr_weak;
+    int attr_noreturn;
+    int attr_packed;
+    long long attr_aligned;
+    char *asm_label;
+    char *ftag;        // D_FIELD: tag text between the backticks
+    int destructure;   // hidden `auto (a, b) = e;` temporary: the number of names
+    int src_start;     // function definitions: source span of the whole declaration
+    int src_end;
+    PList *labels_taken; // functions: labels whose address is taken; `&&l` is token i + 1
+    int src_line;
+    int src_col;
+    PList inner;       // D_GENERIC: body declarations (when expanded); D_INTERFACE: method prototypes
+    Sym *sym;
+    Type *ty;
+    void *extra;
+};
+
+struct Unit {
+    FArena *arena;
+    char *ns;          // module namespace ("t::main")
+    PList decls;       // top-level Decl *
+    const char *source;
+    const char *file;
+};
+
+// ---- Constructors ----
+
+Type *ty_new(FArena *a, int kind) {
+    Type *t = (Type *)fa_alloc(a, sizeof(Type));
+    t->kind = kind;
+    t->count = -1;
+    return t;
+}
+
+TypeName *tn_new(FArena *a, int kind, Loc loc) {
+    TypeName *t = (TypeName *)fa_alloc(a, sizeof(TypeName));
+    t->kind = kind;
+    t->loc = loc;
+    return t;
+}
+
+Expr *ex_new(FArena *a, int kind, Loc loc) {
+    Expr *e = (Expr *)fa_alloc(a, sizeof(Expr));
+    e->kind = kind;
+    e->loc = loc;
+    return e;
+}
+
+Stmt *st_new(FArena *a, int kind, Loc loc) {
+    Stmt *s = (Stmt *)fa_alloc(a, sizeof(Stmt));
+    s->kind = kind;
+    s->loc = loc;
+    return s;
+}
+
+Decl *dc_new(FArena *a, int kind, Loc loc) {
+    Decl *d = (Decl *)fa_alloc(a, sizeof(Decl));
+    d->kind = kind;
+    d->loc = loc;
+    return d;
+}
+
+Sym *sym_new(FArena *a, int kind, const char *name) {
+    Sym *s = (Sym *)fa_alloc(a, sizeof(Sym));
+    s->kind = kind;
+    s->name = name ? fa_str(a, name) : null;
+    s->zsym = -1;
+    s->slot = -1;
+    return s;
+}
+
+// ---- Operator overloading ----
+//
+// `R operator+(R a, R b)` declares a function whose identifier is `__op_add`;
+// the table maps the written operator to that suffix.
+
+static const char *OP_SPELL[] = {
+    "+=", "add_assign", "-=", "sub_assign", "*=", "mul_assign", "/=", "div_assign", "%=", "mod_assign",
+    "&=", "and_assign", "|=", "or_assign", "^=", "xor_assign", "<<=", "shl_assign", ">>=", "shr_assign",
+    "+", "add", "-", "sub", "*", "mul", "/", "div", "%", "mod", "<<", "shl", ">>", "shr",
+    "&", "and", "|", "or", "^", "xor", "==", "eq", "!=", "ne", "<", "lt", "<=", "le", ">", "gt", ">=", "ge",
+    "!", "not", "~", "bitnot", "[]", "index", null
+};
+
+// "__op_add" for "+", or null when `spelling` is not an overloadable operator.
+char *op_ident(FArena *a, const char *spelling) {
+    for (int i = 0; OP_SPELL[i]; i += 2) {
+        if (c::strcmp(OP_SPELL[i], spelling) == 0) return fa_fmt(a, "__op_%s", OP_SPELL[i + 1]);
+    }
+    return null;
+}
+
+// "+" for "__op_add" (or a path ending in it), null for other names.
+const char *op_spelling(const char *ident) {
+    if (!ident) return null;
+    const char *last = ident;
+    for (const char *p = ident; *p; p++) {
+        if (p[0] == ':' && p[1] == ':') last = p + 2;
+    }
+    if (c::strncmp(last, "__op_", 5) != 0) return null;
+    for (int i = 0; OP_SPELL[i]; i += 2) {
+        if (c::strcmp(OP_SPELL[i + 1], last + 5) == 0) return OP_SPELL[i];
+    }
+    return null;
+}

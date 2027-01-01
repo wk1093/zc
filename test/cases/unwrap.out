@@ -1,0 +1,13 @@
+  leave parse_number(123)
+  leave parse_number(1x3)
+0 123 | 1 not a digit
+0 | 1 odd
+  leave parse_number(12)
+  leave parse_number(34)
+  leave parse_number(12)
+  leave parse_number(?)
+0 12 34 | 1 not a digit
+  leave parse_number(42)
+14 2 42
+  leave parse_number(9z)
+main defer

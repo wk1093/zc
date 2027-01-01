@@ -1,0 +1,1 @@
+error: `Point::new` is a static function, not a method

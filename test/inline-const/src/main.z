@@ -1,0 +1,22 @@
+import z::io;
+import m;
+
+// main's own `helper`/`scale` must not capture names in m's inline bodies.
+int scale = 100;
+int helper(int v) { return -v; }
+
+const int LOCAL = m::LIMIT * 2;
+int arr[m::LIMIT];
+
+int c::main() {
+    int local[LOCAL];
+    m::Point p = {2, 4};
+    m::show(p);
+    io::printf("%d %d %s\n", m::sq(3), p.sum(), m::NAME);
+    io::printf("%d %d\n", (int)(sizeof(arr) / sizeof(int)), (int)(sizeof(local) / sizeof(int)));
+    switch (p.x * 4) {
+        case m::LIMIT: io::printf("case LIMIT\n"); break;
+        default: io::printf("default\n");
+    }
+    return 0;
+}

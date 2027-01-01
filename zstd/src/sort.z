@@ -1,0 +1,222 @@
+/// @file
+/// @brief Sorting, searching and ordering of slices.
+///
+/// Every function is generic and compiled for the element type in your module. The `_by`
+/// variants take the ordering as a closure or function, passed by its own type rather than as
+/// a `fn` value, so `sort_by(xs, fn(int a, int b) { return a > b; })` calls the comparison
+/// directly and the optimizer inlines it. An ordering `less(a, b)` returns whether `a` must
+/// come before `b`; it must be a strict weak ordering (as `<` is).
+///
+/// Arrays convert to slices, so `sort::sort(arr)` sorts a whole array and `sort::sort(arr[2:])`
+/// part of one. For a `vec::Vec<T>`, pass `v.iter()`.
+
+import z;
+
+generic<T> {
+    /// @brief Exchange the values `*a` and `*b`.
+    void swap(T *a, T *b) {
+        T t = *a;
+        *a = *b;
+        *b = t;
+    }
+
+    /// @brief Reverse the order of the elements in place.
+    void reverse(T[:] xs) {
+        if (xs.len < 2) return;
+        T *lo = xs.ptr;
+        T *hi = xs.ptr + xs.len - 1;
+        while (lo < hi) swap(lo++, hi--);
+    }
+
+    /// @brief Sort the elements into ascending order by `<`.
+    /// @note Not stable: equal elements may change order. O(n log n) in the worst case.
+    void sort(T[:] xs) {
+        sort_by(xs, fn(T a, T b) { return a < b; });
+    }
+
+    /// @return Whether the elements are in ascending order by `<`.
+    bool is_sorted(T[:] xs) {
+        return is_sorted_by(xs, fn(T a, T b) { return a < b; });
+    }
+
+    /// @brief Binary search of a slice sorted by `<`.
+    /// @return The index of the first element that is not less than `key` (`xs.len` if every
+    /// element is less): where `key` would be inserted to keep the order.
+    size_t lower_bound(T[:] xs, T key) {
+        size_t lo = 0;
+        size_t hi = xs.len;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (xs[mid] < key) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    }
+
+    /// @return The index of the first element greater than `key`, or `xs.len`.
+    size_t upper_bound(T[:] xs, T key) {
+        size_t lo = 0;
+        size_t hi = xs.len;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (key < xs[mid]) hi = mid;
+            else lo = mid + 1;
+        }
+        return lo;
+    }
+
+    /// @brief Binary search of a slice sorted by `<`.
+    /// @return The index of an element equal to `key`, or the error "not found".
+    result<size_t> search(T[:] xs, T key) {
+        size_t i = lower_bound(xs, key);
+        if (i < xs.len && !(key < xs[i])) return ok(i);
+        return err("not found");
+    }
+
+    /// @return The smallest element by `<` (the first of equal ones), or the error "empty slice".
+    result<T> min(T[:] xs) {
+        if (xs.len == 0) return err("empty slice");
+        T best = xs[0];
+        for (size_t i = 1; i < xs.len; i++) {
+            if (xs[i] < best) best = xs[i];
+        }
+        return ok(best);
+    }
+
+    /// @return The largest element by `<` (the first of equal ones), or the error "empty slice".
+    result<T> max(T[:] xs) {
+        if (xs.len == 0) return err("empty slice");
+        T best = xs[0];
+        for (size_t i = 1; i < xs.len; i++) {
+            if (best < xs[i]) best = xs[i];
+        }
+        return ok(best);
+    }
+}
+
+generic<T, L> {
+    /// @brief Sort the elements so that `less(a, b)` holds for no `b` before `a`.
+    /// @param less The ordering: a closure or function taking two `T`s and returning `bool`.
+    /// @note Not stable. Introsort: quicksort, switching to heapsort when it recurses too deep
+    /// and to insertion sort for short ranges, so it is O(n log n) in the worst case.
+    void sort_by(T[:] xs, L less) {
+        int depth = 0;
+        for (size_t n = xs.len; n > 1; n >>= 1) depth += 2;
+        sort_intro(xs.ptr, xs.len, depth, less);
+    }
+
+    /// @return Whether no element is ordered before the one preceding it by `less`.
+    bool is_sorted_by(T[:] xs, L less) {
+        for (size_t i = 1; i < xs.len; i++) {
+            if (less(xs[i], xs[i - 1])) return false;
+        }
+        return true;
+    }
+
+    /// @brief Binary search of a slice sorted by `less`, comparing with `key`.
+    /// @return The index of an element equivalent to `key`, or the error "not found".
+    result<size_t> search_by(T[:] xs, T key, L less) {
+        size_t lo = 0;
+        size_t hi = xs.len;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (less(xs[mid], key)) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < xs.len && !less(key, xs[lo])) return ok(lo);
+        return err("not found");
+    }
+
+    /// @return The first element no other is ordered before by `less`, or the error "empty slice".
+    result<T> min_by(T[:] xs, L less) {
+        if (xs.len == 0) return err("empty slice");
+        T best = xs[0];
+        for (size_t i = 1; i < xs.len; i++) {
+            if (less(xs[i], best)) best = xs[i];
+        }
+        return ok(best);
+    }
+
+    /// @return The first element ordered after no other by `less`, or the error "empty slice".
+    result<T> max_by(T[:] xs, L less) {
+        if (xs.len == 0) return err("empty slice");
+        T best = xs[0];
+        for (size_t i = 1; i < xs.len; i++) {
+            if (less(best, xs[i])) best = xs[i];
+        }
+        return ok(best);
+    }
+
+    // ---- Introsort internals ----
+
+    void sort_insertion(T *a, size_t n, L less) {
+        for (size_t i = 1; i < n; i++) {
+            T v = a[i];
+            size_t j = i;
+            while (j > 0 && less(v, a[j - 1])) {
+                a[j] = a[j - 1];
+                j--;
+            }
+            a[j] = v;
+        }
+    }
+
+    void sort_sift_down(T *a, size_t root, size_t n, L less) {
+        for (;;) {
+            size_t child = 2 * root + 1;
+            if (child >= n) return;
+            if (child + 1 < n && less(a[child], a[child + 1])) child++;
+            if (!less(a[root], a[child])) return;
+            swap(&a[root], &a[child]);
+            root = child;
+        }
+    }
+
+    void sort_heap(T *a, size_t n, L less) {
+        for (size_t i = n / 2; i-- > 0;) sort_sift_down(a, i, n, less);
+        for (size_t end = n; end-- > 1;) {
+            swap(&a[0], &a[end]);
+            sort_sift_down(a, 0, end, less);
+        }
+    }
+
+    void sort_intro(T *a, size_t n, int depth, L less) {
+        while (n > 16) {
+            if (depth == 0) {
+                sort_heap(a, n, less);
+                return;
+            }
+            depth--;
+            // Median of three, which also leaves a[0] <= pivot <= a[n - 1] as sentinels.
+            size_t mid = n / 2;
+            if (less(a[mid], a[0])) swap(&a[0], &a[mid]);
+            if (less(a[n - 1], a[mid])) {
+                swap(&a[mid], &a[n - 1]);
+                if (less(a[mid], a[0])) swap(&a[0], &a[mid]);
+            }
+            T pivot = a[mid];
+            size_t i = 0;
+            size_t j = n - 1;
+            for (;;) {
+                while (less(a[i], pivot)) i++;
+                while (less(pivot, a[j])) j--;
+                if (i >= j) break;
+                swap(&a[i], &a[j]);
+                i++;
+                j--;
+            }
+            // a[0..j] are not after the pivot and a[j+1..n) not before it. Recursing into the
+            // smaller part bounds the stack at O(log n).
+            size_t left = j + 1;
+            if (left < n - left) {
+                sort_intro(a, left, depth, less);
+                a += left;
+                n -= left;
+            } else {
+                sort_intro(a + left, n - left, depth, less);
+                n = left;
+            }
+        }
+        sort_insertion(a, n, less);
+    }
+}

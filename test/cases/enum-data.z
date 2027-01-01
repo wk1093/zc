@@ -1,0 +1,44 @@
+// @backends: llvm c native
+cdep "stdio.h";
+
+enum class Shape {
+    Circle(double r),
+    Rect(double w, double h),
+    Label(const char *text, int),
+    Empty,
+};
+
+double area(Shape s) {
+    switch (s) {
+    case Shape::Circle(r):
+        return 3.0 * r * r;
+    case Shape::Rect(w, h):
+        double a = w * h;
+        return a;
+    case Shape::Label(_, n):
+        return n;
+    case Shape::Empty:
+        return 0;
+    }
+    return -1;
+}
+
+const char *name(Shape s) {
+    switch (s) {
+    case Shape::Circle: return "circle";
+    case Shape::Rect(w, _): if (w > 10) return "wide rect"; return "rect";
+    default: return "other";
+    }
+}
+
+int c::main() {
+    Shape all[] = {Shape::Circle(2.0), Shape::Rect(3, 4), Shape::Label("hi", 7), Shape::Empty, Shape::Rect(20, 1)};
+    for (int i = 0; i < 5; i++) c::printf("%s %g\n", name(all[i]), area(all[i]));
+    Shape e = Shape::Empty;
+    e = Shape::Circle(1);
+    switch (e) {
+    case Shape::Circle(r): c::printf("r=%g\n", r); break;
+    default: break;
+    }
+    return 0;
+}

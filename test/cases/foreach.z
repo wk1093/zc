@@ -1,0 +1,52 @@
+// @backends: llvm c native
+import z::io;
+import z::vec;
+import z::map;
+
+struct Pt { int x; int y; };
+
+int c::main() {
+    int arr[4] = {3, 1, 4, 1};
+    int total = 0;
+    for (int x in arr) total += x;
+    io::println("array sum {}", total);
+
+    int[:] s = arr;
+    for (auto (i, x) : enumerate(s)) io::println("s[{}] = {}", i, x);
+
+    for (int *p in arr) *p *= 2;
+    for (auto x in arr) io::printf("%d ", x);
+    io::println("");
+
+    Pt pts[2] = {{1, 2}, {3, 4}};
+    for (Pt *p in pts) p->x += 10;
+    for (auto (i, p) : enumerate(pts)) io::println("pt {} = ({}, {})", i, p.x, p.y);
+
+    vec::Vec<int> v = vec::Vec<int>::new();
+    for (int i = 0; i < 5; i++) v.push(i * i);
+    for (int *p in v) *p += 1;
+    for (auto (i, x) : enumerate(v)) {
+        if (i == 1) continue;
+        if (i == 4) break;
+        io::println("v[{}] = {}", i, x);
+    }
+
+    map::Map<int, int> m = {};
+    m.set(1, 10);
+    m.set(2, 20);
+    int sum = 0;
+    for (auto (k, val) in m) {
+        *val += k;
+        sum += *val;
+    }
+    io::println("map sum {}", sum);
+
+    map::StrMap<int> sm = {};
+    sm.set("a", 1);
+    for (auto (k, val) in sm) io::println("{} {}", k, *val);
+
+    v.free();
+    m.free();
+    sm.free();
+    return 0;
+}

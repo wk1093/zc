@@ -1,0 +1,1224 @@
+ns zc::native::obj;
+
+// Object files for the native backends: an in-memory model of sections,
+// symbols and relocations, and writers for the object formats (ELF64 and
+// COFF). Relocations use format-neutral kinds that each writer maps.
+
+cdep "stdio.h";
+cdep "stdlib.h";
+cdep "string.h";
+
+import z;
+
+using namespace z;
+
+// Section kinds
+#Xdefine SK_TEXT   0
+#Xdefine SK_DATA   1
+#Xdefine SK_RODATA 2
+#Xdefine SK_BSS    3
+#Xdefine SK_TDATA  4
+#Xdefine SK_TBSS   5
+#Xdefine SK_RELRO  6     // written once by the dynamic linker (data with relocations, const)
+#Xdefine SK_XDATA  7     // COFF unwind information
+#Xdefine SK_PDATA  8     // COFF function table
+#Xdefine SK_TVARS  9     // Mach-O thread-local variable descriptors (made by the writer)
+
+// Symbol binding and type
+#Xdefine SB_LOCAL  0
+#Xdefine SB_GLOBAL 1
+#Xdefine SB_WEAK   2
+#Xdefine ST_NOTYPE 0
+#Xdefine ST_OBJECT 1
+#Xdefine ST_FUNC   2
+#Xdefine ST_TLS    6
+
+// Relocation kinds
+#Xdefine NR_ABS64          1
+#Xdefine NR_X64_PC32       2    // rip-relative data/branch to a local definition
+#Xdefine NR_X64_PLT32      3    // call/jmp rel32
+#Xdefine NR_X64_GOTPCRELX  4    // mov reg, [rip + sym@GOTPCREL] (no REX)
+#Xdefine NR_X64_REX_GOTPCRELX 5
+#Xdefine NR_X64_TLSGD      6
+#Xdefine NR_ADDR32NB       7    // COFF image-relative 32-bit address
+#Xdefine NR_X64_TLV        8    // Mach-O: mov rdi, [rip + sym@TLVP]
+#Xdefine NR_SECREL32       9    // COFF: offset from the start of the symbol's section (thread-locals)
+#Xdefine NR_A64_CALL26     20
+#Xdefine NR_A64_JUMP26     21
+#Xdefine NR_A64_ADR_PAGE   22   // adrp
+#Xdefine NR_A64_ADD_LO12   23
+#Xdefine NR_A64_LDST8_LO12  24
+#Xdefine NR_A64_LDST16_LO12 25
+#Xdefine NR_A64_LDST32_LO12 26
+#Xdefine NR_A64_LDST64_LO12 27
+#Xdefine NR_A64_LDST128_LO12 28
+#Xdefine NR_A64_GOT_PAGE   29
+#Xdefine NR_A64_GOT_LO12   30
+#Xdefine NR_A64_TLSDESC_PAGE 31
+#Xdefine NR_A64_TLSDESC_LD64 32
+#Xdefine NR_A64_TLSDESC_ADD 33
+#Xdefine NR_A64_TLSDESC_CALL 34
+#Xdefine NR_A64_TLVP_PAGE  35   // Mach-O: adrp of a thread-local variable descriptor
+#Xdefine NR_A64_TLVP_LO12  36   // Mach-O: ldr of its page offset
+
+#Xdefine EM_X86_64  62
+#Xdefine EM_AARCH64 183
+#Xdefine EM_RISCV   243
+
+struct Buf {
+    unsigned char *p;
+    size_t n;
+    size_t cap;
+};
+
+struct NRel {
+    long long off;
+    int sym;
+    int kind;
+    long long addend;
+};
+
+struct NSec {
+    char *name;
+    int kind;
+    long long align;
+    Buf data;
+    long long size;      // SK_BSS/SK_TBSS
+    NRel *rel;
+    int nrel;
+    int caprel;
+    int group;           // COMDAT signature symbol, or -1
+    int key;             // defining symbol (COFF: every keyed section is a COMDAT), or -1
+    int assoc;           // COFF: section this one is kept or dropped with, or -1
+};
+
+struct NSym {
+    char *name;
+    int sec;             // -1: undefined
+    long long value;
+    long long size;
+    int bind;
+    int type;
+    int hidden;          // not visible outside the linked image (STV_HIDDEN)
+};
+
+struct NObj {
+    int machine;
+    int macho_platform;      // Mach-O LC_BUILD_VERSION platform (1 = macOS)
+    unsigned int macho_minos;  // xxxx.yy.zz nibbles
+    NSec *secs;
+    int nsecs;
+    int capsecs;
+    NSym *syms;
+    int nsyms;
+    int capsyms;
+};
+
+static void oom() {
+    c::fprintf(c::stderr, "zc: out of memory\n");
+    c::abort();
+}
+
+static void *grow(void *p, int n, int *cap, size_t elem) {
+    if (n < *cap) return p;
+    int next = *cap ? *cap * 2 : 16;
+    void *q = c::realloc(p, (size_t)next * elem);
+    if (!q) oom();
+    *cap = next;
+    return q;
+}
+
+static char *dup(const char *s) {
+    size_t n = c::strlen(s);
+    char *out = (char *)z::malloc(n + 1);
+    if (!out) oom();
+    c::memcpy(out, s, n + 1);
+    return out;
+}
+
+// ---- Byte buffers ----
+
+void buf_reserve(Buf *b, size_t extra) {
+    if (b->n + extra <= b->cap) return;
+    size_t next = b->cap ? b->cap * 2 : 256;
+    while (next < b->n + extra) next *= 2;
+    unsigned char *p = (unsigned char *)c::realloc(b->p, next);
+    if (!p) oom();
+    b->p = p;
+    b->cap = next;
+}
+
+void buf_put(Buf *b, const void *data, size_t n) {
+    buf_reserve(b, n);
+    c::memcpy(b->p + b->n, data, n);
+    b->n += n;
+}
+
+void buf_u8(Buf *b, unsigned int v) {
+    buf_reserve(b, 1);
+    b->p[b->n++] = (unsigned char)v;
+}
+
+void buf_u16(Buf *b, unsigned int v) {
+    buf_reserve(b, 2);
+    b->p[b->n++] = (unsigned char)v;
+    b->p[b->n++] = (unsigned char)(v >> 8);
+}
+
+void buf_u32(Buf *b, unsigned int v) {
+    buf_reserve(b, 4);
+    b->p[b->n++] = (unsigned char)v;
+    b->p[b->n++] = (unsigned char)(v >> 8);
+    b->p[b->n++] = (unsigned char)(v >> 16);
+    b->p[b->n++] = (unsigned char)(v >> 24);
+}
+
+void buf_u64(Buf *b, unsigned long long v) {
+    buf_u32(b, (unsigned int)v);
+    buf_u32(b, (unsigned int)(v >> 32));
+}
+
+void buf_zero(Buf *b, size_t n) {
+    buf_reserve(b, n);
+    c::memset(b->p + b->n, 0, n);
+    b->n += n;
+}
+
+void buf_align(Buf *b, size_t a) {
+    while (a > 1 && b->n % a != 0) buf_u8(b, 0);
+}
+
+void buf_set32(Buf *b, size_t at, unsigned int v) {
+    b->p[at] = (unsigned char)v;
+    b->p[at + 1] = (unsigned char)(v >> 8);
+    b->p[at + 2] = (unsigned char)(v >> 16);
+    b->p[at + 3] = (unsigned char)(v >> 24);
+}
+
+unsigned int buf_get32(Buf *b, size_t at) {
+    return (unsigned int)b->p[at] | ((unsigned int)b->p[at + 1] << 8) | ((unsigned int)b->p[at + 2] << 16) |
+           ((unsigned int)b->p[at + 3] << 24);
+}
+
+void buf_free(Buf *b) {
+    if (b->p) z::free(b->p);
+    b->p = null;
+    b->n = 0;
+    b->cap = 0;
+}
+
+// ---- Object model ----
+
+NObj *obj_new(int machine) {
+    NObj *o = (NObj *)c::calloc(1, sizeof(NObj));
+    if (!o) oom();
+    o->machine = machine;
+    return o;
+}
+
+void obj_free(NObj *o) {
+    for (int i = 0; i < o->nsecs; i++) {
+        z::free(o->secs[i].name);
+        buf_free(&o->secs[i].data);
+        if (o->secs[i].rel) z::free(o->secs[i].rel);
+    }
+    for (int i = 0; i < o->nsyms; i++) z::free(o->syms[i].name);
+    if (o->secs) z::free(o->secs);
+    if (o->syms) z::free(o->syms);
+    z::free(o);
+}
+
+int obj_section(NObj *o, const char *name, int kind, long long align, int group) {
+    o->secs = (NSec *)grow(o->secs, o->nsecs, &o->capsecs, sizeof(NSec));
+    NSec *s = &o->secs[o->nsecs];
+    c::memset(s, 0, sizeof(NSec));
+    s->name = dup(name);
+    s->kind = kind;
+    s->align = align < 1 ? 1 : align;
+    s->group = group;
+    s->key = -1;
+    s->assoc = -1;
+    return o->nsecs++;
+}
+
+int obj_symbol(NObj *o, const char *name, int sec, long long value, long long size, int bind, int type) {
+    o->syms = (NSym *)grow(o->syms, o->nsyms, &o->capsyms, sizeof(NSym));
+    NSym *s = &o->syms[o->nsyms];
+    s->name = dup(name);
+    s->sec = sec;
+    s->value = value;
+    s->size = size;
+    s->bind = bind;
+    s->type = type;
+    s->hidden = 0;
+    return o->nsyms++;
+}
+
+void obj_reloc(NObj *o, int sec, long long off, int sym, int kind, long long addend) {
+    NSec *s = &o->secs[sec];
+    s->rel = (NRel *)grow(s->rel, s->nrel, &s->caprel, sizeof(NRel));
+    NRel *r = &s->rel[s->nrel++];
+    r->off = off;
+    r->sym = sym;
+    r->kind = kind;
+    r->addend = addend;
+}
+
+// ---- ELF64 ----
+
+#define SHT_PROGBITS 1
+#define SHT_SYMTAB   2
+#define SHT_STRTAB   3
+#define SHT_RELA     4
+#define SHT_NOBITS   8
+#define SHT_GROUP    17
+
+#define SHF_WRITE     1
+#define SHF_ALLOC     2
+#define SHF_EXECINSTR 4
+#define SHF_INFO_LINK 0x40
+#define SHF_GROUP     0x200
+#define SHF_TLS       0x400
+
+static unsigned int elf_reloc_type(int machine, int kind) {
+    if (machine == EM_X86_64) {
+        switch (kind) {
+        case NR_ABS64: return 1;
+        case NR_X64_PC32: return 2;
+        case NR_X64_PLT32: return 4;
+        case NR_X64_GOTPCRELX: return 41;
+        case NR_X64_REX_GOTPCRELX: return 42;
+        case NR_X64_TLSGD: return 19;
+        }
+    } else if (machine == EM_AARCH64) {
+        switch (kind) {
+        case NR_ABS64: return 257;
+        case NR_A64_CALL26: return 283;
+        case NR_A64_JUMP26: return 282;
+        case NR_A64_ADR_PAGE: return 275;
+        case NR_A64_ADD_LO12: return 277;
+        case NR_A64_LDST8_LO12: return 278;
+        case NR_A64_LDST16_LO12: return 284;
+        case NR_A64_LDST32_LO12: return 285;
+        case NR_A64_LDST64_LO12: return 286;
+        case NR_A64_LDST128_LO12: return 299;
+        case NR_A64_GOT_PAGE: return 311;
+        case NR_A64_GOT_LO12: return 312;
+        case NR_A64_TLSDESC_PAGE: return 562;
+        case NR_A64_TLSDESC_LD64: return 563;
+        case NR_A64_TLSDESC_ADD: return 564;
+        case NR_A64_TLSDESC_CALL: return 569;
+        }
+    }
+    return 0;
+}
+
+struct StrTab {
+    Buf b;
+};
+
+static unsigned int str_add(StrTab *t, const char *s) {
+    if (t->b.n == 0) buf_u8(&t->b, 0);
+    if (!*s) return 0;
+    unsigned int at = (unsigned int)t->b.n;
+    buf_put(&t->b, s, c::strlen(s) + 1);
+    return at;
+}
+
+static void shdr(Buf *b, unsigned int name, unsigned int type, unsigned long long flags, unsigned long long off,
+                 unsigned long long size, unsigned int link, unsigned int info, unsigned long long align,
+                 unsigned long long entsize) {
+    buf_u32(b, name);
+    buf_u32(b, type);
+    buf_u64(b, flags);
+    buf_u64(b, 0);
+    buf_u64(b, off);
+    buf_u64(b, size);
+    buf_u32(b, link);
+    buf_u32(b, info);
+    buf_u64(b, align);
+    buf_u64(b, entsize);
+}
+
+// Serializes the object as ELF64 little endian. Returns 0 on success.
+int obj_write_elf(NObj *o, Buf *out) {
+    int ns = o->nsecs;
+    // header indices: [0] null, then per section [group] section [rela], then note, symtab, strtab, shstrtab
+    int *sec_idx = (int *)c::calloc((size_t)ns + 1, sizeof(int));
+    int *rela_idx = (int *)c::calloc((size_t)ns + 1, sizeof(int));
+    int *group_idx = (int *)c::calloc((size_t)ns + 1, sizeof(int));
+    int next = 1;
+    for (int i = 0; i < ns; i++) {
+        NSec *s = &o->secs[i];
+        group_idx[i] = s->group >= 0 ? next++ : 0;
+        sec_idx[i] = next++;
+        rela_idx[i] = s->nrel > 0 ? next++ : 0;
+    }
+    int note_idx = next++;
+    int symtab_idx = next++;
+    int strtab_idx = next++;
+    int shstr_idx = next++;
+    int nhdr = next;
+    // Symbol order: null, locals, then globals.
+    int nsym = o->nsyms;
+    int *sym_out = (int *)c::calloc((size_t)nsym + 1, sizeof(int));
+    int pos = 1;
+    for (int i = 0; i < nsym; i++) {
+        if (o->syms[i].bind == SB_LOCAL) sym_out[i] = pos++;
+    }
+    int first_global = pos;
+    for (int i = 0; i < nsym; i++) {
+        if (o->syms[i].bind != SB_LOCAL) sym_out[i] = pos++;
+    }
+    StrTab strtab;
+    c::memset(&strtab, 0, sizeof(StrTab));
+    StrTab shstr;
+    c::memset(&shstr, 0, sizeof(StrTab));
+    str_add(&strtab, "");
+    str_add(&shstr, "");
+    Buf symtab;
+    c::memset(&symtab, 0, sizeof(Buf));
+    buf_zero(&symtab, 24 * (size_t)(nsym + 1));
+    for (int i = 0; i < nsym; i++) {
+        NSym *s = &o->syms[i];
+        size_t at = 24 * (size_t)sym_out[i];
+        unsigned int nm = str_add(&strtab, s->name);
+        unsigned int bind = s->bind == SB_GLOBAL ? 1 : (s->bind == SB_WEAK ? 2 : 0);
+        unsigned char *p = symtab.p + at;
+        p[0] = (unsigned char)nm;
+        p[1] = (unsigned char)(nm >> 8);
+        p[2] = (unsigned char)(nm >> 16);
+        p[3] = (unsigned char)(nm >> 24);
+        // Undefined references are NOTYPE (as compilers emit them): ld mishandles an
+        // undefined STT_FUNC that resolves to a static glibc IFUNC (memcpy, strlen, ...).
+        unsigned int type = (s->sec < 0 && s->type != ST_TLS) ? (unsigned int)ST_NOTYPE : (unsigned int)s->type;
+        p[4] = (unsigned char)((bind << 4) | type);
+        p[5] = s->hidden ? 2 : 0;
+        unsigned int shndx = s->sec >= 0 ? (unsigned int)sec_idx[s->sec] : 0;
+        p[6] = (unsigned char)shndx;
+        p[7] = (unsigned char)(shndx >> 8);
+        unsigned long long v = (unsigned long long)s->value;
+        unsigned long long sz = (unsigned long long)s->size;
+        for (int k = 0; k < 8; k++) {
+            p[8 + k] = (unsigned char)(v >> (8 * k));
+            p[16 + k] = (unsigned char)(sz >> (8 * k));
+        }
+    }
+    // Layout
+    Buf body;
+    c::memset(&body, 0, sizeof(Buf));
+    buf_zero(&body, 64);
+    unsigned long long *off = (unsigned long long *)c::calloc((size_t)nhdr + 1, sizeof(unsigned long long));
+    unsigned long long *size = (unsigned long long *)c::calloc((size_t)nhdr + 1, sizeof(unsigned long long));
+    for (int i = 0; i < ns; i++) {
+        NSec *s = &o->secs[i];
+        if (s->group >= 0) {
+            buf_align(&body, 4);
+            off[group_idx[i]] = body.n;
+            buf_u32(&body, 1);
+            buf_u32(&body, (unsigned int)sec_idx[i]);
+            if (rela_idx[i]) buf_u32(&body, (unsigned int)rela_idx[i]);
+            size[group_idx[i]] = body.n - off[group_idx[i]];
+        }
+        if (s->kind == SK_BSS || s->kind == SK_TBSS) {
+            off[sec_idx[i]] = body.n;
+            size[sec_idx[i]] = (unsigned long long)s->size;
+        } else {
+            buf_align(&body, (size_t)(s->align > 16 ? 16 : s->align));
+            off[sec_idx[i]] = body.n;
+            if (s->data.n) buf_put(&body, s->data.p, s->data.n);
+            size[sec_idx[i]] = s->data.n;
+        }
+        if (s->nrel > 0) {
+            buf_align(&body, 8);
+            off[rela_idx[i]] = body.n;
+            for (int r = 0; r < s->nrel; r++) {
+                NRel *rl = &s->rel[r];
+                unsigned long long info = ((unsigned long long)sym_out[rl->sym] << 32) |
+                                          elf_reloc_type(o->machine, rl->kind);
+                buf_u64(&body, (unsigned long long)rl->off);
+                buf_u64(&body, info);
+                buf_u64(&body, (unsigned long long)rl->addend);
+            }
+            size[rela_idx[i]] = body.n - off[rela_idx[i]];
+        }
+    }
+    off[note_idx] = body.n;
+    buf_align(&body, 8);
+    off[symtab_idx] = body.n;
+    buf_put(&body, symtab.p, symtab.n);
+    size[symtab_idx] = symtab.n;
+    // section names (before writing strtab sizes)
+    unsigned int *names = (unsigned int *)c::calloc((size_t)nhdr + 1, sizeof(unsigned int));
+    unsigned int group_name = str_add(&shstr, ".group");
+    for (int i = 0; i < ns; i++) {
+        NSec *s = &o->secs[i];
+        names[sec_idx[i]] = str_add(&shstr, s->name);
+        if (s->group >= 0) names[group_idx[i]] = group_name;
+        if (rela_idx[i]) {
+            char *rn = (char *)z::malloc(c::strlen(s->name) + 6);
+            c::strcpy(rn, ".rela");
+            c::strcat(rn, s->name);
+            names[rela_idx[i]] = str_add(&shstr, rn);
+            z::free(rn);
+        }
+    }
+    names[note_idx] = str_add(&shstr, ".note.GNU-stack");
+    names[symtab_idx] = str_add(&shstr, ".symtab");
+    names[strtab_idx] = str_add(&shstr, ".strtab");
+    names[shstr_idx] = str_add(&shstr, ".shstrtab");
+    off[strtab_idx] = body.n;
+    buf_put(&body, strtab.b.p, strtab.b.n);
+    size[strtab_idx] = strtab.b.n;
+    off[shstr_idx] = body.n;
+    buf_put(&body, shstr.b.p, shstr.b.n);
+    size[shstr_idx] = shstr.b.n;
+    buf_align(&body, 8);
+    unsigned long long shoff = body.n;
+    // section headers
+    shdr(&body, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    for (int i = 0; i < ns; i++) {
+        NSec *s = &o->secs[i];
+        unsigned long long gflag = s->group >= 0 ? SHF_GROUP : 0;
+        if (s->group >= 0) {
+            shdr(&body, names[group_idx[i]], SHT_GROUP, 0, off[group_idx[i]], size[group_idx[i]],
+                 (unsigned int)symtab_idx, (unsigned int)sym_out[s->group], 4, 4);
+        }
+        unsigned int type = SHT_PROGBITS;
+        unsigned long long flags = SHF_ALLOC;
+        switch (s->kind) {
+        case SK_TEXT: flags |= SHF_EXECINSTR; break;
+        case SK_DATA: case SK_RELRO: flags |= SHF_WRITE; break;
+        case SK_BSS: flags |= SHF_WRITE; type = SHT_NOBITS; break;
+        case SK_TDATA: flags |= SHF_WRITE | SHF_TLS; break;
+        case SK_TBSS: flags |= SHF_WRITE | SHF_TLS; type = SHT_NOBITS; break;
+        }
+        shdr(&body, names[sec_idx[i]], type, flags | gflag, off[sec_idx[i]], size[sec_idx[i]], 0, 0,
+             (unsigned long long)s->align, 0);
+        if (rela_idx[i]) {
+            shdr(&body, names[rela_idx[i]], SHT_RELA, SHF_INFO_LINK | gflag, off[rela_idx[i]], size[rela_idx[i]],
+                 (unsigned int)symtab_idx, (unsigned int)sec_idx[i], 8, 24);
+        }
+    }
+    shdr(&body, names[note_idx], SHT_PROGBITS, 0, off[note_idx], 0, 0, 0, 1, 0);
+    shdr(&body, names[symtab_idx], SHT_SYMTAB, 0, off[symtab_idx], size[symtab_idx], (unsigned int)strtab_idx,
+         (unsigned int)first_global, 8, 24);
+    shdr(&body, names[strtab_idx], SHT_STRTAB, 0, off[strtab_idx], size[strtab_idx], 0, 0, 1, 0);
+    shdr(&body, names[shstr_idx], SHT_STRTAB, 0, off[shstr_idx], size[shstr_idx], 0, 0, 1, 0);
+    // ELF header
+    unsigned char *h = body.p;
+    c::memset(h, 0, 64);
+    h[0] = 0x7f; h[1] = 'E'; h[2] = 'L'; h[3] = 'F';
+    h[4] = 2;    // ELFCLASS64
+    h[5] = 1;    // little endian
+    h[6] = 1;    // EV_CURRENT
+    h[16] = 1;   // ET_REL
+    h[18] = (unsigned char)o->machine;
+    h[19] = (unsigned char)(o->machine >> 8);
+    h[20] = 1;
+    for (int k = 0; k < 8; k++) h[40 + k] = (unsigned char)(shoff >> (8 * k));
+    if (o->machine == EM_RISCV) h[48] = 0x5;   // RVC, double-float ABI
+    h[52] = 64;  // e_ehsize
+    h[58] = 64;  // e_shentsize
+    h[60] = (unsigned char)nhdr;
+    h[61] = (unsigned char)(nhdr >> 8);
+    h[62] = (unsigned char)shstr_idx;
+    h[63] = (unsigned char)(shstr_idx >> 8);
+    *out = body;
+    z::free(sec_idx);
+    z::free(rela_idx);
+    z::free(group_idx);
+    z::free(sym_out);
+    z::free(off);
+    z::free(size);
+    z::free(names);
+    buf_free(&symtab);
+    buf_free(&strtab.b);
+    buf_free(&shstr.b);
+    return nhdr >= 0xff00 ? 1 : 0;
+}
+
+// ---- COFF (x86-64) ----
+
+#define IMAGE_SCN_CNT_CODE               0x20
+#define IMAGE_SCN_CNT_INITIALIZED_DATA   0x40
+#define IMAGE_SCN_CNT_UNINITIALIZED_DATA 0x80
+#define IMAGE_SCN_LNK_COMDAT             0x1000
+#define IMAGE_SCN_LNK_NRELOC_OVFL        0x01000000
+#define IMAGE_SCN_MEM_EXECUTE            0x20000000
+#define IMAGE_SCN_MEM_READ               0x40000000
+#define IMAGE_SCN_MEM_WRITE              0x80000000
+
+static const char *coff_sec_name(int kind) {
+    switch (kind) {
+    case SK_TEXT: return ".text";
+    case SK_DATA: return ".data";
+    case SK_BSS: return ".bss";
+    case SK_TDATA: case SK_TBSS: return ".tls$";
+    case SK_XDATA: return ".xdata";
+    case SK_PDATA: return ".pdata";
+    }
+    return ".rdata";
+}
+
+static unsigned int coff_sec_flags(NSec *s) {
+    unsigned int f;
+    switch (s->kind) {
+    case SK_TEXT: f = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ; break;
+    case SK_DATA: f = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE; break;
+    case SK_BSS: f = IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE; break;
+    case SK_TDATA: case SK_TBSS: f = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE; break;
+    default: f = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ; break;
+    }
+    unsigned int lg = 0;
+    while ((1LL << lg) < s->align && lg < 13) lg++;
+    f |= (lg + 1) << 20;
+    if (s->key >= 0 || s->assoc >= 0) f |= IMAGE_SCN_LNK_COMDAT;
+    return f;
+}
+
+static unsigned int coff_reloc_type(int kind) {
+    switch (kind) {
+    case NR_ABS64: return 1;        // IMAGE_REL_AMD64_ADDR64
+    case NR_ADDR32NB: return 3;     // IMAGE_REL_AMD64_ADDR32NB
+    case NR_X64_PC32: case NR_X64_PLT32: return 4;   // IMAGE_REL_AMD64_REL32
+    case NR_SECREL32: return 11;    // IMAGE_REL_AMD64_SECREL
+    }
+    return 0;
+}
+
+// An 8-byte symbol name field: inline when it fits, else "\0\0\0\0" + string table offset.
+static void coff_name(Buf *b, Buf *strs, const char *name) {
+    size_t n = c::strlen(name);
+    if (n <= 8) {
+        unsigned char tmp[8];
+        c::memset(tmp, 0, 8);
+        c::memcpy(tmp, name, n);
+        buf_put(b, tmp, 8);
+        return;
+    }
+    buf_u32(b, 0);
+    buf_u32(b, (unsigned int)(4 + strs->n));
+    buf_put(strs, name, n + 1);
+}
+
+static void coff_sym(Buf *b, Buf *strs, const char *name, unsigned int value, int secnum, unsigned int type,
+                     unsigned int cls, unsigned int naux) {
+    coff_name(b, strs, name);
+    buf_u32(b, value);
+    buf_u16(b, (unsigned int)secnum & 0xFFFF);
+    buf_u16(b, type);
+    buf_u8(b, cls);
+    buf_u8(b, naux);
+}
+
+// Serializes the object as a COFF object for x86-64. Every keyed section is a
+// COMDAT (so linkers collect unreferenced functions and data with their unwind
+// information); relocation addends are stored in place. Returns 0 on success.
+int obj_write_coff(NObj *o, Buf *out) {
+    int ns = o->nsecs;
+    int nsym = o->nsyms;
+    if (ns > 65279) return 1;
+    // symbol table order: per section its symbol (+aux), its key, its other symbols; then undefined symbols
+    int *count = (int *)c::calloc((size_t)ns + 1, sizeof(int));
+    for (int i = 0; i < nsym; i++) {
+        if (o->syms[i].sec >= 0) count[o->syms[i].sec]++;
+    }
+    int *start = (int *)c::calloc((size_t)ns + 1, sizeof(int));
+    int at = 0;
+    for (int i = 0; i < ns; i++) {
+        start[i] = at;
+        at += count[i];
+    }
+    int *bysec = (int *)c::calloc((size_t)nsym + 1, sizeof(int));
+    int *fill = (int *)c::calloc((size_t)ns + 1, sizeof(int));
+    for (int i = 0; i < ns; i++) {
+        int k = o->secs[i].key;
+        if (k >= 0 && o->syms[k].sec == i) bysec[start[i] + fill[i]++] = k;
+    }
+    for (int i = 0; i < nsym; i++) {
+        int sc = o->syms[i].sec;
+        if (sc >= 0 && o->secs[sc].key != i) bysec[start[sc] + fill[sc]++] = i;
+    }
+    int *symidx = (int *)c::calloc((size_t)nsym + 1, sizeof(int));
+    int *secsym = (int *)c::calloc((size_t)ns + 1, sizeof(int));
+    int idx = 0;
+    for (int i = 0; i < ns; i++) {
+        secsym[i] = idx;
+        idx += 2;
+        for (int k = 0; k < count[i]; k++) symidx[bysec[start[i] + k]] = idx++;
+    }
+    for (int i = 0; i < nsym; i++) {
+        if (o->syms[i].sec < 0) symidx[i] = idx++;
+    }
+    int total_syms = idx;
+    // layout: header, section headers, then each section's data and relocations
+    Buf body;
+    c::memset(&body, 0, sizeof(Buf));
+    buf_zero(&body, 20 + 40 * (size_t)ns);
+    Buf strs;
+    c::memset(&strs, 0, sizeof(Buf));
+    int bad = 0;
+    for (int i = 0; i < ns; i++) {
+        NSec *s = &o->secs[i];
+        unsigned int raw_off = 0;
+        unsigned int raw_size = 0;
+        // The PE TLS template is initialized data: zero-filled thread-locals are stored too.
+        if (s->kind == SK_TBSS && s->data.n < (size_t)s->size) buf_zero(&s->data, (size_t)s->size - s->data.n);
+        if (s->kind == SK_BSS) {
+            raw_size = (unsigned int)s->size;
+        } else if (s->data.n > 0) {
+            buf_align(&body, 4);
+            raw_off = (unsigned int)body.n;
+            raw_size = (unsigned int)s->data.n;
+            size_t base = body.n;
+            buf_put(&body, s->data.p, s->data.n);
+            for (int r = 0; r < s->nrel; r++) {
+                NRel *rl = &s->rel[r];
+                unsigned char *p = body.p + base + (size_t)rl->off;
+                if (rl->kind == NR_ABS64) {
+                    unsigned long long v = 0;
+                    for (int k = 0; k < 8; k++) v |= (unsigned long long)p[k] << (8 * k);
+                    v += (unsigned long long)rl->addend;
+                    for (int k = 0; k < 8; k++) p[k] = (unsigned char)(v >> (8 * k));
+                } else {
+                    long long add = rl->addend;
+                    if (rl->kind == NR_X64_PC32 || rl->kind == NR_X64_PLT32) add += 4;
+                    unsigned int v = (unsigned int)p[0] | ((unsigned int)p[1] << 8) | ((unsigned int)p[2] << 16) |
+                                     ((unsigned int)p[3] << 24);
+                    v += (unsigned int)add;
+                    p[0] = (unsigned char)v;
+                    p[1] = (unsigned char)(v >> 8);
+                    p[2] = (unsigned char)(v >> 16);
+                    p[3] = (unsigned char)(v >> 24);
+                }
+                if (!coff_reloc_type(rl->kind)) bad = 1;
+            }
+        }
+        unsigned int rel_off = 0;
+        int ovfl = s->nrel > 0xFFFF;
+        if (s->nrel > 0) {
+            buf_align(&body, 4);
+            rel_off = (unsigned int)body.n;
+            if (ovfl) {
+                buf_u32(&body, (unsigned int)s->nrel + 1);
+                buf_u32(&body, 0);
+                buf_u16(&body, 0);
+            }
+            for (int r = 0; r < s->nrel; r++) {
+                NRel *rl = &s->rel[r];
+                buf_u32(&body, (unsigned int)rl->off);
+                buf_u32(&body, (unsigned int)symidx[rl->sym]);
+                buf_u16(&body, coff_reloc_type(rl->kind));
+            }
+        }
+        unsigned char *h = body.p + 20 + 40 * (size_t)i;
+        const char *nm = coff_sec_name(s->kind);
+        c::memcpy(h, nm, c::strlen(nm));
+        buf_set32(&body, 20 + 40 * (size_t)i + 16, raw_size);
+        buf_set32(&body, 20 + 40 * (size_t)i + 20, raw_off);
+        buf_set32(&body, 20 + 40 * (size_t)i + 24, rel_off);
+        unsigned int nrel = ovfl ? 0xFFFF : (unsigned int)s->nrel;
+        h[32] = (unsigned char)nrel;
+        h[33] = (unsigned char)(nrel >> 8);
+        buf_set32(&body, 20 + 40 * (size_t)i + 36, coff_sec_flags(s) | (ovfl ? IMAGE_SCN_LNK_NRELOC_OVFL : 0));
+    }
+    // symbol table
+    buf_align(&body, 4);
+    unsigned int symoff = (unsigned int)body.n;
+    for (int i = 0; i < ns; i++) {
+        NSec *s = &o->secs[i];
+        coff_sym(&body, &strs, coff_sec_name(s->kind), 0, i + 1, 0, 3, 1);
+        long long len = (s->kind == SK_BSS || s->kind == SK_TBSS) ? s->size : (long long)s->data.n;
+        buf_u32(&body, (unsigned int)len);
+        buf_u16(&body, s->nrel > 0xFFFF ? 0xFFFF : (unsigned int)s->nrel);
+        buf_u16(&body, 0);
+        buf_u32(&body, 0);
+        unsigned int number = 0;
+        unsigned int sel = 0;
+        if (s->assoc >= 0) {
+            number = (unsigned int)s->assoc + 1;
+            sel = 5;    // IMAGE_COMDAT_SELECT_ASSOCIATIVE
+        } else if (s->key >= 0) {
+            sel = o->syms[s->key].bind == SB_WEAK ? 2 : 1;   // ANY : NODUPLICATES
+        }
+        buf_u16(&body, number);
+        buf_u8(&body, sel);
+        buf_zero(&body, 3);
+        for (int k = 0; k < count[i]; k++) {
+            NSym *y = &o->syms[bysec[start[i] + k]];
+            coff_sym(&body, &strs, y->name, (unsigned int)y->value, i + 1, y->type == ST_FUNC ? 0x20 : 0,
+                     y->bind == SB_LOCAL ? 3 : 2, 0);
+        }
+    }
+    for (int i = 0; i < nsym; i++) {
+        NSym *y = &o->syms[i];
+        if (y->sec >= 0) continue;
+        coff_sym(&body, &strs, y->name, 0, 0, y->type == ST_FUNC ? 0x20 : 0, 2, 0);
+    }
+    buf_u32(&body, (unsigned int)(4 + strs.n));
+    if (strs.n) buf_put(&body, strs.p, strs.n);
+    // file header
+    unsigned char *h = body.p;
+    h[0] = 0x64;   // IMAGE_FILE_MACHINE_AMD64
+    h[1] = 0x86;
+    h[2] = (unsigned char)ns;
+    h[3] = (unsigned char)(ns >> 8);
+    buf_set32(&body, 8, symoff);
+    buf_set32(&body, 12, (unsigned int)total_syms);
+    *out = body;
+    buf_free(&strs);
+    z::free(count);
+    z::free(start);
+    z::free(bysec);
+    z::free(fill);
+    z::free(symidx);
+    z::free(secsym);
+    return bad;
+}
+
+// ---- Mach-O 64 ----
+
+// Output sections in segment order; zero-fill sections come last.
+#define MO_TEXT   0
+#define MO_CONST  1
+#define MO_DCONST 2
+#define MO_DATA   3
+#define MO_TVARS  4
+#define MO_TDATA  5
+#define MO_BSS    6
+#define MO_TBSS   7
+#define MO_N      8
+
+static int macho_sec(int kind) {
+    switch (kind) {
+    case SK_TEXT: return MO_TEXT;
+    case SK_RODATA: return MO_CONST;
+    case SK_RELRO: return MO_DCONST;
+    case SK_DATA: return MO_DATA;
+    case SK_TVARS: return MO_TVARS;
+    case SK_TDATA: return MO_TDATA;
+    case SK_BSS: return MO_BSS;
+    case SK_TBSS: return MO_TBSS;
+    }
+    return -1;
+}
+
+static const char *macho_sectname(int m) {
+    switch (m) {
+    case MO_TEXT: return "__text";
+    case MO_CONST: return "__const";
+    case MO_DCONST: return "__const";
+    case MO_DATA: return "__data";
+    case MO_TVARS: return "__thread_vars";
+    case MO_TDATA: return "__thread_data";
+    case MO_BSS: return "__bss";
+    }
+    return "__thread_bss";
+}
+
+static unsigned int macho_secflags(int m) {
+    switch (m) {
+    case MO_TEXT: return 0x80000400;     // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+    case MO_TVARS: return 0x13;          // S_THREAD_LOCAL_VARIABLES
+    case MO_TDATA: return 0x11;          // S_THREAD_LOCAL_REGULAR
+    case MO_BSS: return 0x1;             // S_ZEROFILL
+    case MO_TBSS: return 0x12;           // S_THREAD_LOCAL_ZEROFILL
+    }
+    return 0;
+}
+
+static int macho_zerofill(int m) { return m == MO_BSS || m == MO_TBSS; }
+
+// Platform and minimum OS version from a target triple ("arm64-apple-macos11",
+// "x86_64-apple-ios14.0-simulator", "aarch64-apple-darwin").
+void obj_macho_target(NObj *o, const char *triple) {
+    int platform = 1;
+    const char *os = c::strstr(triple, "macos");
+    int skip = 5;
+    if (!os) {
+        os = c::strstr(triple, "ios");
+        skip = 3;
+        if (os) platform = c::strstr(triple, "simulator") ? 7 : 2;
+    }
+    if (!os) {
+        os = c::strstr(triple, "tvos");
+        skip = 4;
+        if (os) platform = c::strstr(triple, "simulator") ? 8 : 3;
+    }
+    if (!os) {
+        os = c::strstr(triple, "watchos");
+        skip = 7;
+        if (os) platform = c::strstr(triple, "simulator") ? 9 : 4;
+    }
+    unsigned int major = 0;
+    unsigned int minor = 0;
+    if (os) {
+        const char *p = os + skip;
+        if (*p == 'x') p++;    // macosx
+        while (*p >= '0' && *p <= '9') major = major * 10 + (unsigned int)(*p++ - '0');
+        if (*p == '.') {
+            p++;
+            while (*p >= '0' && *p <= '9') minor = minor * 10 + (unsigned int)(*p++ - '0');
+        }
+    }
+    if (major == 0) {
+        // darwin triples and bare OS names: the oldest release the architecture supports
+        if (platform == 1) {
+            major = o->machine == EM_AARCH64 ? 11 : 10;
+            minor = o->machine == EM_AARCH64 ? 0 : 13;
+        } else {
+            major = platform == 4 || platform == 9 ? 7 : 14;
+        }
+    }
+    o->macho_platform = platform;
+    o->macho_minos = (major << 16) | (minor << 8);
+}
+
+// Rewrites thread-local definitions the Mach-O way: the symbol names a
+// descriptor {_tlv_bootstrap, 0, init} in __thread_vars and its initial value
+// moves to a local `name$tlv$init` symbol.
+static void macho_tlv(NObj *o) {
+    int boot = -1;
+    int n = o->nsyms;
+    for (int i = 0; i < n; i++) {
+        if (o->syms[i].type != ST_TLS || o->syms[i].sec < 0) continue;
+        if (boot < 0) boot = obj_symbol(o, "_tlv_bootstrap", -1, 0, 0, SB_GLOBAL, ST_NOTYPE);
+        size_t len = c::strlen(o->syms[i].name);
+        char *nm = (char *)z::malloc(len + 10);
+        if (!nm) oom();
+        c::memcpy(nm, o->syms[i].name, len);
+        c::memcpy(nm + len, "$tlv$init", 10);
+        int init = obj_symbol(o, nm, o->syms[i].sec, o->syms[i].value, o->syms[i].size, SB_LOCAL, ST_OBJECT);
+        z::free(nm);
+        int tv = obj_section(o, "__thread_vars", SK_TVARS, 8, -1);
+        buf_zero(&o->secs[tv].data, 24);
+        obj_reloc(o, tv, 0, boot, NR_ABS64, 0);
+        obj_reloc(o, tv, 16, init, NR_ABS64, 0);
+        o->syms[i].sec = tv;
+        o->syms[i].value = 0;
+        o->syms[i].size = 24;
+    }
+}
+
+// Sorts idx[0..n) by symbol name (merge sort; tmp has room for n).
+static void macho_sort(NObj *o, int *idx, int *tmp, int n) {
+    if (n < 2) return;
+    int h = n / 2;
+    macho_sort(o, idx, tmp, h);
+    macho_sort(o, idx + h, tmp, n - h);
+    int i = 0;
+    int j = h;
+    int k = 0;
+    while (i < h && j < n) {
+        if (c::strcmp(o->syms[idx[j]].name, o->syms[idx[i]].name) < 0) tmp[k++] = idx[j++];
+        else tmp[k++] = idx[i++];
+    }
+    while (i < h) tmp[k++] = idx[i++];
+    while (j < n) tmp[k++] = idx[j++];
+    c::memcpy(idx, tmp, (size_t)n * sizeof(int));
+}
+
+static void put_name16(Buf *b, const char *s) {
+    char nm[16];
+    c::memset(nm, 0, 16);
+    size_t n = c::strlen(s);
+    c::memcpy(nm, s, n > 16 ? 16 : n);
+    buf_put(b, nm, 16);
+}
+
+static int lg2_align(long long a) {
+    int k = 0;
+    while ((1LL << k) < a && k < 15) k++;
+    return k;
+}
+
+// Mach-O relocation type (with pcrel/length) for an object relocation, or -1.
+static int macho_reloc(int machine, int kind, int *pcrel, int *len) {
+    *pcrel = 0;
+    *len = 2;
+    if (kind == NR_ABS64) {
+        *len = 3;
+        return 0;    // *_RELOC_UNSIGNED
+    }
+    if (machine == EM_X86_64) {
+        *pcrel = 1;
+        switch (kind) {
+        case NR_X64_PC32: return 1;            // X86_64_RELOC_SIGNED
+        case NR_X64_PLT32: return 2;           // X86_64_RELOC_BRANCH
+        case NR_X64_GOTPCRELX: return 3;       // X86_64_RELOC_GOT_LOAD
+        case NR_X64_REX_GOTPCRELX: return 3;
+        case NR_X64_TLV: return 9;             // X86_64_RELOC_TLV
+        }
+        return -1;
+    }
+    switch (kind) {
+    case NR_A64_CALL26: case NR_A64_JUMP26: *pcrel = 1; return 2;    // ARM64_RELOC_BRANCH26
+    case NR_A64_ADR_PAGE: *pcrel = 1; return 3;                       // ARM64_RELOC_PAGE21
+    case NR_A64_ADD_LO12: case NR_A64_LDST8_LO12: case NR_A64_LDST16_LO12: case NR_A64_LDST32_LO12:
+    case NR_A64_LDST64_LO12: case NR_A64_LDST128_LO12: return 4;      // ARM64_RELOC_PAGEOFF12
+    case NR_A64_GOT_PAGE: *pcrel = 1; return 5;                       // ARM64_RELOC_GOT_LOAD_PAGE21
+    case NR_A64_GOT_LO12: return 6;                                   // ARM64_RELOC_GOT_LOAD_PAGEOFF12
+    case NR_A64_TLVP_PAGE: *pcrel = 1; return 8;                      // ARM64_RELOC_TLVP_LOAD_PAGE21
+    case NR_A64_TLVP_LO12: return 9;                                  // ARM64_RELOC_TLVP_LOAD_PAGEOFF12
+    }
+    return -1;
+}
+
+static void put_le(unsigned char *p, unsigned long long v, int n) {
+    for (int k = 0; k < n; k++) p[k] = (unsigned char)(v >> (8 * k));
+}
+
+// Serializes the object as a Mach-O 64 MH_OBJECT (x86_64 or arm64). Every
+// symbol gets the C `_` prefix. Returns 0 on success.
+int obj_write_macho(NObj *o, Buf *out) {
+    if (o->machine != EM_X86_64 && o->machine != EM_AARCH64) return 1;
+    macho_tlv(o);
+    int ns = o->nsecs;
+    int nsym = o->nsyms;
+    // layout: output section of each input section and its offset in it
+    int *msec = (int *)c::calloc((size_t)ns + 1, sizeof(int));
+    long long *base = (long long *)c::calloc((size_t)ns + 1, sizeof(long long));
+    long long mstart[MO_N];
+    long long msize[MO_N];
+    long long malign[MO_N];
+    int mused[MO_N];
+    int mnum[MO_N];
+    int mnrel[MO_N];
+    for (int m = 0; m < MO_N; m++) {
+        mstart[m] = 0;
+        msize[m] = 0;
+        malign[m] = 1;
+        mused[m] = 0;
+        mnum[m] = 0;
+        mnrel[m] = 0;
+    }
+    int bad = 0;
+    for (int i = 0; i < ns; i++) {
+        int m = macho_sec(o->secs[i].kind);
+        msec[i] = m;
+        if (m < 0) {
+            bad = 1;
+            continue;
+        }
+        mused[m] = 1;
+        if (o->secs[i].align > malign[m]) malign[m] = o->secs[i].align;
+    }
+    long long addr = 0;
+    long long file_end = 0;
+    int nsect = 0;
+    for (int m = 0; m < MO_N; m++) {
+        if (!mused[m]) continue;
+        mnum[m] = ++nsect;
+        addr = (addr + malign[m] - 1) & ~(malign[m] - 1);
+        mstart[m] = addr;
+        long long at = 0;
+        for (int i = 0; i < ns; i++) {
+            if (msec[i] != m) continue;
+            NSec *s = &o->secs[i];
+            at = (at + s->align - 1) & ~(s->align - 1);
+            base[i] = at;
+            at += macho_zerofill(m) ? s->size : (long long)s->data.n;
+            mnrel[m] += s->nrel;
+            for (int r = 0; r < s->nrel; r++) {
+                if (s->rel[r].addend != 0 && o->machine == EM_AARCH64 && s->rel[r].kind != NR_ABS64) mnrel[m]++;
+            }
+        }
+        msize[m] = at;
+        addr += at;
+        if (!macho_zerofill(m)) file_end = addr;
+    }
+    // symbols: locals, then external definitions, then undefined, the last two sorted by name
+    int *order = (int *)c::calloc((size_t)nsym + 1, sizeof(int));
+    int *tmp = (int *)c::calloc((size_t)nsym + 1, sizeof(int));
+    int *symout = (int *)c::calloc((size_t)nsym + 1, sizeof(int));
+    int nloc = 0;
+    for (int i = 0; i < nsym; i++) {
+        if (o->syms[i].sec >= 0 && o->syms[i].bind == SB_LOCAL) order[nloc++] = i;
+    }
+    int next = nloc;
+    for (int i = 0; i < nsym; i++) {
+        if (o->syms[i].sec >= 0 && o->syms[i].bind != SB_LOCAL) order[next++] = i;
+    }
+    int ndef = next - nloc;
+    macho_sort(o, order + nloc, tmp, ndef);
+    for (int i = 0; i < nsym; i++) {
+        if (o->syms[i].sec < 0) order[next++] = i;
+    }
+    int nund = next - nloc - ndef;
+    macho_sort(o, order + nloc + ndef, tmp, nund);
+    for (int k = 0; k < nsym; k++) symout[order[k]] = k;
+    // section contents with inline addends
+    Buf *mdata = (Buf *)c::calloc(MO_N, sizeof(Buf));
+    Buf *mrel = (Buf *)c::calloc(MO_N, sizeof(Buf));
+    for (int m = 0; m < MO_N; m++) {
+        if (mused[m] && !macho_zerofill(m)) buf_zero(&mdata[m], (size_t)msize[m]);
+    }
+    for (int i = 0; i < ns; i++) {
+        int m = msec[i];
+        if (m < 0) continue;
+        NSec *s = &o->secs[i];
+        if (!macho_zerofill(m) && s->data.n) c::memcpy(mdata[m].p + base[i], s->data.p, s->data.n);
+        // relocations, last first (as assemblers write them)
+        for (int r = s->nrel - 1; r >= 0; r--) {
+            NRel *rl = &s->rel[r];
+            int pcrel;
+            int len;
+            int type = macho_reloc(o->machine, rl->kind, &pcrel, &len);
+            if (type < 0 || macho_zerofill(m)) {
+                bad = 1;
+                continue;
+            }
+            unsigned int at = (unsigned int)(base[i] + rl->off);
+            long long addend = rl->addend;
+            if (type == 0) {
+                put_le(mdata[m].p + at, (unsigned long long)addend, 8);
+            } else if (o->machine == EM_X86_64) {
+                // the field holds the addend relative to the end of the 4-byte field
+                put_le(mdata[m].p + at, (unsigned long long)(addend + 4), 4);
+            } else if (addend != 0) {
+                if (addend < -(1LL << 23) || addend >= (1LL << 23)) bad = 1;
+                buf_u32(&mrel[m], at);
+                buf_u32(&mrel[m], ((unsigned int)addend & 0xFFFFFF) | (2u << 25) | (10u << 28));    // ARM64_RELOC_ADDEND
+            }
+            buf_u32(&mrel[m], at);
+            buf_u32(&mrel[m], (unsigned int)symout[rl->sym] | ((unsigned int)pcrel << 24) | ((unsigned int)len << 25) |
+                                  (1u << 27) | ((unsigned int)type << 28));
+        }
+    }
+    // string table and nlist entries
+    Buf strs;
+    c::memset(&strs, 0, sizeof(Buf));
+    buf_u8(&strs, ' ');
+    buf_u8(&strs, 0);
+    Buf nl;
+    c::memset(&nl, 0, sizeof(Buf));
+    for (int k = 0; k < nsym; k++) {
+        NSym *s = &o->syms[order[k]];
+        buf_u32(&nl, (unsigned int)strs.n);
+        buf_u8(&strs, '_');
+        buf_put(&strs, s->name, c::strlen(s->name) + 1);
+        if (s->sec >= 0) {
+            int m = msec[s->sec];
+            unsigned int type = 0xE | (s->bind != SB_LOCAL ? 1 : 0) | (s->hidden ? 0x10 : 0);    // N_SECT [| N_EXT] [| N_PEXT]
+            buf_u8(&nl, type);
+            buf_u8(&nl, m < 0 ? 0 : (unsigned int)mnum[m]);
+            buf_u16(&nl, s->bind == SB_WEAK ? 0x80 : 0);                // N_WEAK_DEF
+            buf_u64(&nl, m < 0 ? 0 : (unsigned long long)(mstart[m] + base[s->sec] + s->value));
+        } else {
+            buf_u8(&nl, 1);      // N_UNDF | N_EXT
+            buf_u8(&nl, 0);
+            buf_u16(&nl, s->bind == SB_WEAK ? 0x40 : 0);                // N_WEAK_REF
+            buf_u64(&nl, 0);
+        }
+    }
+    buf_align(&strs, 8);
+    // file layout
+    unsigned int segsize = 72 + 80 * (unsigned int)nsect;
+    unsigned int sizeofcmds = segsize + 24 + 24 + 80;
+    long long data_off = 32 + sizeofcmds;
+    data_off = (data_off + 15) & ~15LL;
+    long long cur = data_off + file_end;
+    long long reloff[MO_N];
+    for (int m = 0; m < MO_N; m++) {
+        cur = (cur + 7) & ~7LL;
+        reloff[m] = mused[m] && mrel[m].n ? cur : 0;
+        cur += (long long)mrel[m].n;
+    }
+    cur = (cur + 7) & ~7LL;
+    long long symoff = cur;
+    cur += (long long)nl.n;
+    long long stroff = cur;
+    Buf b;
+    c::memset(&b, 0, sizeof(Buf));
+    // mach_header_64
+    buf_u32(&b, 0xFEEDFACF);
+    buf_u32(&b, o->machine == EM_X86_64 ? 0x01000007 : 0x0100000C);
+    buf_u32(&b, o->machine == EM_X86_64 ? 3 : 0);
+    buf_u32(&b, 1);                  // MH_OBJECT
+    buf_u32(&b, 4);
+    buf_u32(&b, sizeofcmds);
+    buf_u32(&b, 0x2000);             // MH_SUBSECTIONS_VIA_SYMBOLS
+    buf_u32(&b, 0);
+    // LC_SEGMENT_64
+    buf_u32(&b, 0x19);
+    buf_u32(&b, segsize);
+    put_name16(&b, "");
+    buf_u64(&b, 0);
+    buf_u64(&b, (unsigned long long)addr);
+    buf_u64(&b, (unsigned long long)data_off);
+    buf_u64(&b, (unsigned long long)file_end);
+    buf_u32(&b, 7);
+    buf_u32(&b, 7);
+    buf_u32(&b, (unsigned int)nsect);
+    buf_u32(&b, 0);
+    for (int m = 0; m < MO_N; m++) {
+        if (!mused[m]) continue;
+        put_name16(&b, macho_sectname(m));
+        put_name16(&b, m == MO_TEXT || m == MO_CONST ? "__TEXT" : "__DATA");
+        buf_u64(&b, (unsigned long long)mstart[m]);
+        buf_u64(&b, (unsigned long long)msize[m]);
+        buf_u32(&b, macho_zerofill(m) ? 0 : (unsigned int)(data_off + mstart[m]));
+        buf_u32(&b, (unsigned int)lg2_align(malign[m]));
+        buf_u32(&b, (unsigned int)reloff[m]);
+        buf_u32(&b, (unsigned int)(mrel[m].n / 8));
+        buf_u32(&b, macho_secflags(m));
+        buf_u32(&b, 0);
+        buf_u32(&b, 0);
+        buf_u32(&b, 0);
+    }
+    // LC_BUILD_VERSION
+    buf_u32(&b, 0x32);
+    buf_u32(&b, 24);
+    buf_u32(&b, (unsigned int)(o->macho_platform ? o->macho_platform : 1));
+    buf_u32(&b, o->macho_minos ? o->macho_minos : 0x000B0000);
+    buf_u32(&b, 0);
+    buf_u32(&b, 0);
+    // LC_SYMTAB
+    buf_u32(&b, 0x2);
+    buf_u32(&b, 24);
+    buf_u32(&b, (unsigned int)symoff);
+    buf_u32(&b, (unsigned int)nsym);
+    buf_u32(&b, (unsigned int)stroff);
+    buf_u32(&b, (unsigned int)strs.n);
+    // LC_DYSYMTAB
+    buf_u32(&b, 0xB);
+    buf_u32(&b, 80);
+    buf_u32(&b, 0);
+    buf_u32(&b, (unsigned int)nloc);
+    buf_u32(&b, (unsigned int)nloc);
+    buf_u32(&b, (unsigned int)ndef);
+    buf_u32(&b, (unsigned int)(nloc + ndef));
+    buf_u32(&b, (unsigned int)nund);
+    buf_zero(&b, 12 * 4);
+    // section data
+    buf_zero(&b, (size_t)(data_off - (long long)b.n));
+    for (int m = 0; m < MO_N; m++) {
+        if (!mused[m] || macho_zerofill(m)) continue;
+        buf_zero(&b, (size_t)(data_off + mstart[m] - (long long)b.n));
+        buf_put(&b, mdata[m].p, mdata[m].n);
+    }
+    for (int m = 0; m < MO_N; m++) {
+        if (!reloff[m]) continue;
+        buf_zero(&b, (size_t)(reloff[m] - (long long)b.n));
+        buf_put(&b, mrel[m].p, mrel[m].n);
+    }
+    buf_zero(&b, (size_t)(symoff - (long long)b.n));
+    buf_put(&b, nl.p, nl.n);
+    buf_put(&b, strs.p, strs.n);
+    *out = b;
+    for (int m = 0; m < MO_N; m++) {
+        buf_free(&mdata[m]);
+        buf_free(&mrel[m]);
+    }
+    z::free(mdata);
+    z::free(mrel);
+    z::free(msec);
+    z::free(base);
+    z::free(order);
+    z::free(tmp);
+    z::free(symout);
+    buf_free(&strs);
+    buf_free(&nl);
+    return bad;
+}

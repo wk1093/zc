@@ -1,0 +1,18 @@
+import z::io;
+import z::reflect;
+import logm;
+import logm as l;
+
+int c::main() {
+    logm::local_use();
+    logm::LOG("%d + %d = %d", 2, 3, 2 + 3);
+    l::LOG("alias %s", "ok");
+    logm::LOG0("zero args");
+    logm::LOG0("one arg %d", 7);
+    logm::GLUE("glue zero");
+    logm::GLUE("glue %s %s", "a", "b");
+    io::printf("%d %d %d\n", logm::COUNT(1, 2, 3), logm::COUNT("a"), logm::FIRST(9, 8, 7));
+    io::printf("%s\n", logm::STR_ALL(a, b,   c));
+    logm::NAMED("named %d\n", 5);
+    return 0;
+}

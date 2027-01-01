@@ -1,0 +1,9 @@
+[project]
+name = rustls_demo
+target = exe
+
+[build]
+lib_dirs = ../../zstd/build
+
+[deps]
+rustls = cargo:rustls-ffi

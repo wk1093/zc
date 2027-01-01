@@ -1,0 +1,48 @@
+ns ::;
+cdep "stddef.h";
+cdep "stdbool.h";
+
+struct Packet {
+    int value;
+    const char *label;
+    int coordinates[3];
+    unsigned ready : 1;
+    unsigned : 0;
+};
+
+typedef unsigned long Count;
+
+int shared_value = 15;
+
+enum Kind {
+    FIRST = 1,
+    SECOND = (int)Kind::FIRST + 2,
+};
+
+int enum_value() {
+    return (int)Kind::SECOND;
+}
+
+size_t length(size_t value) {
+    return value;
+}
+
+bool enabled(bool value) {
+    return value;
+}
+
+unsigned long long widen(unsigned long long value) {
+    return value;
+}
+
+const char *identity(const char *value) {
+    return value;
+}
+
+int invoke(int (*callback)(int), int value) {
+    return value;
+}
+
+int first(int values[4]) {
+    return values[0];
+}

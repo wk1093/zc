@@ -1,0 +1,1 @@
+error: `#Xgeneric` blocks were removed; write `generic<T> { ... }` instead

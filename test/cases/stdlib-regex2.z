@@ -1,0 +1,110 @@
+import z::regex;
+import z::io;
+import z::string;
+
+static void show_find(const char *pat, const char *text) {
+    result<regex::Regex> r = regex::Regex::compile(pat);
+    if (r.error) {
+        io::println("{}: {}", pat, r.errmsg);
+        return;
+    }
+    regex::Regex re = r.val;
+    option<regex::Match> m = re.find(text);
+    if (m.has) io::println("{} ~ {}: [{}..{}] '{}'", pat, text, m.val.start, m.val.end, m.val.text);
+    else io::println("{} ~ {}: none", pat, text);
+    re.free();
+}
+
+static void show_flags(const char *pat, int flags, const char *text) {
+    result<regex::Regex> r = regex::Regex::compile_with(pat, flags);
+    if (r.error) return;
+    regex::Regex re = r.val;
+    io::println("{} /{} ~ {}: {}", pat, flags, text, re.is_match(text));
+    re.free();
+}
+
+int c::main() {
+    show_find("cat|dog", "hotdog");
+    show_find("a{2,3}", "caaaat");
+    show_find("a{2}", "a aa");
+    show_find("a{2,}?", "aaaa");
+    show_find("<.+?>", "<b>x</b>");
+    show_find("<.+>", "<b>x</b>");
+    show_find("[[:digit:]]+\\.[0-9]*", "pi=3.14!");
+    show_find("[^a-z ]+", "abc DEF ghi");
+    show_find("\\bfoo\\b", "foobar foo");
+    show_find("(?i)HeLLo", "say hello");
+    show_find("\\x41+", "zAAz");
+    show_find("^$", "");
+    show_find("x*", "abc");
+    show_find("(a|ab)(c|bcd)", "abcd");
+    show_find("a(", "a");
+    show_find("a{3,1}", "a");
+    show_find("[z-a]", "a");
+    show_find("*a", "a");
+    show_find("(?<x", "a");
+
+    show_flags("^b", 0, "a\nb");
+    show_flags("^b", (int)regex::Flags::MULTILINE, "a\nb");
+    show_flags("a.b", 0, "a\nb");
+    show_flags("a.b", (int)regex::Flags::DOTALL, "a\nb");
+    show_flags("ABC", (int)regex::Flags::ICASE, "xabcx");
+
+    regex::Regex date = regex::Regex::compile("(?<y>\\d{4})-(?<m>\\d\\d)-(\\d\\d)").unwrap();
+    io::println("groups {} m-index {}", date.group_count(), date.group_index("m"));
+    option<regex::Captures> caps = date.captures("on 2024-03-15 ok");
+    if (caps.has) {
+        regex::Captures cp = caps.val;
+        io::println("all '{}' y '{}' m '{}' d '{}' n {}", cp.text_of(0), cp.name("y").val.text,
+                    cp.text_of(2), cp.text_of(3), cp.len());
+        cp.free();
+    }
+    for (regex::Captures cp in date.captures_all("2020-01-02, 2021-11-12")) {
+        io::println("date y={} d={}", cp.text_of(1), cp.text_of(3));
+    }
+    string::String swapped = date.replace_all("2020-01-02 and 2021-11-12", "${m}/$3/${y} $$");
+    io::println("{}", swapped.as_str());
+    swapped.free();
+    date.free();
+
+    regex::Regex opt = regex::Regex::compile("(a)|(b)").unwrap();
+    regex::Captures oc = opt.captures("b").val;
+    io::println("group1 set {} group2 '{}'", oc.get(1).has, oc.text_of(2));
+    oc.free();
+    opt.free();
+
+    regex::Regex words = regex::Regex::compile("\\w+").unwrap();
+    for (regex::Match m in words.find_all("one, two three")) {
+        io::println("word '{}' at {}", m.text, m.start);
+    }
+    string::String first = words.replace("one two", "<$0>");
+    io::println("{}", first.as_str());
+    first.free();
+    words.free();
+
+    regex::Regex empty = regex::Regex::compile("a*").unwrap();
+    for (regex::Match m in empty.find_all("baaac")) {
+        io::println("empty-aware [{}..{}]", m.start, m.end);
+    }
+    empty.free();
+
+    regex::Regex sep = regex::Regex::compile("\\s*,\\s*").unwrap();
+    for (str piece in sep.split("a , b,c ,,d")) io::println("piece '{}'", piece);
+    sep.free();
+
+    string::String esc = regex::escape("1+1=2? (yes)");
+    io::println("{}", esc.as_str());
+    regex::Regex lit = regex::Regex::compile(esc.as_str()).unwrap();
+    io::println("escaped matches {}", lit.is_match("so 1+1=2? (yes)!"));
+    lit.free();
+    esc.free();
+
+    // Pathological for backtracking engines; linear here.
+    string::String as = string::String::new();
+    for (int i = 0; i < 5000; i++) as.push_char('a');
+    regex::Regex evil = regex::Regex::compile("(a*)*b").unwrap();
+    io::println("evil {}", evil.is_match(as.as_str()));
+    evil.free();
+    as.free();
+    return 0;
+}

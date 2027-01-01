@@ -1,0 +1,713 @@
+ns zc::diag;
+
+cdep "stdio.h";
+cdep "stdlib.h";
+cdep "unistd.h";
+cdep "string.h";
+
+import z;
+import z::io;
+import z::string;
+import zc::syntax as ::;
+
+using namespace z;
+
+#define DIAG_TAB_WIDTH 4
+
+// 0 = undecided, 1 = plain, 2 = colored.
+static int diag_color_mode;
+
+int diag_use_color() {
+    if (!diag_color_mode) {
+        const char *force = c::getenv("CLICOLOR_FORCE");
+        const char *disable = c::getenv("NO_COLOR");
+        int color = c::isatty(2);
+        if (disable && *disable) color = 0;
+        if (force && *force && string::cmp(force, "0") != 0) color = 1;
+        diag_color_mode = color ? 2 : 1;
+    }
+    return diag_color_mode == 2;
+}
+
+// Fixes the color choice (a build worker writes to a file, not the terminal).
+void diag_set_color(int color) {
+    diag_color_mode = color ? 2 : 1;
+}
+
+static const char *diag_style(const char *code) {
+    return diag_use_color() ? code : "";
+}
+
+static const char *diag_severity_style(const char *severity) {
+    if (string::cmp(severity, "warning") == 0) return diag_style("\x1b[1;33m");
+    if (string::cmp(severity, "note") == 0) return diag_style("\x1b[1;32m");
+    if (string::cmp(severity, "help") == 0) return diag_style("\x1b[1;36m");
+    return diag_style("\x1b[1;31m");
+}
+
+struct DiagLine {
+    const char *text;
+    size_t length;
+};
+
+static int diag_find_line(const char *source, size_t line, DiagLine *out) {
+    if (!source || !line) return 0;
+    const char *p = source;
+    for (size_t row = 1; row < line; row++) {
+        const char *next = string::chr(p, '\n');
+        if (!next) return 0;
+        p = next + 1;
+    }
+    size_t length = 0;
+    while (p[length] && p[length] != '\n') length++;
+    if (length && p[length - 1] == '\r') length--;
+    out->text = p;
+    out->length = length;
+    return 1;
+}
+
+static size_t diag_count_lines(const char *source) {
+    size_t lines = 1;
+    for (const char *p = source; *p; p++) {
+        if (*p == '\n' && p[1]) lines++;
+    }
+    return lines;
+}
+
+// Display width of the first `bytes` bytes of a line (tabs expanded, UTF-8 aware).
+static size_t diag_width(const DiagLine *line, size_t bytes) {
+    size_t width = 0;
+    for (size_t i = 0; i < bytes && i < line->length; i++) {
+        unsigned char ch = (unsigned char)line->text[i];
+        if (ch == '\t') width += DIAG_TAB_WIDTH - width % DIAG_TAB_WIDTH;
+        else if ((ch & 0xc0) != 0x80) width++;
+    }
+    if (bytes > line->length) width += bytes - line->length;
+    return width;
+}
+
+static size_t diag_digits(size_t value) {
+    size_t digits = 1;
+    while (value >= 10) {
+        value /= 10;
+        digits++;
+    }
+    return digits;
+}
+
+static void diag_repeat(char ch, size_t count) {
+    for (size_t i = 0; i < count; i++) io::eprintf("%c", ch);
+}
+
+static void diag_gutter(size_t width, size_t number) {
+    const char *blue = diag_style("\x1b[1;34m");
+    const char *reset = diag_style("\x1b[0m");
+    if (number) io::eprintf("%s%*zu |%s", blue, (int)width, number, reset);
+    else io::eprintf("%s%*s |%s", blue, (int)width, "", reset);
+}
+
+static void diag_print_source_line(const DiagLine *line, size_t gutter, size_t number) {
+    diag_gutter(gutter, number);
+    if (line->length) io::eprintf(" ");
+    size_t width = 0;
+    for (size_t i = 0; i < line->length; i++) {
+        char ch = line->text[i];
+        if (ch == '\t') {
+            size_t spaces = DIAG_TAB_WIDTH - width % DIAG_TAB_WIDTH;
+            diag_repeat(' ', spaces);
+            width += spaces;
+        } else {
+            io::eprintf("%c", ch);
+            if (((unsigned char)ch & 0xc0) != 0x80) width++;
+        }
+    }
+    io::eprintf("\n");
+}
+
+struct DiagSpan {
+    size_t line;
+    size_t column;
+    size_t length;
+    const char *label;
+    int primary;
+};
+
+// Length in bytes of the token starting at `column`, clipped to the line.
+static size_t diag_token_length(const DiagLine *line, size_t column) {
+    if (column < 1 || column > line->length) return 1;
+    SyntaxLexer lexer;
+    SyntaxToken token;
+    syntax_lexer_init(&lexer, line->text + column - 1);
+    syntax_lexer_next(&lexer, &token);
+    size_t length = token.length;
+    if (!length || syntax_token_is_end(&token) || token.kind == 1) length = 1;
+    if (column - 1 + length > line->length) length = line->length - (column - 1);
+    return length ? length : 1;
+}
+
+static void diag_print_marker(const DiagLine *line, size_t gutter, const DiagSpan *span, const char *severity) {
+    size_t start = diag_width(line, span->column - 1);
+    size_t end = diag_width(line, span->column - 1 + span->length);
+    size_t width = end > start ? end - start : 1;
+    const char *style = span->primary ? diag_severity_style(severity) : diag_style("\x1b[1;34m");
+    diag_gutter(gutter, 0);
+    io::eprintf(" ");
+    diag_repeat(' ', start);
+    io::eprintf("%s", style);
+    diag_repeat(span->primary ? '^' : '-', width);
+    if (span->label && *span->label) io::eprintf(" %s", span->label);
+    io::eprintf("%s\n", diag_style("\x1b[0m"));
+}
+
+// Locates the last significant token that ends before (line, column).
+static int diag_previous_token_end(const char *source, size_t line, size_t column,
+                                   size_t *end_line, size_t *end_column) {
+    SyntaxLexer lexer;
+    SyntaxToken token;
+    int found = 0;
+    syntax_lexer_init(&lexer, source);
+    while (1) {
+        syntax_lexer_next(&lexer, &token);
+        if (syntax_token_is_end(&token)) break;
+        if (token.line > line || (token.line == line && token.column >= column)) break;
+        if (token.kind == 1 || syntax_token_is_comment(&token) || token.directive_id) continue;
+        if (lexer.line != token.line) continue;
+        *end_line = token.line;
+        *end_column = token.column + token.length;
+        found = 1;
+    }
+    return found;
+}
+
+static int diag_is_terminator(const char *text, size_t length) {
+    if (length != 1) return 0;
+    return text[0] == ';' || text[0] == ')' || text[0] == ']' || text[0] == '}' || text[0] == ',';
+}
+
+// Error text protocol (translator and checker -> renderer). Records are
+// separated by \x1e; each is "[line:col: ]message" followed by
+// \x1f-separated segments:
+//   "note: ..." / "help: ..."        printed as "= note: ..." lines
+//   "@len N"                         byte length of the primary span
+//   "@label TEXT"                    label under the primary span
+//   "@span L:C:N\x1dTEXT"            labelled secondary span in the same file
+//   "@at L:C:N\x1dFILE\x1dTEXT"      a "note:" with its own snippet (empty FILE: same file)
+//   "@file PATH"                     the primary location is in PATH, not the module being compiled
+
+#define DIAG_MAX_SPANS 8
+#define DIAG_MAX_ATS 4
+
+struct DiagAt {
+    size_t line;
+    size_t column;
+    size_t length;
+    char *file;
+    char *text;
+};
+
+struct DiagMeta {
+    size_t length;
+    char *label;
+    DiagSpan spans[DIAG_MAX_SPANS];
+    char *span_text[DIAG_MAX_SPANS];
+    size_t num_spans;
+    DiagAt ats[DIAG_MAX_ATS];
+    size_t num_ats;
+    int has_notes;
+    char *file;
+};
+
+static int diag_parse_number(const char **cursor, size_t *value) {
+    const char *p = *cursor;
+    size_t result = 0;
+    if (*p < '0' || *p > '9') return 0;
+    while (*p >= '0' && *p <= '9') result = result * 10 + (size_t)(*p++ - '0');
+    *cursor = p;
+    *value = result;
+    return 1;
+}
+
+static int diag_parse_lcn(const char **cursor, size_t *line, size_t *column, size_t *length) {
+    const char *p = *cursor;
+    if (!diag_parse_number(&p, line) || *p != ':') return 0;
+    p++;
+    if (!diag_parse_number(&p, column) || *p != ':') return 0;
+    p++;
+    if (!diag_parse_number(&p, length)) return 0;
+    *cursor = p;
+    return 1;
+}
+
+static void diag_meta_segment(DiagMeta *m, const char *seg) {
+    size_t l = 0, c = 0, n = 0;
+    if (string::ncmp(seg, "@len ", 5) == 0) {
+        const char *q = seg + 5;
+        diag_parse_number(&q, &m->length);
+    } else if (string::ncmp(seg, "@file ", 6) == 0) {
+        if (m->file) z::free(m->file);
+        m->file = string::dup(seg + 6);
+    } else if (string::ncmp(seg, "@label ", 7) == 0) {
+        if (m->label) z::free(m->label);
+        m->label = string::dup(seg + 7);
+    } else if (string::ncmp(seg, "@span ", 6) == 0 && m->num_spans < DIAG_MAX_SPANS) {
+        const char *q = seg + 6;
+        if (diag_parse_lcn(&q, &l, &c, &n) && *q == '\x1d') {
+            char *text = string::dup(q + 1);
+            DiagSpan *span = &m->spans[m->num_spans];
+            span->line = l;
+            span->column = c;
+            span->length = n;
+            span->label = text;
+            span->primary = 0;
+            m->span_text[m->num_spans++] = text;
+        }
+    } else if (string::ncmp(seg, "@at ", 4) == 0 && m->num_ats < DIAG_MAX_ATS) {
+        const char *q = seg + 4;
+        if (diag_parse_lcn(&q, &l, &c, &n) && *q == '\x1d') {
+            q++;
+            const char *sep = string::chr(q, '\x1d');
+            if (sep) {
+                DiagAt *at = &m->ats[m->num_ats++];
+                at->line = l;
+                at->column = c;
+                at->length = n;
+                at->file = string::ndup(q, (size_t)(sep - q));
+                at->text = string::dup(sep + 1);
+            }
+        }
+    }
+}
+
+static void diag_meta_parse(const char *notes, DiagMeta *m) {
+    c::memset(m, 0, sizeof(DiagMeta));
+    const char *p = notes;
+    while (p && *p == '\x1f') {
+        p++;
+        const char *end = string::chr(p, '\x1f');
+        size_t length = end ? (size_t)(end - p) : string::len(p);
+        if (p[0] == '@') {
+            char *seg = string::ndup(p, length);
+            if (seg) diag_meta_segment(m, seg);
+            if (seg) z::free(seg);
+        } else {
+            m->has_notes = 1;
+        }
+        p = end;
+    }
+}
+
+static void diag_meta_free(DiagMeta *m) {
+    if (m->label) z::free(m->label);
+    if (m->file) z::free(m->file);
+    for (size_t i = 0; i < m->num_spans; i++) z::free(m->span_text[i]);
+    for (size_t i = 0; i < m->num_ats; i++) {
+        z::free(m->ats[i].file);
+        z::free(m->ats[i].text);
+    }
+}
+
+// Prints "= note: ..." lines from a \x1f-separated list (skipping "@" segments).
+static void diag_print_notes(const char *notes, size_t gutter) {
+    const char *blue = diag_style("\x1b[1;34m");
+    const char *bold = diag_style("\x1b[1m");
+    const char *reset = diag_style("\x1b[0m");
+    while (notes && *notes == '\x1f') {
+        notes++;
+        const char *end = string::chr(notes, '\x1f');
+        size_t length = end ? (size_t)(end - notes) : string::len(notes);
+        if (notes[0] != '@') {
+            const char *colon = string::chr(notes, ':');
+            size_t label = colon && (size_t)(colon - notes) < length ? (size_t)(colon - notes) : 0;
+            io::eprintf("%*s%s=%s %s%.*s%s%.*s\n", (int)gutter + 1, "", blue, reset, bold, (int)label, notes, reset,
+                        (int)(length - label), notes + label);
+        }
+        notes = end;
+    }
+}
+
+static char *diag_read_file(const char *path) {
+    void *f = (void *)c::fopen(path, "rb");
+    if (!f) return null;
+    size_t cap = 4096, len = 0;
+    char *data = (char *)z::malloc(cap);
+    while (data) {
+        if (len + 1 >= cap) {
+            cap *= 2;
+            char *grown = (char *)z::realloc(data, cap);
+            if (!grown) { z::free(data); data = null; break; }
+            data = grown;
+        }
+        size_t got = c::fread(data + len, 1, cap - len - 1, (c::FILE *)f);
+        len += got;
+        if (got == 0) break;
+    }
+    c::fclose((c::FILE *)f);
+    if (data) data[len] = '\0';
+    return data;
+}
+
+static size_t diag_clip_length(const DiagLine *line, size_t column, size_t length) {
+    if (!length) return diag_token_length(line, column);
+    if (column < 1 || column > line->length) return 1;
+    if (column - 1 + length > line->length) length = line->length - (column - 1);
+    return length ? length : 1;
+}
+
+// Prints spans[first..first+count) that share one source line, rustc style:
+// all markers on one row, the last label beside them, earlier labels below
+// hanging from "|" connectors. Overlapping spans get a row each.
+static void diag_print_line_markers(const DiagLine *line, size_t gutter, DiagSpan *spans, size_t count,
+                                    const char *severity) {
+    const char *reset = diag_style("\x1b[0m");
+    int overlap = 0;
+    for (size_t i = 1; i < count; i++) {
+        if (spans[i].column < spans[i - 1].column + spans[i - 1].length) overlap = 1;
+    }
+    if (count == 1 || overlap) {
+        for (size_t i = 0; i < count; i++) diag_print_marker(line, gutter, &spans[i], severity);
+        return;
+    }
+    size_t starts[DIAG_MAX_SPANS + 2];
+    size_t ends[DIAG_MAX_SPANS + 2];
+    for (size_t i = 0; i < count; i++) {
+        starts[i] = diag_width(line, spans[i].column - 1);
+        ends[i] = diag_width(line, spans[i].column - 1 + spans[i].length);
+        if (ends[i] <= starts[i]) ends[i] = starts[i] + 1;
+    }
+    diag_gutter(gutter, 0);
+    io::eprintf(" ");
+    size_t at = 0;
+    for (size_t i = 0; i < count; i++) {
+        const char *style = spans[i].primary ? diag_severity_style(severity) : diag_style("\x1b[1;34m");
+        diag_repeat(' ', starts[i] - at);
+        io::eprintf("%s", style);
+        diag_repeat(spans[i].primary ? '^' : '-', ends[i] - starts[i]);
+        if (i == count - 1 && spans[i].label && *spans[i].label) io::eprintf(" %s", spans[i].label);
+        io::eprintf("%s", reset);
+        at = ends[i];
+    }
+    io::eprintf("\n");
+    // Labels of the earlier spans, right to left.
+    size_t last_labelled = 0;
+    int any = 0;
+    for (size_t i = 0; i + 1 < count; i++) {
+        if (spans[i].label && *spans[i].label) {
+            last_labelled = i;
+            any = 1;
+        }
+    }
+    if (!any) return;
+    for (size_t row = 0; row <= last_labelled + 1; row++) {
+        // row 0: connectors only; row r > 0: label of span (last_labelled + 1 - r)
+        size_t target = row ? last_labelled + 1 - row : count;
+        size_t limit = row ? target : last_labelled + 1;
+        if (row && !(spans[target].label && *spans[target].label)) continue;
+        diag_gutter(gutter, 0);
+        io::eprintf(" ");
+        at = 0;
+        for (size_t i = 0; i < limit; i++) {
+            if (!(spans[i].label && *spans[i].label)) continue;
+            const char *style = spans[i].primary ? diag_severity_style(severity) : diag_style("\x1b[1;34m");
+            diag_repeat(' ', starts[i] - at);
+            io::eprintf("%s|%s", style, reset);
+            at = starts[i] + 1;
+        }
+        if (row) {
+            const char *style = spans[target].primary ? diag_severity_style(severity) : diag_style("\x1b[1;34m");
+            diag_repeat(' ', starts[target] - at);
+            io::eprintf("%s%s%s", style, spans[target].label, reset);
+        }
+        io::eprintf("\n");
+    }
+}
+
+// Prints the source lines of `spans` (sorted by position) with their markers.
+static void diag_print_spans(const char *source, DiagSpan *spans, size_t num_spans, size_t gutter,
+                             const char *severity) {
+    const char *blue = diag_style("\x1b[1;34m");
+    const char *reset = diag_style("\x1b[0m");
+    size_t previous = 0;
+    size_t i = 0;
+    while (i < num_spans) {
+        DiagSpan *span = &spans[i];
+        size_t same = 1;
+        while (i + same < num_spans && spans[i + same].line == span->line) same++;
+        DiagLine text;
+        if (!diag_find_line(source, span->line, &text)) {
+            i += same;
+            continue;
+        }
+        if (previous && span->line == previous + 2) {
+            DiagLine between;
+            if (diag_find_line(source, previous + 1, &between)) diag_print_source_line(&between, gutter, previous + 1);
+        } else if (previous && span->line > previous + 2) {
+            io::eprintf("%s...%s\n", blue, reset);
+        }
+        diag_print_source_line(&text, gutter, span->line);
+        diag_print_line_markers(&text, gutter, span, same, severity);
+        previous = span->line;
+        i += same;
+    }
+}
+
+static void diag_sort_spans(DiagSpan *spans, size_t n) {
+    for (size_t i = 1; i < n; i++) {
+        DiagSpan key = spans[i];
+        size_t j = i;
+        while (j > 0 && (spans[j - 1].line > key.line ||
+                         (spans[j - 1].line == key.line && spans[j - 1].column > key.column))) {
+            spans[j] = spans[j - 1];
+            j--;
+        }
+        spans[j] = key;
+    }
+}
+
+static void diag_print_at(const DiagAt *at, const char *path, const char *source) {
+    const char *green = diag_severity_style("note");
+    const char *blue = diag_style("\x1b[1;34m");
+    const char *bold = diag_style("\x1b[1m");
+    const char *reset = diag_style("\x1b[0m");
+    const char *file = at->file[0] ? at->file : path;
+    char *owned = null;
+    const char *src = source;
+    if (at->file[0] && (!path || string::cmp(at->file, path) != 0)) {
+        owned = diag_read_file(at->file);
+        src = owned;
+    }
+    io::eprintf("%snote%s: %s%s%s\n", green, reset, bold, at->text, reset);
+    if (!file) file = "<source>";
+    DiagLine text;
+    if (src && diag_find_line(src, at->line, &text)) {
+        size_t column = at->column;
+        if (column < 1 || column > text.length + 1) column = text.length + 1;
+        DiagSpan span;
+        span.line = at->line;
+        span.column = column;
+        span.length = diag_clip_length(&text, column, at->length);
+        span.label = "";
+        span.primary = 1;
+        size_t gutter = diag_digits(at->line);
+        io::eprintf("%*s%s-->%s %s:%zu:%zu\n", (int)gutter, "", blue, reset, file, at->line, column);
+        diag_gutter(gutter, 0);
+        io::eprintf("\n");
+        diag_print_spans(src, &span, 1, gutter, "note");
+    } else {
+        io::eprintf("%s-->%s %s:%zu:%zu\n", blue, reset, file, at->line, at->column);
+    }
+    if (owned) z::free(owned);
+}
+
+void diag_emit(const char *severity, const char *path, const char *source,
+               size_t line, size_t column, const char *message) {
+    const char *bold = diag_style("\x1b[1m");
+    const char *blue = diag_style("\x1b[1;34m");
+    const char *reset = diag_style("\x1b[0m");
+    if (!severity) severity = "error";
+    if (!message) message = "unknown error";
+    c::fflush(c::stdout);
+    // Trailing "note: ..." / "help: ..." lines and "@" metadata are attached with \x1f.
+    const char *notes = string::chr(message, '\x1f');
+    char *head = null;
+    if (notes) {
+        head = string::ndup(message, (size_t)(notes - message));
+        if (head) message = head;
+    }
+    DiagMeta meta;
+    diag_meta_parse(notes, &meta);
+    char *other = null;
+    if (meta.file && (!path || string::cmp(meta.file, path) != 0)) {
+        other = diag_read_file(meta.file);
+        path = meta.file;
+        source = other;
+    }
+
+    DiagLine primary_line;
+    int has_source = source && line && diag_find_line(source, line, &primary_line);
+    if (source && line && !has_source) {
+        // Errors at end of file can point one line past the last one.
+        line = diag_count_lines(source);
+        has_source = diag_find_line(source, line, &primary_line);
+        if (has_source) column = primary_line.length + 1;
+    }
+    if (has_source && (column < 1 || column > primary_line.length + 1)) column = primary_line.length + 1;
+
+    DiagSpan spans[DIAG_MAX_SPANS + 2];
+    size_t num_spans = 0;
+    char label[160];
+    label[0] = '\0';
+    const char *found = string::find(message, ", found ");
+    if (found && string::ncmp(message, "expected ", 9) == 0) {
+        size_t length = (size_t)(found - message);
+        if (length >= sizeof(label)) length = sizeof(label) - 1;
+        string::mem_copy(label, message, length);
+        label[length] = '\0';
+    }
+
+    char help[64];
+    if (has_source) {
+        DiagSpan span;
+        span.line = line;
+        span.column = column;
+        span.length = diag_clip_length(&primary_line, column, meta.length);
+        span.label = meta.label ? meta.label : label;
+        span.primary = 1;
+        spans[num_spans++] = span;
+
+        // "expected `;`" after a line break reads best pointing just past the previous token.
+        const char *quote = label[0] && !meta.label ? string::chr(label, '`') : null;
+        const char *close = quote ? string::chr(quote + 1, '`') : null;
+        size_t prev_line = 0, prev_column = 0;
+        if (close && close[1] == '\0' && diag_is_terminator(quote + 1, (size_t)(close - quote - 1)) &&
+            diag_previous_token_end(source, line, column, &prev_line, &prev_column) && prev_line < line) {
+            io::format(help, sizeof(help), "help: add `%c` here", quote[1]);
+            spans[0].primary = 0;
+            spans[0].label = "unexpected token";
+            DiagSpan insert;
+            insert.line = prev_line;
+            insert.column = prev_column;
+            insert.length = 1;
+            insert.label = help;
+            insert.primary = 1;
+            spans[1] = spans[0];
+            spans[0] = insert;
+            num_spans = string::find(message, ", found end of file") ? 1 : 2;
+            line = prev_line;
+            column = prev_column;
+        }
+        for (size_t i = 0; i < meta.num_spans; i++) {
+            DiagLine text;
+            DiagSpan s = meta.spans[i];
+            if (!diag_find_line(source, s.line, &text)) continue;
+            if (s.column < 1 || s.column > text.length + 1) s.column = text.length + 1;
+            s.length = diag_clip_length(&text, s.column, s.length);
+            spans[num_spans++] = s;
+        }
+        diag_sort_spans(spans, num_spans);
+    }
+
+    io::eprintf("%s%s%s: %s%s%s\n", diag_severity_style(severity), severity, reset, bold, message, reset);
+    size_t max_line = 0;
+    for (size_t i = 0; i < num_spans; i++) if (spans[i].line > max_line) max_line = spans[i].line;
+    size_t gutter = has_source ? diag_digits(max_line) : 0;
+    if (!path) path = "<source>";
+    if (has_source) {
+        io::eprintf("%*s%s-->%s %s:%zu:%zu\n", (int)gutter, "", blue, reset, path, line, column);
+        diag_gutter(gutter, 0);
+        io::eprintf("\n");
+        diag_print_spans(source, spans, num_spans, gutter, severity);
+        if (meta.has_notes || meta.num_ats) {
+            diag_gutter(gutter, 0);
+            io::eprintf("\n");
+        }
+    } else {
+        if (line) io::eprintf("%s-->%s %s:%zu:%zu\n", blue, reset, path, line, column);
+        else io::eprintf("%s-->%s %s\n", blue, reset, path);
+    }
+    diag_print_notes(notes, gutter);
+    for (size_t i = 0; i < meta.num_ats; i++) diag_print_at(&meta.ats[i], path, source);
+    io::eprintf("\n");
+    diag_meta_free(&meta);
+    if (other) z::free(other);
+    if (head) z::free(head);
+}
+
+// Renders one translator error record "[path:]line:column: message".
+static void diag_report_one(const char *severity, const char *path, const char *source, const char *text) {
+    const char *p = text;
+    size_t path_len = path ? string::len(path) : 0;
+    if (path_len && string::strncmp(p, path, path_len) == 0 && p[path_len] == ':') p += path_len + 1;
+    size_t line = 0, column = 0;
+    const char *location = p;
+    if (diag_parse_number(&location, &line) && *location == ':' &&
+        (location++, diag_parse_number(&location, &column)) && *location == ':') {
+        location++;
+        while (*location == ' ') location++;
+        // Messages relayed from the C preprocessor are already formatted.
+        if (string::chr(location, '\n') || string::ncmp(location, "error:", 6) == 0 ||
+            string::ncmp(location, "fatal error:", 12) == 0 || string::ncmp(location, "warning:", 8) == 0) {
+            io::eprintf("%s", text);
+            if (text[string::len(text) - 1] != '\n') io::eprintf("\n");
+            return;
+        }
+        diag_emit(severity, path, source, line, column, location);
+        return;
+    }
+    if (string::chr(text, '\n')) {
+        io::eprintf("%s", text);
+        if (text[string::len(text) - 1] != '\n') io::eprintf("\n");
+        return;
+    }
+    diag_emit(severity, path, null, 0, 0, text);
+}
+
+static int diag_report_records(const char *severity, const char *path, const char *source, const char *text) {
+    int count = 0;
+    const char *p = text;
+    while (p) {
+        const char *end = string::chr(p, '\x1e');
+        if (!end) {
+            diag_report_one(severity, path, source, p);
+            return count + 1;
+        }
+        char *record = string::ndup(p, (size_t)(end - p));
+        if (record) {
+            diag_report_one(severity, path, source, record);
+            z::free(record);
+            count++;
+        }
+        p = end + 1;
+    }
+    return count;
+}
+
+// Renders translator error text (one or more \x1e-separated records).
+// Returns the number of errors reported.
+int diag_report(const char *path, const char *source, const char *text) {
+    if (!text || !*text) text = "translation produced no output";
+    return diag_report_records("error", path, source, text);
+}
+
+// Renders checker warnings (same record format as diag_report).
+int diag_report_warnings(const char *path, const char *source, const char *text) {
+    if (!text || !*text) return 0;
+    return diag_report_records("warning", path, source, text);
+}
+
+// One record of translator error text as plain text: "@" metadata dropped,
+// notes on their own lines. `*span_length` (optional) receives "@len".
+char *diag_plain_record(const char *record, size_t length, size_t *span_length) {
+    char *copy = string::ndup(record, length);
+    if (!copy) return null;
+    if (span_length) *span_length = 0;
+    char *out = copy;
+    char *w = copy;
+    const char *p = copy;
+    while (*p) {
+        if (*p == '\x1f') {
+            const char *end = string::chr(p + 1, '\x1f');
+            size_t n = end ? (size_t)(end - p - 1) : string::len(p + 1);
+            if (p[1] == '@') {
+                if (span_length && string::ncmp(p + 1, "@len ", 5) == 0) {
+                    const char *q = p + 6;
+                    diag_parse_number(&q, span_length);
+                }
+                p += n + 1;
+                continue;
+            }
+            *w++ = '\n';
+            p++;
+            continue;
+        }
+        *w++ = *p++;
+    }
+    *w = '\0';
+    return out;
+}
+
+// A one-line "severity: message" without a source location.
+void diag_simple(const char *severity, const char *message) {
+    c::fflush(c::stdout);
+    io::eprintf("%s%s%s: %s%s%s\n", diag_severity_style(severity), severity, diag_style("\x1b[0m"),
+                diag_style("\x1b[1m"), message ? message : "unknown", diag_style("\x1b[0m"));
+}

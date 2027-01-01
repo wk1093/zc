@@ -1,0 +1,11 @@
+import table;
+import z::io;
+
+int c::main() {
+    int sum = 0;
+    for (int x in table::squares) sum += x;
+    table::squares[1] = 100;
+    io::println("{} {} {}", sum, table::squares[1], sizeof(table::squares));
+    io::println("{} {}", table::names[1], table::grid[1][2]);
+    return 0;
+}

@@ -1,0 +1,14 @@
+import z::io;
+import bindings;
+cdep "mathx.h";
+
+int c::main() {
+    c::mx_vec a = {1, 2};
+    c::mx_vec b = {3, 4};
+    c::mx_vec r = c::mx_add(a, b);
+    io::printf("%d %d %d %d\n", c::mx_lookup(5), r.x, r.y, c::mx_sum(3, 1, 2, 3));
+    io::printf("%d\n", c::mx_table[2]);
+    bool invert = true;
+    io::printf("%d %d\n", bindings::mx_bool(true, &invert), bindings::mx_bool(false, &invert));
+    return 0;
+}

@@ -1,0 +1,16 @@
+// @exit: 134
+#include <stdio.h>
+
+typedef int (*IntFn)(int);
+
+static int call(IntFn f, int x) {
+    return f(x);
+}
+
+int c::main() {
+    int k = 3;
+    fn<int(int)> f = fn[k](int a) { return a * k; };
+    printf("%d\n", f(2));
+    fflush(stdout);
+    return call(f, 2);   // captures: aborts at the conversion
+}

@@ -1,0 +1,11 @@
+error: mismatched types
+error: slicing a pointer needs an upper bound
+error: mismatched types
+error: cannot slice a value of type `int`
+error: slice start 3 is greater than its end 1
+error: slice end 9 is out of bounds for `int [4]`
+error: slice start has type `double`, not an integer
+error: cannot make a slice of `void`
+error: mismatched types
+error: mismatched types
+error: could not compile `t` due to 10 previous errors

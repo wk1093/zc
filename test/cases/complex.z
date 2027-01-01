@@ -1,0 +1,44 @@
+// @libs: -lm
+import z::io;
+import z::complex;
+cdep "math.h";
+
+void show(const char *name, complex::complex z) { io::printf("%s = %.4f %+.4fi\n", name, z.re, z.im); }
+
+int c::main() {
+    complex::complex a = complex::cx(1.0, 2.0);
+    complex::complex b = complex::cx(3.0, -1.0);
+    show("a+b", a + b);
+    show("a-b", a - b);
+    show("a*b", a * b);
+    show("a/b", a / b);
+    show("-a", -a);
+    show("2*a", 2.0 * a);
+    show("a/2", a / 2.0);
+    show("1/a", 1.0 / a);
+    io::printf("%d %d\n", a == complex::cx(1.0, 2.0), a != b);
+    complex::complex c = a;
+    c *= b;
+    c += 1.0;
+    show("c", c);
+    io::printf("abs %.4f arg %.4f norm %.4f\n", complex::abs(b), complex::arg(a), complex::norm(a));
+    show("conj", complex::conj(a));
+    show("exp(i*pi)", complex::exp(complex::cx(0.0, M_PI)));
+    show("log(-1)", complex::log(complex::cx(-1.0, 0.0)));
+    show("sqrt(-4)", complex::sqrt(complex::cx(-4.0, 0.0)));
+    show("sqrt(3+4i)", complex::sqrt(complex::cx(3.0, 4.0)));
+    show("i^i", complex::pow(complex::cx(0.0, 1.0), complex::cx(0.0, 1.0)));
+    show("a^2", complex::pow(a, 2.0));
+    show("sin(a)", complex::sin(a));
+    show("asin(sin(a))", complex::asin(complex::sin(complex::cx(0.5, 0.25))));
+    show("atan(tan)", complex::atan(complex::tan(complex::cx(0.5, 0.25))));
+    show("acosh(cosh)", complex::acosh(complex::cosh(complex::cx(0.5, 0.25))));
+    show("polar", complex::polar(2.0, M_PI / 2.0));
+
+    complex::complexf f = complex::cxf(1.0f, 1.0f);
+    f = f * f + 0.5f;
+    io::printf("f = %.3f %+.3fi abs %.3f\n", f.re, f.im, complex::abs(f));
+    complex::complex d = complex::to_double(f);
+    show("d", d);
+    return 0;
+}

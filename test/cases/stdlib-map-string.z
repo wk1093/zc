@@ -1,0 +1,28 @@
+// @backends: llvm c native
+import z::map;
+import z::string;
+import z::io;
+import z::reflect;
+cdep "stdio.h";
+struct P { int x; int y; };
+int c::main() {
+    map::Map<int, char *> m = {};
+    for (int i = 0; i < 100; i++) m.set(i, i % 2 ? "odd" : "even");
+    m.remove(4);
+    c::printf("%zu %s %s %d\n", m.size(), *m.get(7), m.get_or(4, "none"), m.has(4));
+    map::StrMap<int> wc = {};
+    const char *words[] = {"a", "b", "a", "c", "a", "b"};
+    for (int i = 0; i < 6; i++) (*wc.entry(words[i]))++;
+    c::printf("a=%d b=%d c=%d n=%zu\n", wc.get_or("a", 0), wc.get_or("b", 0), wc.get_or("c", 0), wc.size());
+    map::Map<P, double> pm = {};
+    P p = {1, 2};
+    pm.set(p, 2.5);
+    c::printf("%f\n", pm.get_or(p, 0));
+    size_t it = 0; const char *k; int v; int total = 0;
+    while (wc.next(&it, &k, &v)) total += v;
+    string::String s = string::format("{} words, {:>5}|{:<5}|{:^7}|{:08.3}|{:#x}|{:b}", total, "r", "l", "mid", 3.14159, 255, 5);
+    s.push("!");
+    io::println("{}", s.cstr());
+    m.free(); wc.free(); pm.free(); s.free();
+    return 0;
+}

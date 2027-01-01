@@ -1,0 +1,44 @@
+ns ::;
+cdep "stdarg.h";
+cdep "stdio.h";
+cdep "abi.h";
+
+#define S1 c::S1
+#define S3 c::S3
+#define S8 c::S8
+#define S12 c::S12
+#define S16 c::S16
+#define S24 c::S24
+#define F2 c::F2
+#define F3 c::F3
+#define D4 c::D4
+#define D5 c::D5
+#define FI c::FI
+#define DI c::DI
+#define ID c::ID
+#define C3 c::C3
+#define FA3 c::FA3
+#define LD1 c::LD1
+#define BF c::BF
+#define va_list c::va_list
+#define va_start c::va_start
+#define va_arg c::va_arg
+#define va_end c::va_end
+
+void c::z_report(const char *what, int line) {
+    c::printf("  check failed (line %d): %s\n", line, what);
+}
+
+#define REPORT(what, line) c::z_report(what, line)
+#define IMPL(n) c::z_##n
+@IMPL@
+#undef IMPL
+#define CALL(n) c::c_##n
+@CHECKS@
+
+int c::main() {
+    int z_to_c = run_checks();
+    int c_to_z = c::c_call_z();
+    c::printf("z->c failures: %d, c->z failures: %d\n", z_to_c, c_to_z);
+    return z_to_c + c_to_z != 0;
+}

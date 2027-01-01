@@ -1,0 +1,836 @@
+ns zc::zir_abi;
+
+// Target C calling conventions, shared by every backend that emits calls
+// (the LLVM and native backends; the C backend leaves this to the C compiler).
+//
+// ZIR signatures carry C level parameter and return types; this module
+// decides how each one travels, exactly like clang: directly in a register,
+// coerced into one or two register-sized pieces, or through memory. Pieces
+// are described with ZIR scalar types (plus an array/vector shape) so each
+// backend can map them to its own registers or IR types. Supported: x86-64
+// System V, Win64 (MSVC and MinGW), AArch64 AAPCS64 (Linux/ELF), Apple arm64,
+// RISC-V LP64D, and the 32-bit i386 System V, ARM AAPCS(-VFP) and wasm32
+// conventions (LLVM backend only). docs/abi.md describes the rules.
+
+cdep "string.h";
+
+import z;
+import zc::zir as ::;
+
+using namespace z;
+using namespace zc;
+
+#Xdefine ABI_IGNORE 0
+#Xdefine ABI_DIRECT 1
+#Xdefine ABI_COERCE 2
+#Xdefine ABI_MEMORY 3    // args: byval on the stack; returns: sret
+#Xdefine ABI_INDIRECT 4  // args: pointer to a caller-owned copy (not byval)
+
+#Xdefine TGT_SYSV     0  // x86-64 System V
+#Xdefine TGT_AAPCS64  1  // AArch64 AAPCS64 (Linux, BSD, other ELF)
+#Xdefine TGT_DARWIN64 2  // Apple arm64
+#Xdefine TGT_WIN64    3  // x86-64 Windows (MSVC and MinGW)
+#Xdefine TGT_RISCV64  4  // RISC-V LP64D
+#Xdefine TGT_I386     5  // i386 System V (Linux, BSD)
+#Xdefine TGT_ARM32    6  // 32-bit ARM AAPCS; hard-float (AAPCS-VFP) for *hf triples
+#Xdefine TGT_WASM32   7  // WebAssembly C ABI (wasm32)
+
+#Xdefine OBJ_ELF 0
+#Xdefine OBJ_COFF 1
+#Xdefine OBJ_MACHO 2
+
+// Argument extension the callee may rely on.
+#Xdefine AX_NONE 0
+#Xdefine AX_SEXT 1
+#Xdefine AX_ZEXT 2
+
+// Shape of a coerced piece.
+#Xdefine PS_SCALAR 0
+#Xdefine PS_ARRAY  1     // piece_n elements, each in its own register (HFAs, [2 x i64])
+#Xdefine PS_VECTOR 2     // piece_n elements packed in one vector register (<2 x float>)
+
+#define CLASS_NONE 0
+#define CLASS_INT  1
+#define CLASS_SSE  2
+#define CLASS_MEM  3
+
+struct ZAbi {
+    int kind;
+    int pieces;
+    int piece_ty[2];          // ZIR scalar type (the element type for arrays and vectors)
+    int piece_n[2];
+    int piece_shape[2];       // PS_*
+    long long piece_off[2];
+    long long piece_size[2];  // bytes each piece covers (may exceed the value: padded coercions)
+    int ty;                   // DIRECT: the ZIR type
+    int v2i64;                // DIRECT: travels as <2 x i64> in a vector register (Win64 i128 returns)
+    int ext;                  // AX_*
+    long long stackalign;     // stack slot alignment of each piece (0: natural)
+    long long byval_align;    // MEMORY args: alignment of the stack copy (0: target default)
+    int sty;                  // scalars passed INDIRECT or returned in MEMORY: the value type, else -1
+    long long size;
+    long long align;
+};
+
+struct ZSigAbi {
+    int done;
+    ZAbi ret;
+    ZAbi *params;
+};
+
+struct AbiTarget {
+    ZMod *m;
+    int abi;                  // TGT_*
+    int int_ty[17];           // integer type of N bytes (cached)
+    int f32;
+    int f64;
+    int f80;
+    int hard_float;           // TGT_ARM32: AAPCS-VFP
+    int variadic;             // the signature being classified is variadic
+    ZSigAbi *sigabi;          // per signature, computed on demand
+};
+
+// ---- Targets ----
+
+// C calling convention for a target triple, or -1.
+int abi_target(const char *triple) {
+    int windows = c::strstr(triple, "windows") != null || c::strstr(triple, "mingw") != null ||
+                  c::strstr(triple, "cygwin") != null;
+    if (c::strncmp(triple, "x86_64", 6) == 0 || c::strncmp(triple, "amd64", 5) == 0) {
+        return windows ? TGT_WIN64 : TGT_SYSV;
+    }
+    if (c::strncmp(triple, "aarch64", 7) == 0 || c::strncmp(triple, "arm64", 5) == 0) {
+        if (c::strncmp(triple, "arm64_32", 8) == 0 || c::strncmp(triple, "aarch64_be", 10) == 0 || windows) return -1;
+        if (c::strstr(triple, "apple") || c::strstr(triple, "darwin") || c::strstr(triple, "macos") ||
+            c::strstr(triple, "ios")) {
+            return TGT_DARWIN64;
+        }
+        return TGT_AAPCS64;
+    }
+    if (c::strncmp(triple, "riscv64", 7) == 0) return TGT_RISCV64;
+    if (zir_triple_is_i386(triple)) return windows ? -1 : TGT_I386;
+    if ((c::strncmp(triple, "arm", 3) == 0 || c::strncmp(triple, "thumb", 5) == 0) &&
+        c::strncmp(triple, "armeb", 5) != 0 && c::strncmp(triple, "thumbeb", 7) != 0 &&
+        c::strstr(triple, "eb-") == null && !windows) {
+        return TGT_ARM32;
+    }
+    if (c::strncmp(triple, "wasm32", 6) == 0) return TGT_WASM32;
+    return -1;
+}
+
+// TGT_ARM32 variant: hard-float AAPCS-VFP (gnueabihf, musleabihf, ...).
+int abi_arm_hard_float(const char *triple) {
+    return c::strstr(triple, "hf") != null;
+}
+
+int abi_objfmt(const char *triple) {
+    if (c::strstr(triple, "windows") || c::strstr(triple, "mingw") || c::strstr(triple, "cygwin")) return OBJ_COFF;
+    if (c::strstr(triple, "apple") || c::strstr(triple, "darwin") || c::strstr(triple, "macos") ||
+        c::strstr(triple, "ios")) return OBJ_MACHO;
+    return OBJ_ELF;
+}
+
+// Whether the native backend (x64.z, a64.z) can compile for `triple`.
+int native_target_supported(const char *triple) {
+    int abi = abi_target(triple);
+    int fmt = abi_objfmt(triple);
+    if (abi == TGT_SYSV) return fmt != OBJ_COFF;
+    if (abi == TGT_WIN64) return fmt == OBJ_COFF;
+    if (abi == TGT_AAPCS64) return fmt == OBJ_ELF;
+    if (abi == TGT_DARWIN64) return fmt == OBJ_MACHO;
+    return 0;
+}
+
+void abi_init(AbiTarget *w, ZMod *m, int abi) {
+    c::memset(w, 0, sizeof(AbiTarget));
+    w->m = m;
+    w->abi = abi;
+    for (int i = 0; i <= 16; i++) w->int_ty[i] = -1;
+    w->f32 = zt_float(m, 32);
+    w->f64 = zt_float(m, 64);
+    w->f80 = zt_float(m, 80);
+    if (abi == TGT_ARM32) w->hard_float = abi_arm_hard_float(m->triple);
+    w->sigabi = (ZSigAbi *)zir_alloc(m, (size_t)(m->nsigs + 1) * sizeof(ZSigAbi));
+}
+
+static int int_bytes(AbiTarget *w, long long bytes) {
+    if (bytes < 1 || bytes > 16) return zt_int(w->m, (int)(bytes * 8));
+    if (w->int_ty[bytes] < 0) w->int_ty[bytes] = zt_int(w->m, (int)(bytes * 8));
+    return w->int_ty[bytes];
+}
+
+// ---- Shared helpers ----
+
+static int ext_attr(AbiTarget *w, int ext) {
+    switch (w->abi) {
+    case TGT_SYSV:
+    case TGT_DARWIN64:
+    case TGT_I386:
+    case TGT_ARM32:
+    case TGT_WASM32:
+        if (ext == ZE_SEXT) return AX_SEXT;
+        if (ext == ZE_ZEXT || ext == ZE_BOOL) return AX_ZEXT;
+        return AX_NONE;
+    case TGT_WIN64:
+        return ext == ZE_BOOL ? AX_ZEXT : AX_NONE;
+    case TGT_RISCV64:
+        // RV64 keeps 32-bit values sign extended, unsigned ones included.
+        if (ext == ZE_SEXT || ext == ZE_SEXT32 || ext == ZE_ZEXT32) return AX_SEXT;
+        if (ext == ZE_ZEXT || ext == ZE_BOOL) return AX_ZEXT;
+        return AX_NONE;
+    }
+    return AX_NONE;
+}
+
+static ZAbi abi_new(AbiTarget *w, int ty) {
+    ZAbi a;
+    c::memset(&a, 0, sizeof(ZAbi));
+    ZType *t = &w->m->types[ty];
+    a.size = t->size;
+    a.align = t->align < 1 ? 1 : t->align;
+    a.sty = -1;
+    a.ty = ty;
+    return a;
+}
+
+static void abi_direct(AbiTarget *w, ZAbi *a, int ty, int ext) {
+    a->kind = ABI_DIRECT;
+    a->ty = ty;
+    a->ext = ext_attr(w, ext);
+}
+
+static void abi_coerce1(ZAbi *a, int ty, int n, int shape, long long bytes) {
+    a->kind = ABI_COERCE;
+    a->pieces = 1;
+    a->piece_ty[0] = ty;
+    a->piece_n[0] = n;
+    a->piece_shape[0] = shape;
+    a->piece_off[0] = 0;
+    a->piece_size[0] = bytes;
+}
+
+// Bytes the coerced pieces read or write; more than `size` means padding.
+long long abi_extent(ZAbi *a) {
+    long long end = a->size;
+    for (int p = 0; p < a->pieces; p++) {
+        if (a->piece_off[p] + a->piece_size[p] > end) end = a->piece_off[p] + a->piece_size[p];
+    }
+    return end;
+}
+
+// Alignment of the piece at `off` inside a value aligned to `align`.
+long long abi_piece_align(long long align, long long off) {
+    long long a = align;
+    while (a > 1 && off % a != 0) a /= 2;
+    return a;
+}
+
+// Alignment of a byval argument's stack copy.
+long long abi_byval_align(ZAbi *a) {
+    if (a->byval_align) return a->byval_align;
+    return a->align < 8 ? 8 : a->align;
+}
+
+// A scalar that travels through memory (Win64 i128/x87 long double).
+static void abi_scalar_mem(ZAbi *a, int ty, int is_ret) {
+    a->kind = is_ret ? ABI_MEMORY : ABI_INDIRECT;
+    a->sty = ty;
+}
+
+static int is_float_bits(AbiTarget *w, int ty, int bits) {
+    ZType *t = &w->m->types[ty];
+    return t->kind == ZT_FLOAT && t->bits == bits;
+}
+
+// True if the piece goes in a floating-point/vector register on x86-64.
+int abi_piece_is_fp(AbiTarget *w, ZAbi *a, int p) {
+    if (a->piece_shape[p] == PS_VECTOR) return 1;
+    return w->m->types[a->piece_ty[p]].kind == ZT_FLOAT;
+}
+
+// -- x86-64 System V --
+
+static int merge_class(int a, int b) {
+    if (a == b) return a;
+    if (a == CLASS_NONE) return b;
+    if (b == CLASS_NONE) return a;
+    if (a == CLASS_MEM || b == CLASS_MEM) return CLASS_MEM;
+    if (a == CLASS_INT || b == CLASS_INT) return CLASS_INT;
+    return CLASS_SSE;
+}
+
+static void classify_into(AbiTarget *w, int ty, long long off, int *cls, int *dbl, int *mem) {
+    if (*mem) return;
+    ZType *t = &w->m->types[ty];
+    long long size = t->size;
+    if (size == 0) return;
+    if (t->kind == ZT_INT || t->kind == ZT_PTR) {
+        if (off % t->align != 0 || size > 8) {
+            if (size == 16 && off == 0) {
+                cls[0] = merge_class(cls[0], CLASS_INT);
+                cls[1] = merge_class(cls[1], CLASS_INT);
+                return;
+            }
+            *mem = 1;
+            return;
+        }
+        long long eb = off / 8;
+        if (eb > 1) { *mem = 1; return; }
+        cls[eb] = merge_class(cls[eb], CLASS_INT);
+        return;
+    }
+    if (t->kind == ZT_FLOAT) {
+        if (t->bits == 80 || off % t->align != 0) { *mem = 1; return; }
+        long long eb = off / 8;
+        if (eb > 1) { *mem = 1; return; }
+        cls[eb] = merge_class(cls[eb], CLASS_SSE);
+        if (t->bits == 64) dbl[eb] = 1;
+        return;
+    }
+    if (t->kind == ZT_ARRAY) {
+        int et = t->elem;
+        long long es = w->m->types[et].size;
+        if (es <= 0) return;
+        for (long long i = 0; i < t->count; i++) classify_into(w, et, off + i * es, cls, dbl, mem);
+        return;
+    }
+    if (t->kind == ZT_RECORD) {
+        for (int i = 0; i < t->nfields; i++) {
+            ZField f = w->m->types[ty].fields[i];
+            if (f.bit_width > 0) {
+                long long first = ((off + f.off) * 8 + f.bit_off) / 64;
+                long long last = ((off + f.off) * 8 + f.bit_off + f.bit_width - 1) / 64;
+                for (long long eb = first; eb <= last; eb++) {
+                    if (eb > 1) { *mem = 1; return; }
+                    cls[eb] = merge_class(cls[eb], CLASS_INT);
+                }
+                continue;
+            }
+            classify_into(w, f.ty, off + f.off, cls, dbl, mem);
+        }
+        return;
+    }
+    *mem = 1;
+}
+
+static ZAbi sysv_classify(AbiTarget *w, int ty, int ext) {
+    ZAbi a = abi_new(w, ty);
+    ZType *t = &w->m->types[ty];
+    if (t->kind == ZT_VOID) {
+        a.kind = ABI_IGNORE;
+        return a;
+    }
+    if (!zt_is_agg(w->m, ty)) {
+        abi_direct(w, &a, ty, ext);
+        return a;
+    }
+    if (a.size == 0) {
+        a.kind = ABI_IGNORE;
+        return a;
+    }
+    if (a.size > 16) {
+        a.kind = ABI_MEMORY;
+        return a;
+    }
+    int cls[2];
+    int dbl[2];
+    cls[0] = CLASS_NONE; cls[1] = CLASS_NONE;
+    dbl[0] = 0; dbl[1] = 0;
+    int mem = 0;
+    classify_into(w, ty, 0, cls, dbl, &mem);
+    if (mem) {
+        a.kind = ABI_MEMORY;
+        return a;
+    }
+    a.kind = ABI_COERCE;
+    long long count = (a.size + 7) / 8;
+    if (count == 2 && cls[1] == CLASS_NONE) count = 1;
+    a.pieces = (int)count;
+    for (long long eb = 0; eb < count; eb++) {
+        long long bytes = a.size - eb * 8;
+        if (bytes > 8) bytes = 8;
+        a.piece_off[eb] = eb * 8;
+        a.piece_n[eb] = 1;
+        a.piece_shape[eb] = PS_SCALAR;
+        if (cls[eb] == CLASS_SSE) {
+            if (dbl[eb]) { a.piece_ty[eb] = w->f64; bytes = 8; }
+            else if (bytes <= 4) { a.piece_ty[eb] = w->f32; bytes = 4; }
+            else {
+                a.piece_ty[eb] = w->f32;
+                a.piece_n[eb] = 2;
+                a.piece_shape[eb] = PS_VECTOR;
+                bytes = 8;
+            }
+        } else {
+            a.piece_ty[eb] = int_bytes(w, bytes);
+        }
+        a.piece_size[eb] = bytes;
+    }
+    return a;
+}
+
+// True if every scalar in the aggregate is an x87 long double at offset 0.
+static int x87_only(AbiTarget *w, int ty, long long off) {
+    ZType *t = &w->m->types[ty];
+    if (t->kind == ZT_FLOAT) return t->bits == 80 && off == 0;
+    if (t->kind == ZT_ARRAY) return t->count == 1 && x87_only(w, t->elem, off);
+    if (t->kind == ZT_RECORD) {
+        if (t->nfields == 0) return 0;
+        for (int i = 0; i < t->nfields; i++) {
+            ZField f = w->m->types[ty].fields[i];
+            if (f.bit_width > 0 || !x87_only(w, f.ty, off + f.off)) return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+// SysV returns an X87/X87UP-classified aggregate in st0 (as an argument it stays in memory).
+static ZAbi sysv_classify_ret(AbiTarget *w, int ty, int ext) {
+    ZAbi a = sysv_classify(w, ty, ext);
+    if (a.kind == ABI_MEMORY && a.size == 16 && x87_only(w, ty, 0)) {
+        abi_coerce1(&a, w->f80, 1, PS_SCALAR, 10);
+    }
+    return a;
+}
+
+static int sse_scalar(AbiTarget *w, int ty) {
+    return is_float_bits(w, ty, 32) || is_float_bits(w, ty, 64);
+}
+
+// Aggregates that do not fit the remaining registers go to memory as a whole.
+static void sysv_assign(AbiTarget *w, ZAbi *ret, ZAbi *args, int n) {
+    int gp = 6;
+    int sse = 8;
+    if (ret && ret->kind == ABI_MEMORY) gp--;
+    for (int i = 0; i < n; i++) {
+        ZAbi *a = &args[i];
+        if (a->kind == ABI_DIRECT) {
+            if (is_float_bits(w, a->ty, 80)) continue;
+            if (sse_scalar(w, a->ty)) { if (sse > 0) sse--; }
+            else if (w->m->types[a->ty].kind == ZT_INT && w->m->types[a->ty].bits == 128) { if (gp >= 2) gp -= 2; }
+            else if (gp > 0) gp--;
+        } else if (a->kind == ABI_COERCE) {
+            int need_gp = 0, need_sse = 0;
+            for (int p = 0; p < a->pieces; p++) {
+                if (abi_piece_is_fp(w, a, p)) need_sse++;
+                else need_gp++;
+            }
+            if (need_gp <= gp && need_sse <= sse) {
+                gp -= need_gp;
+                sse -= need_sse;
+            } else {
+                a->kind = ABI_MEMORY;
+            }
+        }
+    }
+}
+
+// -- AArch64 (AAPCS64 and Apple arm64) --
+
+static int hfa_scan(AbiTarget *w, int ty, int *base, long long *members) {
+    ZType *t = &w->m->types[ty];
+    if (t->kind == ZT_FLOAT) {
+        if (*base < 0) *base = ty;
+        else if (w->m->types[*base].bits != t->bits) return 0;
+        *members += 1;
+        return 1;
+    }
+    if (t->kind == ZT_ARRAY) {
+        if (t->count == 0) return 0;
+        long long m = 0;
+        if (!hfa_scan(w, t->elem, base, &m)) return 0;
+        *members += m * t->count;
+        return 1;
+    }
+    if (t->kind == ZT_RECORD) {
+        long long total = 0;
+        for (int i = 0; i < t->nfields; i++) {
+            ZField f = w->m->types[ty].fields[i];
+            if (f.bit_width > 0) return 0;
+            long long m = 0;
+            if (!hfa_scan(w, f.ty, base, &m)) return 0;
+            if (t->is_union) { if (m > total) total = m; }
+            else total += m;
+        }
+        if (*base < 0 || total == 0) return 0;
+        if (w->m->types[ty].size != total * w->m->types[*base].size) return 0;
+        *members += total;
+        return 1;
+    }
+    return 0;
+}
+
+// Homogeneous floating-point aggregate: 1-4 members of one float type.
+static int is_hfa(AbiTarget *w, int ty, int *base, long long *members) {
+    *base = -1;
+    *members = 0;
+    return hfa_scan(w, ty, base, members) && *members >= 1 && *members <= 4;
+}
+
+static ZAbi a64_classify(AbiTarget *w, int ty, int ext, int is_ret) {
+    ZAbi a = abi_new(w, ty);
+    ZType *t = &w->m->types[ty];
+    if (t->kind == ZT_VOID) {
+        a.kind = ABI_IGNORE;
+        return a;
+    }
+    if (!zt_is_agg(w->m, ty)) {
+        abi_direct(w, &a, ty, ext);
+        if (w->abi != TGT_DARWIN64) a.ext = AX_NONE;
+        return a;
+    }
+    if (a.size == 0) {
+        a.kind = ABI_IGNORE;
+        return a;
+    }
+    int base;
+    long long members;
+    if (is_hfa(w, ty, &base, &members)) {
+        abi_coerce1(&a, base, (int)members, PS_ARRAY, a.size);
+        if (!is_ret && w->abi == TGT_AAPCS64) a.stackalign = a.align >= 16 ? 16 : 8;
+        return a;
+    }
+    if (a.size <= 16) {
+        if (is_ret && a.size <= 8) {
+            abi_coerce1(&a, int_bytes(w, a.size), 1, PS_SCALAR, a.size);
+            return a;
+        }
+        long long unit = a.align >= 16 ? 16 : 8;
+        long long rounded = (a.size + unit - 1) / unit * unit;
+        if (rounded == unit) abi_coerce1(&a, int_bytes(w, unit), 1, PS_SCALAR, unit);
+        else abi_coerce1(&a, int_bytes(w, 8), 2, PS_ARRAY, 16);
+        return a;
+    }
+    a.kind = is_ret ? ABI_MEMORY : ABI_INDIRECT;
+    return a;
+}
+
+// -- Win64 --
+
+static ZAbi win64_classify(AbiTarget *w, int ty, int ext, int is_ret) {
+    ZAbi a = abi_new(w, ty);
+    ZType *t = &w->m->types[ty];
+    if (t->kind == ZT_VOID) {
+        a.kind = ABI_IGNORE;
+        return a;
+    }
+    if (!zt_is_agg(w->m, ty)) {
+        if (t->kind == ZT_FLOAT && t->bits == 80) {
+            abi_scalar_mem(&a, ty, is_ret);
+        } else if (t->kind == ZT_INT && t->bits == 128) {
+            if (is_ret) {
+                abi_direct(w, &a, ty, ZE_NONE);
+                a.v2i64 = 1;
+            } else {
+                abi_scalar_mem(&a, ty, 0);
+            }
+        } else {
+            abi_direct(w, &a, ty, ext);
+        }
+        return a;
+    }
+    // "Any argument that doesn't fit in 8 bytes, or is not 1, 2, 4, or 8 bytes, must be passed by reference."
+    if (a.size == 1 || a.size == 2 || a.size == 4 || a.size == 8) {
+        abi_coerce1(&a, int_bytes(w, a.size), 1, PS_SCALAR, a.size);
+        return a;
+    }
+    a.kind = is_ret ? ABI_MEMORY : ABI_INDIRECT;
+    return a;
+}
+
+// -- RISC-V LP64D --
+
+// Flattens a struct into at most two int/float leaves for the hardware
+// floating-point convention. Returns 0 when the struct does not qualify.
+static int rv_flatten(AbiTarget *w, int ty, long long off, int *n, int *leaf, long long *leaf_off) {
+    ZType *t = &w->m->types[ty];
+    if (t->kind == ZT_INT || t->kind == ZT_FLOAT) {
+        if (t->size > 8) return 0;
+        if (t->kind == ZT_INT && *n >= 1 && w->m->types[leaf[0]].kind == ZT_INT) return 0;
+        if (*n >= 2) return 0;
+        leaf[*n] = ty;
+        leaf_off[*n] = off;
+        *n += 1;
+        return 1;
+    }
+    if (t->kind == ZT_ARRAY) {
+        long long es = w->m->types[t->elem].size;
+        for (long long i = 0; i < t->count; i++) {
+            if (!rv_flatten(w, t->elem, off + i * es, n, leaf, leaf_off)) return 0;
+        }
+        return 1;
+    }
+    if (t->kind == ZT_RECORD) {
+        if (t->is_union) return 0;
+        for (int i = 0; i < t->nfields; i++) {
+            ZField f = w->m->types[ty].fields[i];
+            if (f.bit_width > 0 && w->m->types[f.ty].size > 8) return 0;
+            if (!rv_flatten(w, f.ty, off + f.off, n, leaf, leaf_off)) return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static ZAbi rv_classify(AbiTarget *w, int ty, int ext, int fixed, int *gprs, int *fprs, int is_ret) {
+    ZAbi a = abi_new(w, ty);
+    ZType *t = &w->m->types[ty];
+    int agg = zt_is_agg(w->m, ty);
+    if (t->kind == ZT_VOID || (agg && a.size == 0)) {
+        a.kind = ABI_IGNORE;
+        return a;
+    }
+    if (fixed && t->kind == ZT_FLOAT && t->size <= 8 && *fprs > 0) {
+        *fprs -= 1;
+        abi_direct(w, &a, ty, ZE_NONE);
+        return a;
+    }
+    if (fixed && agg && t->kind == ZT_RECORD) {
+        int leaf[2];
+        long long leaf_off[2];
+        int n = 0;
+        if (rv_flatten(w, ty, 0, &n, leaf, leaf_off) && n > 0 &&
+            !(n == 1 && w->m->types[leaf[0]].kind == ZT_INT)) {
+            int need_f = 0, need_g = 0;
+            for (int i = 0; i < n; i++) {
+                if (w->m->types[leaf[i]].kind == ZT_FLOAT) need_f++;
+                else need_g++;
+            }
+            if (need_f <= *fprs && need_g <= *gprs) {
+                *fprs -= need_f;
+                *gprs -= need_g;
+                a.kind = ABI_COERCE;
+                a.pieces = n;
+                for (int i = 0; i < n; i++) {
+                    a.piece_ty[i] = leaf[i];
+                    a.piece_n[i] = 1;
+                    a.piece_shape[i] = PS_SCALAR;
+                    a.piece_off[i] = leaf_off[i];
+                    a.piece_size[i] = w->m->types[leaf[i]].size;
+                }
+                return a;
+            }
+        }
+    }
+    int need = 1;
+    if (!fixed && a.align == 16) need = 2 + (*gprs % 2);
+    else if (a.size > 8 && a.size <= 16) need = 2;
+    if (need > *gprs) need = *gprs;
+    *gprs -= need;
+    if (!agg) {
+        abi_direct(w, &a, ty, t->kind == ZT_INT && t->size < 8 ? ext : ZE_NONE);
+        return a;
+    }
+    if (a.size <= 8) abi_coerce1(&a, int_bytes(w, a.size), 1, PS_SCALAR, a.size);
+    else if (a.size <= 16) {
+        if (a.align == 16) abi_coerce1(&a, int_bytes(w, 16), 1, PS_SCALAR, 16);
+        else abi_coerce1(&a, int_bytes(w, 8), 2, PS_ARRAY, 16);
+    } else {
+        a.kind = is_ret ? ABI_MEMORY : ABI_INDIRECT;
+    }
+    return a;
+}
+
+// -- i386 System V --
+
+// Aggregates go on the stack (byval, 4-byte aligned) and always return
+// through sret; scalars travel directly.
+static ZAbi i386_classify(AbiTarget *w, int ty, int ext, int is_ret) {
+    ZAbi a = abi_new(w, ty);
+    ZType *t = &w->m->types[ty];
+    if (t->kind == ZT_VOID) {
+        a.kind = ABI_IGNORE;
+        return a;
+    }
+    if (!zt_is_agg(w->m, ty)) {
+        abi_direct(w, &a, ty, ext);
+        return a;
+    }
+    if (is_ret) {
+        a.kind = ABI_MEMORY;
+        return a;
+    }
+    if (a.size == 0) {
+        a.kind = ABI_IGNORE;
+        return a;
+    }
+    a.kind = ABI_MEMORY;
+    a.byval_align = 4;
+    return a;
+}
+
+// -- 32-bit ARM AAPCS / AAPCS-VFP --
+
+static ZAbi arm_classify(AbiTarget *w, int ty, int ext, int is_ret) {
+    ZAbi a = abi_new(w, ty);
+    ZType *t = &w->m->types[ty];
+    if (t->kind == ZT_VOID) {
+        a.kind = ABI_IGNORE;
+        return a;
+    }
+    if (!zt_is_agg(w->m, ty)) {
+        abi_direct(w, &a, ty, ext);
+        return a;
+    }
+    if (a.size == 0) {
+        a.kind = ABI_IGNORE;
+        return a;
+    }
+    int base;
+    long long members;
+    if (w->hard_float && !w->variadic && is_hfa(w, ty, &base, &members)) {
+        abi_coerce1(&a, base, (int)members, PS_ARRAY, a.size);
+        return a;
+    }
+    if (is_ret) {
+        // AAPCS: in r0, as the smallest of i8/i16/i32 that holds it
+        if (a.size <= 4) abi_coerce1(&a, int_bytes(w, a.size <= 1 ? 1 : a.size <= 2 ? 2 : 4), 1, PS_SCALAR, a.size);
+        else a.kind = ABI_MEMORY;
+        return a;
+    }
+    long long abi_align = a.align < 4 ? 4 : (a.align > 8 ? 8 : a.align);
+    if (a.size > 64) {
+        a.kind = ABI_MEMORY;
+        a.byval_align = abi_align;
+        return a;
+    }
+    long long unit = a.align <= 4 ? 4 : 8;
+    long long n = (a.size + unit - 1) / unit;
+    abi_coerce1(&a, int_bytes(w, unit), (int)n, PS_ARRAY, n * unit);
+    return a;
+}
+
+// -- wasm32 --
+
+// The scalar a struct of exactly one scalar (possibly nested or in a
+// one-element array) reduces to, or -1.
+static int single_element(AbiTarget *w, int ty) {
+    ZType *t = &w->m->types[ty];
+    long long size = t->size;
+    while (1) {
+        t = &w->m->types[ty];
+        if (t->kind == ZT_ARRAY) {
+            if (t->count != 1) return -1;
+            ty = t->elem;
+            continue;
+        }
+        if (t->kind == ZT_RECORD) {
+            if (t->is_union) return -1;
+            int found = -1;
+            for (int i = 0; i < t->nfields; i++) {
+                ZField f = w->m->types[ty].fields[i];
+                if (w->m->types[f.ty].size == 0) continue;
+                if (found >= 0 || f.bit_width > 0) return -1;
+                found = f.ty;
+            }
+            if (found < 0) return -1;
+            ty = found;
+            continue;
+        }
+        break;
+    }
+    if (!zt_is_scalar(w->m, ty) || w->m->types[ty].size != size) return -1;
+    return ty;
+}
+
+static ZAbi wasm_classify(AbiTarget *w, int ty, int ext, int is_ret) {
+    ZAbi a = abi_new(w, ty);
+    ZType *t = &w->m->types[ty];
+    if (t->kind == ZT_VOID) {
+        a.kind = ABI_IGNORE;
+        return a;
+    }
+    if (!zt_is_agg(w->m, ty)) {
+        abi_direct(w, &a, ty, ext);
+        return a;
+    }
+    if (a.size == 0) {
+        a.kind = ABI_IGNORE;
+        return a;
+    }
+    int elem = single_element(w, ty);
+    if (elem >= 0) {
+        abi_coerce1(&a, elem, 1, PS_SCALAR, a.size);
+        return a;
+    }
+    a.kind = ABI_MEMORY;
+    a.byval_align = a.align;
+    return a;
+}
+
+// Whether a variadic argument of type `ty` is passed by reference on wasm32.
+int abi_wasm_vararg_indirect(AbiTarget *w, int ty) {
+    if (!zt_is_agg(w->m, ty) || w->m->types[ty].size == 0) return 0;
+    return single_element(w, ty) < 0;
+}
+
+// ---- Signatures ----
+
+// Classifies a whole call: `nfixed` of the `n` arguments are named parameters.
+void abi_signature(AbiTarget *w, int ret_ty, int ret_ext, const int *tys, const int *exts, int n, int nfixed,
+                   ZAbi *ret, ZAbi *args) {
+    if (w->abi == TGT_SYSV) {
+        *ret = sysv_classify_ret(w, ret_ty, ret_ext);
+        for (int i = 0; i < n; i++) args[i] = sysv_classify(w, tys[i], exts[i]);
+        sysv_assign(w, ret, args, n);
+    } else if (w->abi == TGT_AAPCS64 || w->abi == TGT_DARWIN64) {
+        *ret = a64_classify(w, ret_ty, ret_ext, 1);
+        for (int i = 0; i < n; i++) args[i] = a64_classify(w, tys[i], exts[i], 0);
+    } else if (w->abi == TGT_WIN64) {
+        *ret = win64_classify(w, ret_ty, ret_ext, 1);
+        for (int i = 0; i < n; i++) args[i] = win64_classify(w, tys[i], exts[i], 0);
+    } else if (w->abi == TGT_I386) {
+        *ret = i386_classify(w, ret_ty, ret_ext, 1);
+        for (int i = 0; i < n; i++) args[i] = i386_classify(w, tys[i], exts[i], 0);
+    } else if (w->abi == TGT_ARM32) {
+        *ret = arm_classify(w, ret_ty, ret_ext, 1);
+        for (int i = 0; i < n; i++) args[i] = arm_classify(w, tys[i], exts[i], 0);
+    } else if (w->abi == TGT_WASM32) {
+        *ret = wasm_classify(w, ret_ty, ret_ext, 1);
+        for (int i = 0; i < n; i++) args[i] = wasm_classify(w, tys[i], exts[i], 0);
+    } else {
+        int rg = 2, rf = 2;
+        *ret = rv_classify(w, ret_ty, ret_ext, 1, &rg, &rf, 1);
+        int gprs = ret->kind == ABI_MEMORY ? 7 : 8;
+        int fprs = 8;
+        for (int i = 0; i < n; i++) args[i] = rv_classify(w, tys[i], exts[i], i < nfixed, &gprs, &fprs, 0);
+    }
+}
+
+// Classifies the arguments of a call through signature `sig` with `n`
+// arguments of types `argty` (variadic ones included). `args` holds n entries.
+void abi_call(AbiTarget *w, int sig, const int *argty, int n, ZAbi *ret, ZAbi *args) {
+    ZSig *s = &w->m->sigs[sig];
+    int *tys = (int *)zir_alloc(w->m, (size_t)(n + 1) * sizeof(int));
+    int *exts = (int *)zir_alloc(w->m, (size_t)(n + 1) * sizeof(int));
+    for (int i = 0; i < n; i++) {
+        tys[i] = i < s->nparams ? s->params[i] : argty[i];
+        exts[i] = i < s->nparams ? s->exts[i] : ZE_NONE;
+    }
+    w->variadic = s->variadic;
+    abi_signature(w, s->ret, s->ret_ext, tys, exts, n, s->nparams, ret, args);
+}
+
+// ABI of a signature's fixed parameters (computed once per signature).
+ZSigAbi *abi_sig(AbiTarget *w, int sig) {
+    ZSigAbi *sa = &w->sigabi[sig];
+    if (sa->done) return sa;
+    ZSig *s = &w->m->sigs[sig];
+    sa->params = (ZAbi *)zir_alloc(w->m, (size_t)(s->nparams + 1) * sizeof(ZAbi));
+    w->variadic = s->variadic;
+    abi_signature(w, s->ret, s->ret_ext, s->params, s->exts, s->nparams, s->nparams, &sa->ret, sa->params);
+    sa->done = 1;
+    return sa;
+}
+
+// Number of machine-level parameters the first `n` arguments become (LLVM
+// parameters; PS_ARRAY pieces count once).
+int abi_count(ZAbi *ret, ZAbi *args, int n) {
+    int k = ret->kind == ABI_MEMORY ? 1 : 0;
+    for (int i = 0; i < n; i++) {
+        if (args[i].kind == ABI_COERCE) k += args[i].pieces;
+        else if (args[i].kind != ABI_IGNORE) k++;
+    }
+    return k;
+}

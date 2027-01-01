@@ -1,0 +1,7 @@
+ns ::;
+
+#if 1
+#error zc_preprocessor_error_fixture
+#endif
+
+int c::main() { return 0; }

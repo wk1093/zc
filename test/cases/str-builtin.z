@@ -1,0 +1,48 @@
+// @backends: llvm c native
+#include <stdio.h>
+
+static void show(str s) {
+    printf("[%.*s] %zu\n", (int)s.len, s.ptr, s.len);
+}
+
+str g_lit = "global";
+
+int c::main() {
+    str a = "hello, world";
+    show(a);
+    show("literal");
+    const char *cp = "from pointer";
+    show(cp);
+    char *np = null;
+    show(np);
+    char buf[16] = "abc";
+    show(buf);
+    show(g_lit);
+
+    printf("%d %d\n", a == "hello, world", a != "hello");
+    printf("%d %d\n", "x" == a, a.eq("hello, world"));
+    printf("%d %d %d\n", a.starts_with("hello"), a.ends_with("world"), a.contains(", "));
+    printf("%ld %ld %ld %ld\n", a.find("o"), a.rfind("o"), a.find_char('w'), a.find("zz"));
+    printf("%zu %d %d\n", a.count("l"), a.cmp("hello"), a.is_empty());
+    show(a.slice(7, 100));
+    str padded = "  padded \n";
+    show(padded.trim());
+    show(a.strip_prefix("hello, "));
+    str before;
+    str after;
+    if (a.split_once(", ", &before, &after)) {
+        show(before);
+        show(after);
+    }
+    long n = 0;
+    str num = "-1234";
+    str bad = "12x";
+    int ok = num.parse_long(&n);
+    printf("%d %ld\n", ok, n);
+    printf("%d\n", bad.parse_long(&n));
+    char out[6];
+    printf("%s\n", a.copy_to(out, sizeof(out)));
+    printf("%c %d\n", a.at(1), a.at(99));
+    printf("%d %d\n", a.hash() == g_lit.hash(), a.hash() == a.slice(0, 99).hash());
+    return 0;
+}

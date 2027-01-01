@@ -1,0 +1,9 @@
+[project]
+name   = myapp
+target = exe
+output = myapp
+
+[build]
+src      = src
+out      = build
+lib_dirs = ../mylib/build

@@ -1,0 +1,18 @@
+/*
+ns fake;
+import modulescan::helper;
+*/
+ns ::;
+
+#if 0
+@
+#endif
+
+int value() {
+    return 7;
+}
+
+int c::main() {
+    const char *text = "ns modulescan;";
+    return value() != 7 || text[0] != 'n' || text[1] != 's';
+}

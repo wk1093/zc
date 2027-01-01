@@ -1,0 +1,25 @@
+import z::io;
+import z::reflect;
+
+struct Point {
+    int x;
+    int y;
+};
+
+struct Shape {
+    const char *name;
+    Point corners[2];
+    double scale;
+    unsigned int visible : 1;
+    int layer : 4;
+};
+
+// A typed pack forwarded to another pack-taking function.
+void log(const char *level, const char *fmt, ...args) {
+    io::print("[{}] ", level);
+    io::println(fmt, args);
+}
+
+size_t count(...items) {
+    return items.count;
+}

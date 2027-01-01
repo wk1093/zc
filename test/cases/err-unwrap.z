@@ -1,0 +1,6 @@
+// @error
+result<int> bad() { return err("boom"); }
+result<int> f() {
+    return bad().unwrap(3);
+}
+int c::main() { return f().val; }

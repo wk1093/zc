@@ -1,0 +1,17 @@
+import z::io;
+
+int twice(int x) { return x * 2; }
+int square(int x) { return x * x; }
+static int apply(int (*f)(int), int v) { return f(v); }
+struct Op { const char *name; int (*run)(int); };
+typedef int (*Unary)(int);
+
+static Unary pick(int which) { return which ? square : twice; }
+
+int c::main() {
+    Op ops[] = { { "twice", twice }, { "square", &square } };
+    for (int i = 0; i < 2; i++) io::printf("%s(7) = %d\n", ops[i].name, ops[i].run(7));
+    Unary u = pick(1);
+    io::printf("%d %d %d\n", apply(twice, 21), apply(&square, 5), u(9));
+    return 0;
+}

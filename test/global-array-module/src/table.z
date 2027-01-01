@@ -1,0 +1,5 @@
+ns table;
+
+int squares[5] = {0, 1, 4, 9, 16};
+char names[2][8] = {"zero", "one"};
+int grid[2][3] = {{1, 2, 3}, {4, 5, 6}};

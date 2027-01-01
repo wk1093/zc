@@ -1,0 +1,74 @@
+{
+  "$schema": "vscode://schemas/color-theme",
+  "name": "ZC Default",
+  "type": "dark",
+  "colors": {
+    "editor.background": "#1e1e1e",
+    "editor.foreground": "#d4d4d4"
+  },
+  "tokenColors": [
+    {
+      "name": "ZC section brackets",
+      "scope": [
+        "punctuation.definition.section.begin.zc-config",
+        "punctuation.definition.section.end.zc-config"
+      ],
+      "settings": {
+        "foreground": "#7aa2f7"
+      }
+    },
+    {
+      "name": "ZC section name",
+      "scope": "entity.name.section.zc-config",
+      "settings": {
+        "foreground": "#c792ea"
+      }
+    },
+    {
+      "name": "ZC assignment key",
+      "scope": "variable.other.assignment.key.zc-config",
+      "settings": {
+        "foreground": "#e5c07b"
+      }
+    },
+    {
+      "name": "ZC assignment operator",
+      "scope": "keyword.operator.assignment.zc-config",
+      "settings": {
+        "foreground": "#7aa2f7"
+      }
+    },
+    {
+      "name": "ZC string value",
+      "scope": [
+        "string.quoted.double.zc-config",
+        "string.quoted.single.zc-config"
+      ],
+      "settings": {
+        "foreground": "#98c379"
+      }
+    },
+    {
+      "name": "ZC boolean value",
+      "scope": "constant.language.boolean.zc-config",
+      "settings": {
+        "foreground": "#98c379"
+      }
+    },
+    {
+      "name": "ZC number value",
+      "scope": "constant.numeric.zc-config",
+      "settings": {
+        "foreground": "#d19a66"
+      }
+    },
+    {
+      "name": "ZC comment",
+      "scope": "comment.line.zc-config",
+      "settings": {
+        "foreground": "#5c6370",
+        "fontStyle": "italic"
+      }
+    }
+  ]
+}

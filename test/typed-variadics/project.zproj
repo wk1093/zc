@@ -1,0 +1,9 @@
+[project]
+name = tv
+target = exe
+output = tv
+
+[build]
+src = src
+out = build
+lib_dirs = ../../zstd/build

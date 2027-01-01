@@ -1,0 +1,9 @@
+// @error
+import z::linalg as la;
+
+int c::main() {
+    la::vec2 a = {1, 2};
+    la::vec3 b = {1, 2, 3};
+    la::vec2 c = a + b;
+    return (int)c.x;
+}

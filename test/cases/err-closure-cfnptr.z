@@ -1,0 +1,10 @@
+// @error
+
+static int apply(int (*f)(int), int a) {
+    return f(a);
+}
+
+int c::main() {
+    int k = 2;
+    return apply(fn[k](int a) { return a * k; }, 3);
+}

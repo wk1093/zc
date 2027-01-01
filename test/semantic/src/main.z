@@ -1,0 +1,47 @@
+ns ::;
+
+import z;
+import z::io;
+import z::string;
+import zc::syntax as ::;
+import zc::semantic as ::;
+import zc::mangle as ::;
+
+static int check_type(const char *source, const char *expected) {
+    SyntaxParser parser;
+    syntax_parser_init(&parser, source);
+    SyntaxDecl *decl = syntax_parse_declaration(&parser);
+    if (!decl || !decl->declarators) {
+        syntax_parser_drop(&parser);
+        return 0;
+    }
+    const char *error = null;
+    Thing *type = semantic_declaration_type(source, decl, decl->declarators, 0, &error);
+    if (!type || error) {
+        syntax_decl_free(decl);
+        syntax_parser_drop(&parser);
+        return 0;
+    }
+    Mangler *mangler = mangler_new();
+    char *mangled = mangler.mangle_type(type);
+    int ok = mangled && string::cmp(mangled, expected) == 0;
+    if (!ok) io::eprintf("%s: expected %s, got %s\n", source, expected, mangled ? mangled : "<null>");
+    if (mangled) z::free(mangled);
+    mangler_free(mangler);
+    thing_free(type);
+    syntax_decl_free(decl);
+    syntax_parser_drop(&parser);
+    return ok;
+}
+
+int c::main() {
+    if (!check_type("const unsigned long *value;", "QKUl")) return 1;
+    if (!check_type("unsigned long long value;", "Ux")) return 1;
+    if (!check_type("size_t value;", "YN6size_t")) return 1;
+    if (!check_type("bool value;", "YN4bool")) return 1;
+    if (!check_type("result<const char *> value;", "RQKc")) return 1;
+    if (!check_type("int * const * volatile value;", "VQKQi")) return 1;
+    if (!check_type("int *items[3];", "QQi")) return 1;
+    if (!check_type("int (*callback)(int);", "QQv")) return 1;
+    return 0;
+}

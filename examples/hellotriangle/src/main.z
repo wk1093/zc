@@ -1,0 +1,182 @@
+import glad as gl;
+import glfw;
+
+static const char *vert_shader = @embed_str("vertex.glsl");
+static const char *frag_shader = @embed_str("fragment.glsl");
+
+struct VBO {
+    unsigned int id;
+};
+static result<VBO> VBO::new() {
+    VBO vbo;
+    gl::genBuffers(1, &vbo.id);
+    if (vbo.id == 0) {
+        return err("Failed to generate VBO");
+    }
+    return vbo;
+}
+result<void> VBO::bind(gl::Enum target) {
+    gl::bindBuffer(target, self->id);
+    if (gl::getError() != gl::NO_ERROR) {
+        return err("Failed to bind VBO");
+    }
+    return ok();
+}
+result<void> VBO::setData(gl::Enum target, float[:] data, gl::Enum usage) {
+    gl::bindBuffer(target, self->id);
+    gl::bufferData(target, data.len * sizeof(float), data.ptr, usage);
+    if (gl::getError() != gl::NO_ERROR) {
+        return err("Failed to set VBO data");
+    }
+    return ok();
+}
+void VBO::delete() {
+    if (self->id == 0) {
+        return;
+    }
+    gl::deleteBuffers(1, &self->id);
+    self->id = 0;
+}
+
+struct Shader {
+    unsigned int id;
+};
+static result<Shader> Shader::new(gl::Enum type, const char *source) {
+    Shader shader;
+    shader.id = gl::createShader(type);
+    if (shader.id == 0) {
+        return err("Failed to create shader");
+    }
+    gl::shaderSource(shader.id, 1, &source, null);
+    gl::compileShader(shader.id);
+    int success;
+    gl::getShaderiv(shader.id, gl::COMPILE_STATUS, &success);
+    if (success == 0) {
+        char infoLog[512];
+        gl::getShaderInfoLog(shader.id, 512, null, infoLog);
+        return err(infoLog);
+    }
+    return shader;
+}
+void Shader::delete() {
+    if (self->id == 0) {
+        return;
+    }
+    gl::deleteShader(self->id);
+    self->id = 0;
+}
+struct Program {
+    unsigned int id;
+};
+static result<Program> Program::new(Shader vert, Shader frag) {
+    Program program;
+    program.id = gl::createProgram();
+    if (program.id == 0) {
+        return err("Failed to create program");
+    }
+    gl::attachShader(program.id, vert.id);
+    gl::attachShader(program.id, frag.id);
+    gl::linkProgram(program.id);
+    int success;
+    gl::getProgramiv(program.id, gl::LINK_STATUS, &success);
+    if (success == 0) {
+        char infoLog[512];
+        gl::getProgramInfoLog(program.id, 512, null, infoLog);
+        return err(infoLog);
+    }
+    return program;
+}
+void Program::delete() {
+    if (self->id == 0) {
+        return;
+    }
+    gl::deleteProgram(self->id);
+    self->id = 0;
+}
+
+struct VAO {
+    unsigned int id;
+};
+static result<VAO> VAO::new() {
+    VAO vao;
+    gl::genVertexArrays(1, &vao.id);
+    if (vao.id == 0) {
+        return err("Failed to create VAO");
+    }
+    return vao;
+}
+void VAO::bind() {
+    gl::bindVertexArray(self->id);
+}
+void VAO::delete() {
+    if (self->id == 0) {
+        return;
+    }
+    gl::deleteVertexArrays(1, &self->id);
+    self->id = 0;
+}
+
+int c::main() {
+    if (!glfw::init()) {
+        return -1;
+    }
+    defer glfw::terminate();
+    glfw::windowHint(glfw::CONTEXT_VERSION_MAJOR, 4);
+    glfw::windowHint(glfw::CONTEXT_VERSION_MINOR, 6);
+    glfw::windowHint(glfw::OPENGL_PROFILE, glfw::OPENGL_CORE_PROFILE);
+
+    glfw::Window *window = glfw::createWindow(800, 600, "Hello Triangle", null, null);
+    if (!window) {
+        return -1;
+    }
+    defer glfw::destroyWindow(window);
+    glfw::makeContextCurrent(window);
+
+    if (!gl::loadGLLoader(glfw::getProcAddress)) {
+        return -1;
+    }
+
+    gl::viewport(0, 0, 800, 600);
+    glfw::setFramebufferSizeCallback(window, fn(glfw::Window *window, int width, int height) {
+        gl::viewport(0, 0, width, height);
+    });
+
+    float[] vertices = {
+        -0.5f, -0.5f, 0.0f,
+         0.5f, -0.5f, 0.0f,
+         0.0f,  0.5f, 0.0f
+    };
+
+    VAO vao = VAO::new().unwrap();
+    vao.bind();
+    defer vao.delete();
+
+    VBO vbo = VBO::new().unwrap();
+    vbo.bind(gl::ARRAY_BUFFER).unwrap();
+    vbo.setData(gl::ARRAY_BUFFER, vertices, gl::STATIC_DRAW).unwrap();
+    defer vbo.delete();
+
+    gl::vertexAttribPointer(0, 3, gl::FLOAT, gl::FALSE, 3 * sizeof(float), null);
+    gl::enableVertexAttribArray(0);
+
+    Shader vert = Shader::new(gl::VERTEX_SHADER, vert_shader).unwrap();
+    Shader frag = Shader::new(gl::FRAGMENT_SHADER, frag_shader).unwrap();
+    defer vert.delete();
+    defer frag.delete();
+
+    Program program = Program::new(vert, frag).unwrap();
+    defer program.delete();
+
+    while (!glfw::windowShouldClose(window)) {
+        gl::clearColor(0.2f, 0.2f, 0.2f, 1.0f);
+        gl::clear(gl::COLOR_BUFFER_BIT);
+
+        gl::useProgram(program.id);
+        gl::drawArrays(gl::TRIANGLES, 0, 3);
+
+        glfw::swapBuffers(window);
+        glfw::pollEvents();
+    }
+
+    return 0;
+}

@@ -1,0 +1,13 @@
+[bindgen]
+module = z::cstring
+headers = string.h
+
+include_dirs =
+
+defines =
+
+allow =
+
+deny = strlwr_l,strupr_l,strcoll_l,strxfrm_l,strerror_l,strcasecmp_l,strncasecmp_l
+
+prepend_comment = true

@@ -1,0 +1,13 @@
+// @backends: llvm c native
+// @error
+enum Color { Red, Green };
+int c::main() {
+    Color c = Color::Red;
+    int n = c;
+    int m = c + 1;
+    Color d = 1;
+    Color e = Color::Gren;
+    Color f = Red;
+    if (c) return 1;
+    return 0;
+}

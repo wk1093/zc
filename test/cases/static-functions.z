@@ -1,0 +1,29 @@
+// @backends: llvm c native
+import z::io;
+
+struct Point { int x; int y; };
+static Point Point::new(int x, int y) { Point p = { x, y }; return p; }
+static Point Point::origin() { return Point::new(0, 0); }
+int Point::sum() { return self->x + self->y; }
+
+generic<T> {
+    struct Cell { T v; int set; };
+    static Cell Cell::new() { Cell c = {}; return c; }
+    static Cell Cell::of(T v) {
+        Cell c = Cell::new();
+        c.v = v;
+        c.set = 1;
+        return c;
+    }
+}
+
+int c::main() {
+    Point p = Point::new(2, 3);
+    Point (*mk)() = Point::origin;
+    io::printf("%d %d\n", p.sum(), mk().sum());
+    Cell<int> a = Cell<int>::new();
+    Cell<Cell<long>> b = Cell<Cell<long>>::of(Cell<long>::of(9));
+    io::printf("%d %d %ld\n", a.set, b.set, b.v.v);
+    Cell<double>::new();
+    return 0;
+}

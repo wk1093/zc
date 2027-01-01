@@ -1,0 +1,368 @@
+// Hash maps. `Map<K, V>` hashes and compares keys by their bytes, which suits
+// integers, pointers, enums and padding-free structs. `StrMap<V>` keys on the
+// contents of C strings and owns copies of its keys.
+//
+// Both use open addressing with linear probing. A zero-initialised map
+// (`map::Map<int, int> m = {};`) is empty and ready to use.
+ns z::map;
+
+import z;
+import cstring;
+
+unsigned long long hash_bytes(const void *data, size_t n) {
+    const unsigned char *p = (const unsigned char *)data;
+    unsigned long long h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+unsigned long long hash_str(const char *s) {
+    unsigned long long h = 14695981039346656037ULL;
+    for (; *s; s++) {
+        h ^= (unsigned char)*s;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+// Slot states: 0 empty, 1 full, 2 removed (a tombstone).
+generic<K, V> {
+    struct Map {
+        K *keys;
+        V *vals;
+        unsigned char *state;
+        size_t cap;     // slots, a power of two
+        size_t len;     // live entries
+        size_t used;    // live entries and tombstones
+    };
+
+    // Slot of `key`, or the slot to insert it into (`*found` says which).
+    size_t Map::slot(K key, int *found) {
+        size_t mask = self->cap - 1;
+        size_t i = (size_t)hash_bytes(&key, sizeof(K)) & mask;
+        size_t grave = (size_t)-1;
+        for (;;) {
+            unsigned char st = self->state[i];
+            if (st == 0) {
+                *found = 0;
+                return grave != (size_t)-1 ? grave : i;
+            }
+            if (st == 2) {
+                if (grave == (size_t)-1) grave = i;
+            } else if (cstring::memcmp(&self->keys[i], &key, sizeof(K)) == 0) {
+                *found = 1;
+                return i;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    void Map::rehash(size_t cap) {
+        K *keys = self->keys;
+        V *vals = self->vals;
+        unsigned char *state = self->state;
+        size_t old = self->cap;
+        self->keys = (K *)z::calloc(cap, sizeof(K));
+        self->vals = (V *)z::calloc(cap, sizeof(V));
+        self->state = (unsigned char *)z::calloc(cap, 1);
+        self->cap = cap;
+        self->len = 0;
+        self->used = 0;
+        for (size_t i = 0; i < old; i++) {
+            if (state[i] != 1) continue;
+            int found = 0;
+            size_t s = self->slot(keys[i], &found);
+            self->keys[s] = keys[i];
+            self->vals[s] = vals[i];
+            self->state[s] = 1;
+            self->len++;
+            self->used++;
+        }
+        z::free(keys);
+        z::free(vals);
+        z::free(state);
+    }
+
+    // A pointer to the value of `key`, inserting a zeroed value if it is
+    // missing: `(*m.entry(word))++`.
+    V *Map::entry(K key) {
+        if ((self->used + 1) * 4 > self->cap * 3) self->rehash(self->cap ? (self->len * 2 >= self->cap ? self->cap * 2 : self->cap) : 8);
+        int found = 0;
+        size_t s = self->slot(key, &found);
+        if (!found) {
+            if (self->state[s] == 0) self->used++;
+            self->keys[s] = key;
+            cstring::memset(&self->vals[s], 0, sizeof(V));
+            self->state[s] = 1;
+            self->len++;
+        }
+        return &self->vals[s];
+    }
+
+    void Map::set(K key, V val) {
+        *self->entry(key) = val;
+    }
+
+    // A pointer to the value of `key`, or null.
+    V *Map::get(K key) {
+        if (!self->len) return null;
+        int found = 0;
+        size_t s = self->slot(key, &found);
+        return found ? &self->vals[s] : null;
+    }
+
+    V Map::get_or(K key, V fallback) {
+        V *p = self->get(key);
+        return p ? *p : fallback;
+    }
+
+    int Map::has(K key) {
+        return self->get(key) != null;
+    }
+
+    // Removes `key`; returns whether it was present.
+    int Map::remove(K key) {
+        if (!self->len) return 0;
+        int found = 0;
+        size_t s = self->slot(key, &found);
+        if (!found) return 0;
+        self->state[s] = 2;
+        self->len--;
+        return 1;
+    }
+
+    size_t Map::size() {
+        return self->len;
+    }
+
+    // Iterates: `size_t it = 0; int k; V v; while (m.next(&it, &k, &v)) ...`.
+    // `key` and `val` may be null.
+    int Map::next(size_t *it, K *key, V *val) {
+        while (*it < self->cap) {
+            size_t i = (*it)++;
+            if (self->state[i] != 1) continue;
+            if (key) *key = self->keys[i];
+            if (val) *val = self->vals[i];
+            return 1;
+        }
+        return 0;
+    }
+
+    /// @brief Iterator over the entries of a `Map`, in slot order.
+    struct MapIter {
+        Map *map;
+        size_t at;
+    };
+
+    /// @return An iterator over the entries: `for (auto (k, v) in m)` binds each key and a pointer to its value.
+    /// @note Inserting into or removing from the map while iterating is not allowed.
+    MapIter Map::iter() {
+        MapIter it = {.map = self, .at = 0};
+        return it;
+    }
+
+    /// @return The next entry as `(key, value pointer)`, or `none` after the last one.
+    option<(K, V *)> MapIter::next() {
+        Map *m = self->map;
+        while (self->at < m->cap) {
+            size_t i = self->at++;
+            if (m->state[i] != 1) continue;
+            (K, V *) e = (m->keys[i], &m->vals[i]);
+            return some(e);
+        }
+        return none;
+    }
+
+    void Map::clear() {
+        if (self->state) cstring::memset(self->state, 0, self->cap);
+        self->len = 0;
+        self->used = 0;
+    }
+
+    void Map::free() {
+        z::free(self->keys);
+        z::free(self->vals);
+        z::free(self->state);
+        self->keys = null;
+        self->vals = null;
+        self->state = null;
+        self->cap = 0;
+        self->len = 0;
+        self->used = 0;
+    }
+}
+
+generic<V> {
+    struct StrMap {
+        char **keys;
+        V *vals;
+        unsigned char *state;
+        size_t cap;
+        size_t len;
+        size_t used;
+    };
+
+    size_t StrMap::slot(const char *key, int *found) {
+        size_t mask = self->cap - 1;
+        size_t i = (size_t)hash_str(key) & mask;
+        size_t grave = (size_t)-1;
+        for (;;) {
+            unsigned char st = self->state[i];
+            if (st == 0) {
+                *found = 0;
+                return grave != (size_t)-1 ? grave : i;
+            }
+            if (st == 2) {
+                if (grave == (size_t)-1) grave = i;
+            } else if (cstring::strcmp(self->keys[i], key) == 0) {
+                *found = 1;
+                return i;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    void StrMap::rehash(size_t cap) {
+        char **keys = self->keys;
+        V *vals = self->vals;
+        unsigned char *state = self->state;
+        size_t old = self->cap;
+        self->keys = (char **)z::calloc(cap, sizeof(char *));
+        self->vals = (V *)z::calloc(cap, sizeof(V));
+        self->state = (unsigned char *)z::calloc(cap, 1);
+        self->cap = cap;
+        self->len = 0;
+        self->used = 0;
+        for (size_t i = 0; i < old; i++) {
+            if (state[i] == 2) z::free(keys[i]);
+            if (state[i] != 1) continue;
+            int found = 0;
+            size_t s = self->slot(keys[i], &found);
+            self->keys[s] = keys[i];
+            self->vals[s] = vals[i];
+            self->state[s] = 1;
+            self->len++;
+            self->used++;
+        }
+        z::free(keys);
+        z::free(vals);
+        z::free(state);
+    }
+
+    V *StrMap::entry(const char *key) {
+        if ((self->used + 1) * 4 > self->cap * 3) self->rehash(self->cap ? (self->len * 2 >= self->cap ? self->cap * 2 : self->cap) : 8);
+        int found = 0;
+        size_t s = self->slot(key, &found);
+        if (!found) {
+            if (self->state[s] == 0) self->used++;
+            else z::free(self->keys[s]);
+            size_t n = cstring::strlen(key);
+            char *copy = (char *)z::malloc(n + 1);
+            cstring::memcpy(copy, key, n + 1);
+            self->keys[s] = copy;
+            cstring::memset(&self->vals[s], 0, sizeof(V));
+            self->state[s] = 1;
+            self->len++;
+        }
+        return &self->vals[s];
+    }
+
+    void StrMap::set(const char *key, V val) {
+        *self->entry(key) = val;
+    }
+
+    V *StrMap::get(const char *key) {
+        if (!self->len) return null;
+        int found = 0;
+        size_t s = self->slot(key, &found);
+        return found ? &self->vals[s] : null;
+    }
+
+    V StrMap::get_or(const char *key, V fallback) {
+        V *p = self->get(key);
+        return p ? *p : fallback;
+    }
+
+    int StrMap::has(const char *key) {
+        return self->get(key) != null;
+    }
+
+    int StrMap::remove(const char *key) {
+        if (!self->len) return 0;
+        int found = 0;
+        size_t s = self->slot(key, &found);
+        if (!found) return 0;
+        self->state[s] = 2;
+        self->len--;
+        return 1;
+    }
+
+    size_t StrMap::size() {
+        return self->len;
+    }
+
+    // `key` points at the map's own copy; it stays valid until the entry is
+    // removed and the map grows, or the map is freed.
+    int StrMap::next(size_t *it, const char **key, V *val) {
+        while (*it < self->cap) {
+            size_t i = (*it)++;
+            if (self->state[i] != 1) continue;
+            if (key) *key = self->keys[i];
+            if (val) *val = self->vals[i];
+            return 1;
+        }
+        return 0;
+    }
+
+    /// @brief Iterator over the entries of a `StrMap`, in slot order.
+    struct StrMapIter {
+        StrMap *map;
+        size_t at;
+    };
+
+    /// @return An iterator over the entries: `for (auto (k, v) in m)` binds each key and a pointer to its value.
+    /// @note Inserting into or removing from the map while iterating is not allowed.
+    StrMapIter StrMap::iter() {
+        StrMapIter it = {.map = self, .at = 0};
+        return it;
+    }
+
+    /// @return The next entry as `(key, value pointer)`, or `none` after the last one.
+    option<(const char *, V *)> StrMapIter::next() {
+        StrMap *m = self->map;
+        while (self->at < m->cap) {
+            size_t i = self->at++;
+            if (m->state[i] != 1) continue;
+            (const char *, V *) e = ((const char *)m->keys[i], &m->vals[i]);
+            return some(e);
+        }
+        return none;
+    }
+
+    void StrMap::clear() {
+        for (size_t i = 0; i < self->cap; i++) {
+            if (self->state[i]) z::free(self->keys[i]);
+            self->state[i] = 0;
+        }
+        self->len = 0;
+        self->used = 0;
+    }
+
+    void StrMap::free() {
+        for (size_t i = 0; i < self->cap; i++) {
+            if (self->state[i]) z::free(self->keys[i]);
+        }
+        z::free(self->keys);
+        z::free(self->vals);
+        z::free(self->state);
+        self->keys = null;
+        self->vals = null;
+        self->state = null;
+        self->cap = 0;
+        self->len = 0;
+        self->used = 0;
+    }
+}

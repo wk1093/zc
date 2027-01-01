@@ -1,0 +1,16 @@
+import z::io;
+import z::reflect;
+import stats;
+
+int c::main() {
+    int data[6] = {7, 2, 9, 4, 1, 6};
+    int buf[6];
+    io::printf("%ld\n", stats::total(data));
+    int ev[:] = stats::evens(data, buf);
+    io::println("{} {}", ev, stats::total(ev));
+    auto (lo, hi) = stats::minmax(data[1:5]);
+    io::printf("%d %d\n", lo, hi);
+    io::printf("%zu\n", stats::count("hello"));
+    io::printf("%d %d\n", stats::describe(data), stats::describe(1.5));
+    return 0;
+}

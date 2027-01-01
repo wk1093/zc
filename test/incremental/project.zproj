@@ -1,0 +1,9 @@
+[project]
+name = inc
+target = exe
+output = inc
+
+[build]
+src = src
+out = build
+lib_dirs = ../../zstd/build

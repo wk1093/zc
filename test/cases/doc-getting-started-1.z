@@ -1,0 +1,11 @@
+// From docs/getting-started.md, example 1.
+import z::io;
+
+int c::main(int argc, char **argv) {
+    io::println("Hello, world!");
+    for (int i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+        io::println("{}", arg);
+    }
+    return 0;
+}

@@ -1,0 +1,2 @@
+// From docs/syntax.md, example 2.
+int c::main() { return 0; }

@@ -1,0 +1,22 @@
+import z;
+import z::io;
+import z::os;
+import z::cstring;
+
+int c::main() {
+    io::println("{} {}", os::name(), os::family());
+    io::println("arch known {}", cstring::strcmp(os::arch(), "unknown") != 0);
+    io::println("windows {}", os::is_windows());
+    io::println("cpus {}", os::cpu_count() >= 1);
+    size_t page = os::page_size();
+    io::println("page power of two {}", page >= 4096 && (page & (page - 1)) == 0);
+    io::println("pid {}", os::pid() > 0);
+    char *host = os::hostname().unwrap();
+    io::println("hostname {}", cstring::strlen(host) > 0);
+    z::free(host);
+    io::println("'{}' '{}' '{}'", os::path_separator(), os::path_list_separator(), os::exe_suffix());
+    char *lib = os::dylib_name("m");
+    io::println("{}", lib);
+    z::free(lib);
+    return 0;
+}

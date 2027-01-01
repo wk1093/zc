@@ -1,0 +1,23 @@
+// @backends: llvm c native
+import z::io;
+
+int c::main() {
+    io::println("hello");
+    io::println("x = {}", 5);
+    io::println("y = {}", "s");
+    io::print("a {} {}\n", "s", 3);
+    io::println(42);
+    io::println(2.5);
+    long big = 7;
+    io::println(big);
+    io::println(c::stdout, "file {}", 1);
+    io::println(c::stdout, 7);
+    io::print(c::stdout, "two {}\n", 2);
+    io::println(c::stdout, "verbatim");
+    io::fprint(c::stdout, "%d-%s\n", 5, "printf-style fprint");
+    io::fprintf(c::stdout, "%d\n", 6);
+    void *h = c::stdout;
+    io::println(h, "handle {}", 8);
+    io::printf("%s %d\n", "printf", 1);
+    return 0;
+}

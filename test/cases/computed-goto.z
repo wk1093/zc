@@ -1,0 +1,43 @@
+cdep "stdio.h";
+
+// A tiny threaded interpreter: a static table of label addresses.
+static int run(const unsigned char *code) {
+    static void *ops[] = { &&op_halt, &&op_inc, &&op_dbl, &&op_dec };
+    int acc = 0;
+    int pc = 0;
+    goto *ops[code[pc++]];
+op_inc:
+    acc++;
+    goto *ops[code[pc++]];
+op_dbl:
+    acc *= 2;
+    goto *ops[code[pc++]];
+op_dec:
+    acc--;
+    goto *ops[code[pc++]];
+op_halt:
+    return acc;
+}
+
+// GNU relative tables: label differences are compile-time constants.
+static int relative(int i) {
+    static const long offs[] = { &&a - &&a, &&b - &&a, &&c - &&a };
+    goto *(&&a + offs[i]);
+a:  return 10;
+b:  return 20;
+c:  return 30;
+}
+
+int c::main() {
+    unsigned char prog[] = { 1, 1, 2, 2, 3, 0 };
+    c::printf("%d\n", run(prog));
+    void *here = &&done;
+    void *there = &&done;
+    c::printf("%d %d\n", here == there, here != (void *)&&skip);
+    c::printf("%d %d %d\n", relative(0), relative(1), relative(2));
+    goto *here;
+skip:
+    c::printf("skipped\n");
+done:
+    return 0;
+}

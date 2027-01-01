@@ -1,0 +1,26 @@
+[hello 42 two words
+] 0 true
+out=out
+ err=err
+ code=3 success=false
+$HOME; rm -rf / *
+c
+b
+a
+set-b-
+/
+Z_KEEP=kept
+cat echoed 1048576 bytes, same true
+true ignored input, code 0
+pid 1
+SHOUT
+exit 0
+killed code=-1 signal=9 success=false
+status 0
+call 7
+z-no-such-program: program not found
+/z/no/such/program: No such file or directory
+which sh: 1
+z-no-such-program: program not found
+/z/no/such/program: program not found
+/z/no/such/dir: No such file or directory

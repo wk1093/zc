@@ -1,0 +1,8 @@
+[project]
+name = helloworld
+target = exe
+output = helloworld
+
+[build]
+src = src
+out = build

@@ -1,0 +1,18 @@
+// @error
+
+fn<int()> escape(int k) { return fn() { return k; }; }
+
+int c::main() {
+    int x = 1;
+    auto set = fn() { x = 2; };
+    int arr[3] = {1, 2, 3};
+    auto byval = fn[arr]() { return 1; };
+    auto bad = fn[nope]() { return 1; };
+    int (*p)(int) = 0;
+    fn<int(int)> g = p;
+    fn<int(int)> h = fn(long a) { return 1; };
+    auto f = fn(int a) { return a; };
+    f();
+    for (int y in x) {}
+    return 0;
+}

@@ -1,0 +1,84 @@
+struct Packet {
+    long x;
+    long y;
+    long z;
+    long w;
+};
+
+// Large enough that LLVM keeps the calls.
+static long mix(long x) {
+    switch (x & 63) {
+    case 0: return x * 3 + 0;
+    case 1: return x * 10 + 13;
+    case 2: return x * 17 + 26;
+    case 3: return x * 24 + 39;
+    case 4: return x * 31 + 52;
+    case 5: return x * 38 + 65;
+    case 6: return x * 45 + 78;
+    case 7: return x * 52 + 91;
+    case 8: return x * 59 + 104;
+    case 9: return x * 66 + 117;
+    case 10: return x * 73 + 130;
+    case 11: return x * 80 + 143;
+    case 12: return x * 87 + 156;
+    case 13: return x * 94 + 169;
+    case 14: return x * 101 + 182;
+    case 15: return x * 108 + 195;
+    case 16: return x * 115 + 208;
+    case 17: return x * 122 + 221;
+    case 18: return x * 129 + 234;
+    case 19: return x * 136 + 247;
+    case 20: return x * 143 + 260;
+    case 21: return x * 150 + 273;
+    case 22: return x * 157 + 286;
+    case 23: return x * 164 + 299;
+    case 24: return x * 171 + 312;
+    case 25: return x * 178 + 325;
+    case 26: return x * 185 + 338;
+    case 27: return x * 192 + 351;
+    case 28: return x * 199 + 364;
+    case 29: return x * 206 + 377;
+    case 30: return x * 213 + 390;
+    case 31: return x * 220 + 403;
+    case 32: return x * 227 + 416;
+    case 33: return x * 234 + 429;
+    case 34: return x * 241 + 442;
+    case 35: return x * 248 + 455;
+    case 36: return x * 255 + 468;
+    case 37: return x * 262 + 481;
+    case 38: return x * 269 + 494;
+    case 39: return x * 276 + 507;
+    case 40: return x * 283 + 520;
+    case 41: return x * 290 + 533;
+    case 42: return x * 297 + 546;
+    case 43: return x * 304 + 559;
+    case 44: return x * 311 + 572;
+    case 45: return x * 318 + 585;
+    case 46: return x * 325 + 598;
+    case 47: return x * 332 + 611;
+    default: return x;
+    }
+}
+
+static Packet packet(long a, long b, long c, long d) {
+    Packet p = { mix(a), mix(b), mix(c), mix(d) };
+    return p;
+}
+
+Packet (*c::packet_fn)(long, long, long, long) = packet;
+
+// `y` stays live across both calls: without IPRA it needs a callee-saved register.
+long c::hold(long x, long y) {
+    return mix(x) + mix(x + 1) * y + y;
+}
+
+int c::main(int argc, char **argv) {
+    long a = argc;
+    long total = c::hold(a, a + 4);
+    total += mix(a * 3) - 2 * mix(2) + mix(a * 5) + a * mix(3) + 3;
+    Packet p = packet(a, a + 1, a + 2, a + 3);
+    Packet q = c::packet_fn(a, a + 1, a + 2, a + 3);
+    if (p.x != q.x || p.y != q.y || p.z != q.z || p.w != q.w) return 1;
+    if (p.x != 23 || p.w != 176) return 2;
+    return total == 688 ? 0 : 3;
+}

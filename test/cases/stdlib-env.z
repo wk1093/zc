@@ -1,0 +1,59 @@
+import z;
+import z::io;
+import z::env;
+import z::fs;
+import z::vec;
+import z::cstring;
+
+int c::main() {
+    env::set("Z_TEST_VAR", "one").unwrap();
+    io::println("{} {}", env::get("Z_TEST_VAR").val, env::has("Z_TEST_VAR"));
+    env::set("Z_TEST_VAR", "two=2").unwrap();
+    io::println("{}", env::get_or("Z_TEST_VAR", "unset"));
+
+    vec::Vec<env::Var> all = env::vars();
+    int found = 0;
+    for (env::Var v in all) {
+        if (cstring::strcmp(v.name, "Z_TEST_VAR") == 0) io::println("listed {}={}", v.name, v.value);
+        if (cstring::strcmp(v.name, "Z_TEST_VAR") == 0) found++;
+    }
+    io::println("found {}", found);
+    env::free_vars(&all);
+
+    env::unset("Z_TEST_VAR").unwrap();
+    io::println("{} {} {}", env::get("Z_TEST_VAR").has, env::has("Z_TEST_VAR"), env::get_or("Z_TEST_VAR", "unset"));
+    io::println("unset again ok {}", !env::unset("Z_TEST_VAR").error);
+    io::println("{}", env::set("BAD=NAME", "x").errmsg);
+    io::println("{}", env::set("", "x").errmsg);
+
+    env::set("HOME", "/home/someone").unwrap();
+    char *home = env::home_dir().unwrap();
+    io::println("home {}", home);
+    z::free(home);
+    env::unset("HOME").unwrap();
+    io::println("{}", env::home_dir().errmsg);
+    env::set("HOME", "/home/someone").unwrap();
+
+    env::set("XDG_CONFIG_HOME", "/xdg/config").unwrap();
+    char *config = env::config_dir().unwrap();
+    io::println("config {}", config);
+    z::free(config);
+    env::unset("XDG_CONFIG_HOME").unwrap();
+    config = env::config_dir().unwrap();
+    io::println("config {}", config);
+    z::free(config);
+    env::unset("XDG_CACHE_HOME").unwrap();
+    char *cache = env::cache_dir().unwrap();
+    io::println("cache {}", cache);
+    z::free(cache);
+
+    env::set("TMPDIR", "/var/tmp").unwrap();
+    char *tmp = env::temp_dir();
+    io::println("temp {}", tmp);
+    z::free(tmp);
+
+    char *exe = env::exe_path().unwrap();
+    io::println("exe absolute {} exists {}", exe[0] == '/', fs::exists(exe));
+    z::free(exe);
+    return 0;
+}

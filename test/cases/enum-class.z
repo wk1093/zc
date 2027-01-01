@@ -1,0 +1,35 @@
+// @backends: llvm c native
+import z::io;
+import z::reflect;
+
+enum class Color : unsigned char { Red, Green = 5, Blue };
+enum class Dir { North = -1, South = 1 };
+
+const char *describe(Color c) {
+    switch (c) {
+        case Color::Red: return "warm";
+        case Color::Green: return "natural";
+        default: return "cool";
+    }
+}
+
+struct Pixel { Color c; int x; };
+
+int c::main() {
+    Color c = Color::Green;
+    Color d = Color::Blue;
+    io::printf("%d %d %s %s\n", (int)c, (int)d, c.name(), describe(d));
+    io::printf("%d %d %d\n", c == Color::Green, c != d, c < d);
+    Color e = (Color)0;
+    io::printf("%s %d\n", e.name(), (int)sizeof(Color));
+    Color bad = (Color)42;
+    io::printf("%s\n", bad.name() ? bad.name() : "(none)");
+    Dir n = Dir::North;
+    io::printf("%s %d %d\n", n.name(), (int)n, (int)sizeof(Dir));
+    Pixel p = {Color::Blue, 3};
+    io::println("{} {} {}", c, p.c, n);
+    io::println("{:?}", p);
+    Color arr[2] = {Color::Red, Color::Blue};
+    io::printf("%s %s\n", arr[0].name(), arr[1].name());
+    return 0;
+}

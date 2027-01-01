@@ -1,0 +1,2 @@
+error: C macro `GS_KIND` cannot be used: `_Generic` is not supported; use overloaded functions or generics instead
+ --> ./src/main.z:5:12

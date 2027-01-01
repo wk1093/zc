@@ -1,0 +1,3 @@
+error: `P` has no member named `y`
+ --> ./src/main.z:4:31
+= help: a member with a similar name exists: `x`

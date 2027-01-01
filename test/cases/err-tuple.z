@@ -1,0 +1,17 @@
+// @error
+// @backends: llvm c native
+(int, char*) pair() { return (1, "x"); }
+(int, int) bad1() { return (1, 2, 3); }
+(int, int) bad2() { return (1, "s"); }
+int c::main() {
+    auto (a) = pair();
+    auto (x, y) = 5;
+    auto (p, q, r) = pair();
+    (int, char*) t = pair();
+    int z = t.5;
+    auto w;
+    auto v = {1, 2};
+    (void, int) vv;
+    int k = t;
+    return 0;
+}

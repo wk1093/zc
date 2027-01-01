@@ -1,0 +1,2207 @@
+ns zc::bindgen;
+
+import z;
+import z::string;
+import z::vec;
+import z::fs;
+import z::regex;
+import zc::mangle as ::;
+import zc::syntax as ::;
+
+using namespace z;
+using namespace zc;
+
+export cdep "stdio.h";
+export cdep "stdlib.h";
+
+static void *bind_open(const char *path, const char *mode) {
+    return (void *)c::fopen(path, mode);
+}
+
+static void bind_close(void *file) {
+    c::fclose((c::FILE *)file);
+}
+
+static char *bind_fgets(char *buffer, size_t size, void *file) {
+    return c::fgets(buffer, size, (c::FILE *)file);
+}
+
+static int bind_fprint(void *file, const char *text) {
+    return c::fprintf((c::FILE *)file, "%s", text);
+}
+
+// The C preprocessor used for headers: the build's C compiler and target flags
+// (shell-quoted), so bindings match the headers of the target being built.
+static char *bind_cpp_cc = null;
+static char *bind_cpp_flags = null;
+
+void bindgen_set_preprocessor(const char *cc, const char *flags) {
+    if (bind_cpp_cc) z::free(bind_cpp_cc);
+    if (bind_cpp_flags) z::free(bind_cpp_flags);
+    bind_cpp_cc = cc ? string::dup(cc) : null;
+    bind_cpp_flags = flags ? string::dup(flags) : null;
+}
+
+static int bind_system(const char *command) {
+    return c::system(command);
+}
+
+static void bind_stdout_write(const char *text, size_t size) {
+    c::fwrite(text, 1, size, c::stdout);
+}
+
+// An `allow`/`deny` entry: a plain identifier matches only that name, anything
+// else is a regex searched in the C name.
+struct BindgenPattern {
+    char *text;
+    int exact;
+    regex::Regex re;
+};
+
+// `rename = PATTERN -> REPLACEMENT`
+struct BindgenRename {
+    char *pattern;
+    char *replacement;
+    regex::Regex re;
+};
+
+// Symbol kinds for `strip_*_prefix` (BIND_ANY is the plain `strip_prefix`).
+#define BIND_ANY   0
+#define BIND_FN    1
+#define BIND_TYPE  2
+#define BIND_MACRO 3
+
+struct BindgenConfig {
+    char *module;
+    char *output;
+    char **headers;
+    size_t num_headers;
+    char **include_dirs;
+    size_t num_include_dirs;
+    char **defines;
+    size_t num_defines;
+    vec::Vec<BindgenPattern> allow;
+    vec::Vec<BindgenPattern> deny;
+    vec::Vec<BindgenRename> renames;
+    char **strip[4];
+    size_t num_strip[4];
+    int prepend_comment;
+    int import_macros;
+    int import_docs;
+};
+
+enum class BindgenMacroKind { Undefined, Object, Function };
+
+struct BindgenMacro {
+    char *name;
+    BindgenMacroKind kind;
+    char *zname;
+};
+
+struct BindgenFunction {
+    char *name;
+    char *ret;
+    const char *doc;
+    char **types;
+    char **names;
+    size_t num_params;
+    int variadic;
+    char *zname;
+    int emit;
+};
+
+struct BindgenDoc {
+    size_t declaration;
+    char *text;
+};
+
+struct BindgenStatement {
+    char *text;
+    const char *doc;
+};
+
+struct BindgenTypedef {
+    char *name;
+    char *type;
+    char *zname;
+    int emit;
+};
+
+struct BindgenGlobal {
+    char *name;
+    char *type;
+    int is_extern;
+};
+
+struct BindgenStruct {
+    char *name;
+    char *tag;
+    char *zname;
+    char **field_types;
+    char **field_names;
+    size_t num_fields;
+    int is_anonymous;
+    int supported;
+    int fields_supported;
+};
+
+static int bind_is_space(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+static int bind_is_ident_start(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static int bind_is_ident_char(char c) {
+    return bind_is_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+static char *bind_slice(const char *s, size_t n) {
+    char *out = (char *)z::malloc(n + 1);
+    if (!out) return null;
+    string::copy_n(out, s, n);
+    out[n] = '\0';
+    return out;
+}
+
+static char *bind_trim(const char *s) {
+    if (!s) return string::dup("");
+    while (bind_is_space(*s)) s++;
+    size_t n = string::len(s);
+    while (n && bind_is_space(s[n - 1])) n--;
+    return bind_slice(s, n);
+}
+
+static char *bind_quote_shell(const char *s) {
+    mangle::StrBuf b; b.init();
+    b.push_char('\'');
+    for (const char *p = s; *p; p++) {
+        if (*p == '\'') b.push("'\\''");
+        else b.push_char(*p);
+    }
+    b.push_char('\'');
+    return b.take();
+}
+
+static int bind_has_word(const char *s, const char *word) {
+    size_t n = string::len(word);
+    const char *p = s;
+    while ((p = string::find(p, word)) != null) {
+        int left = p == s || !bind_is_ident_char(p[-1]);
+        int right = !bind_is_ident_char(p[n]);
+        if (left && right) return 1;
+        p += n;
+    }
+    return 0;
+}
+
+static int bind_is_builtin(const char *word) {
+    return string::cmp(word, "void") == 0 || string::cmp(word, "char") == 0
+        || string::cmp(word, "short") == 0 || string::cmp(word, "int") == 0
+        || string::cmp(word, "long") == 0 || string::cmp(word, "float") == 0
+        || string::cmp(word, "double") == 0 || string::cmp(word, "signed") == 0
+        || string::cmp(word, "unsigned") == 0 || string::cmp(word, "_Bool") == 0
+        || string::cmp(word, "const") == 0 || string::cmp(word, "volatile") == 0
+        || string::cmp(word, "restrict") == 0 || string::cmp(word, "__restrict") == 0
+        || string::cmp(word, "__restrict__") == 0 || string::cmp(word, "static") == 0
+        || string::cmp(word, "extern") == 0 || string::cmp(word, "register") == 0
+        || string::cmp(word, "auto") == 0 || string::cmp(word, "inline") == 0
+        || string::cmp(word, "__inline") == 0 || string::cmp(word, "__inline__") == 0
+        || string::cmp(word, "typedef") == 0 || string::cmp(word, "struct") == 0
+        || string::cmp(word, "union") == 0 || string::cmp(word, "enum") == 0
+        || string::cmp(word, "_Atomic") == 0 || string::cmp(word, "_Noreturn") == 0;
+}
+
+static int bind_list_contains(char **items, size_t count, const char *name) {
+    for (size_t i = 0; i < count; i++) {
+        if (string::cmp(items[i], name) == 0) return 1;
+    }
+    return 0;
+}
+
+static char **bind_split_csv(const char *s, size_t *out_count) {
+    vec::Vec<char *> parts = vec::Vec<char *>::new();
+    if (!s) { *out_count = 0; return null; }
+    const char *start = s;
+    for (const char *p = s; ; p++) {
+        if (*p == ',' || *p == '\0') {
+            char *part = bind_slice(start, (size_t)(p - start));
+            char *trimmed = bind_trim(part);
+            z::free(part);
+            if (trimmed[0]) parts.push(trimmed);
+            else z::free(trimmed);
+            if (!*p) break;
+            start = p + 1;
+        }
+    }
+    *out_count = parts.length;
+    char **out = parts.data;
+    parts.data = null;
+    parts.free();
+    return out;
+}
+
+static int bind_is_identifier(const char *s) {
+    if (!bind_is_ident_start(s[0])) return 0;
+    for (size_t i = 1; s[i]; i++) if (!bind_is_ident_char(s[i])) return 0;
+    return 1;
+}
+
+// Splits a comma-separated list of regexes; commas inside (), [] and {} or
+// after a backslash belong to the pattern.
+static char **bind_split_patterns(const char *s, size_t *out_count) {
+    vec::Vec<char *> parts = vec::Vec<char *>::new();
+    size_t start = 0;
+    int depth = 0;
+    for (size_t i = 0; ; i++) {
+        char c = s[i];
+        if (c == '\\' && s[i + 1]) { i++; continue; }
+        if (c == '(' || c == '[' || c == '{') depth++;
+        else if ((c == ')' || c == ']' || c == '}') && depth) depth--;
+        if ((c == ',' && !depth) || !c) {
+            char *part = bind_slice(s + start, i - start);
+            char *trimmed = bind_trim(part);
+            z::free(part);
+            if (trimmed[0]) parts.push(trimmed);
+            else z::free(trimmed);
+            if (!c) break;
+            start = i + 1;
+        }
+    }
+    *out_count = parts.length;
+    char **out = parts.data;
+    parts.data = null;
+    parts.free();
+    return out;
+}
+
+static char *bind_regex_error(const char *key, const char *pattern, const char *why) {
+    mangle::StrBuf b; b.init();
+    b.push("bindgen."); b.push(key); b.push(": invalid regex `"); b.push(pattern); b.push("`: "); b.push(why);
+    return b.take();
+}
+
+// Appends the entries of `value` to `list`; returns an error message (heap) or null.
+static char *bind_add_patterns(vec::Vec<BindgenPattern> *list, const char *key, const char *value) {
+    size_t n = 0;
+    char **parts = bind_split_patterns(value, &n);
+    char *error = null;
+    for (size_t i = 0; i < n; i++) {
+        if (error) { z::free(parts[i]); continue; }
+        BindgenPattern p = {.text = parts[i], .exact = bind_is_identifier(parts[i])};
+        if (!p.exact) {
+            result<regex::Regex> r = regex::Regex::compile(parts[i]);
+            if (r.error) {
+                error = bind_regex_error(key, parts[i], r.errmsg);
+                z::free(parts[i]);
+                continue;
+            }
+            p.re = r.val;
+        }
+        list->push(p);
+    }
+    if (parts) z::free(parts);
+    return error;
+}
+
+// Parses `PATTERN -> REPLACEMENT`; returns an error message (heap) or null.
+static char *bind_add_rename(vec::Vec<BindgenRename> *list, const char *value) {
+    const char *arrow = string::find(value, "->");
+    if (!arrow) return string::dup("bindgen.rename must be `PATTERN -> REPLACEMENT`");
+    char *raw = bind_slice(value, (size_t)(arrow - value));
+    char *pattern = bind_trim(raw);
+    z::free(raw);
+    char *replacement = bind_trim(arrow + 2);
+    if (!pattern[0]) {
+        z::free(pattern); z::free(replacement);
+        return string::dup("bindgen.rename must be `PATTERN -> REPLACEMENT`");
+    }
+    result<regex::Regex> r = regex::Regex::compile(pattern);
+    if (r.error) {
+        char *error = bind_regex_error("rename", pattern, r.errmsg);
+        z::free(pattern); z::free(replacement);
+        return error;
+    }
+    BindgenRename rule = {.pattern = pattern, .replacement = replacement, .re = r.val};
+    list->push(rule);
+    return null;
+}
+
+static void bind_patterns_free(vec::Vec<BindgenPattern> *list) {
+    for (size_t i = 0; i < list->length; i++) {
+        z::free(list->data[i].text);
+        if (!list->data[i].exact) list->data[i].re.free();
+    }
+    list->free();
+}
+
+static void bind_config_free(BindgenConfig *cfg) {
+    if (!cfg) return;
+    if (cfg->module) z::free(cfg->module);
+    if (cfg->output) z::free(cfg->output);
+    for (size_t i = 0; i < cfg->num_headers; i++) z::free(cfg->headers[i]);
+    for (size_t i = 0; i < cfg->num_include_dirs; i++) z::free(cfg->include_dirs[i]);
+    for (size_t i = 0; i < cfg->num_defines; i++) z::free(cfg->defines[i]);
+    if (cfg->headers) z::free(cfg->headers);
+    if (cfg->include_dirs) z::free(cfg->include_dirs);
+    if (cfg->defines) z::free(cfg->defines);
+    bind_patterns_free(&cfg->allow);
+    bind_patterns_free(&cfg->deny);
+    for (size_t i = 0; i < cfg->renames.length; i++) {
+        z::free(cfg->renames.data[i].pattern);
+        z::free(cfg->renames.data[i].replacement);
+        cfg->renames.data[i].re.free();
+    }
+    cfg->renames.free();
+    for (int k = 0; k < 4; k++) {
+        for (size_t i = 0; i < cfg->num_strip[k]; i++) z::free(cfg->strip[k][i]);
+        if (cfg->strip[k]) z::free(cfg->strip[k]);
+    }
+    z::free(cfg);
+}
+
+static BindgenConfig *bind_load_config(const char *path, const char **out_error) {
+    *out_error = null;
+    void *f = bind_open(path, "r");
+    if (!f) { *out_error = "bindgen config not found"; return null; }
+    BindgenConfig *cfg = (BindgenConfig *)z::calloc(1, sizeof(BindgenConfig));
+    if (!cfg) { bind_close(f); *out_error = "out of memory"; return null; }
+    cfg->prepend_comment = 1;
+    char line[4096];
+    int in_section = 0;
+    while (bind_fgets(line, sizeof(line), f) != null) {
+        size_t n = string::len(line);
+        while (n && (line[n-1] == '\n' || line[n-1] == '\r')) line[--n] = '\0';
+        char *text = bind_trim(line);
+        if (!text[0] || text[0] == ';' || text[0] == '#') { z::free(text); continue; }
+        if (text[0] == '[') {
+            in_section = string::ncmp(text, "[bindgen]", 9) == 0;
+            z::free(text);
+            continue;
+        }
+        if (!in_section) { z::free(text); continue; }
+        char *comment = string::chr(text, ';');
+        if (!comment) comment = string::chr(text, '#');
+        if (comment) *comment = '\0';
+        char *eq = string::chr(text, '=');
+        if (!eq) { z::free(text); continue; }
+        *eq = '\0';
+        char *key = bind_trim(text);
+        char *value = bind_trim(eq + 1);
+        char *error = null;
+        int strip_kind = string::cmp(key, "strip_prefix") == 0 ? BIND_ANY
+                       : string::cmp(key, "strip_fn_prefix") == 0 ? BIND_FN
+                       : string::cmp(key, "strip_type_prefix") == 0 ? BIND_TYPE
+                       : string::cmp(key, "strip_macro_prefix") == 0 ? BIND_MACRO : -1;
+        if (string::cmp(key, "module") == 0) cfg->module = string::dup(value);
+        else if (string::cmp(key, "output") == 0 && value[0]) cfg->output = string::dup(value);
+        else if (string::cmp(key, "headers") == 0) cfg->headers = bind_split_csv(value, &cfg->num_headers);
+        else if (string::cmp(key, "include_dirs") == 0) cfg->include_dirs = bind_split_csv(value, &cfg->num_include_dirs);
+        else if (string::cmp(key, "defines") == 0) cfg->defines = bind_split_csv(value, &cfg->num_defines);
+        else if (string::cmp(key, "allow") == 0) error = bind_add_patterns(&cfg->allow, "allow", value);
+        else if (string::cmp(key, "deny") == 0) error = bind_add_patterns(&cfg->deny, "deny", value);
+        else if (string::cmp(key, "rename") == 0) {
+            if (value[0]) error = bind_add_rename(&cfg->renames, value);
+        }
+        else if (strip_kind >= 0) {
+            for (size_t i = 0; i < cfg->num_strip[strip_kind]; i++) z::free(cfg->strip[strip_kind][i]);
+            if (cfg->strip[strip_kind]) z::free(cfg->strip[strip_kind]);
+            cfg->strip[strip_kind] = bind_split_csv(value, &cfg->num_strip[strip_kind]);
+        }
+        else if (string::cmp(key, "import_macros") == 0 || string::cmp(key, "import_docs") == 0) {
+            int macros = string::cmp(key, "import_macros") == 0;
+            int *setting = macros ? &cfg->import_macros : &cfg->import_docs;
+            if (string::cmp(value, "true") == 0 || string::cmp(value, "1") == 0) *setting = 1;
+            else if (string::cmp(value, "false") == 0 || string::cmp(value, "0") == 0) *setting = 0;
+            else {
+                z::free(key); z::free(value); z::free(text);
+                bind_close(f);
+                bind_config_free(cfg);
+                *out_error = macros ? "bindgen.import_macros must be true or false" : "bindgen.import_docs must be true or false";
+                return null;
+            }
+        }
+        else if (string::cmp(key, "prepend_comment") == 0)
+            cfg->prepend_comment = string::cmp(value, "false") != 0 && string::cmp(value, "0") != 0;
+        z::free(key); z::free(value); z::free(text);
+        if (error) {
+            // Lives until exit: callers report it and stop.
+            bind_close(f);
+            bind_config_free(cfg);
+            *out_error = error;
+            return null;
+        }
+    }
+    bind_close(f);
+    if (!cfg->module || !cfg->module[0]) {
+        bind_config_free(cfg); *out_error = "bindgen.module is required"; return null;
+    }
+    if (!cfg->num_headers) {
+        bind_config_free(cfg); *out_error = "bindgen.headers must contain at least one header"; return null;
+    }
+    return cfg;
+}
+
+#define BINDGEN_INPUT_FILE "\"<zc-bindgen>\""
+
+static char *bind_declaration_input(BindgenConfig *cfg) {
+    mangle::StrBuf b; b.init();
+    if (cfg->import_macros) b.push("#line 1 " BINDGEN_INPUT_FILE "\n");
+    for (size_t i = 0; i < cfg->num_headers; i++) {
+        b.push("#include <"); b.push(cfg->headers[i]); b.push(">\n");
+    }
+    return b.take();
+}
+
+static char *bind_read_all(const char *path) {
+    void *f = bind_open(path, "r");
+    if (!f) return null;
+    mangle::StrBuf b; b.init();
+    char chunk[8192];
+    while (bind_fgets(chunk, sizeof(chunk), f) != null) {
+        b.push(chunk);
+    }
+    bind_close(f);
+    return b.take();
+}
+
+static int bind_preprocess(BindgenConfig *cfg, const char *config_path, const char *output_path, int want_deps,
+                           char **out_source) {
+    mangle::StrBuf input_name; input_name.init();
+    input_name.push(output_path); input_name.push(".bindgen-input.c");
+    char *input_path = input_name.take();
+    mangle::StrBuf pre_name; pre_name.init();
+    pre_name.push(output_path); pre_name.push(".bindgen-preprocessed.c");
+    char *pre_path = pre_name.take();
+
+    char *input = bind_declaration_input(cfg);
+    void *f = bind_open(input_path, "w");
+    if (!f) {
+        z::free(input); z::free(input_path); z::free(pre_path);
+        return 0;
+    }
+    bind_fprint(f, input);
+    bind_close(f);
+    z::free(input);
+
+    mangle::StrBuf cmd; cmd.init();
+    if (bind_cpp_cc) {
+        char *q = bind_quote_shell(bind_cpp_cc);
+        cmd.push(q);
+        z::free(q);
+    } else {
+        cmd.push("gcc");
+    }
+    cmd.push(cfg->import_macros ? " -E -dD -xc" : " -E -P -xc");
+    if (cfg->import_docs) cmd.push(" -C");
+    if (bind_cpp_flags) {
+        cmd.push(" ");
+        cmd.push(bind_cpp_flags);
+    }
+    for (size_t i = 0; i < cfg->num_include_dirs; i++) {
+        char *q = bind_quote_shell(cfg->include_dirs[i]);
+        cmd.push(" -I"); cmd.push(q); z::free(q);
+    }
+    for (size_t i = 0; i < cfg->num_defines; i++) {
+        char *q = bind_quote_shell(cfg->defines[i]);
+        cmd.push(" -D"); cmd.push(q); z::free(q);
+    }
+    cmd.push(" -D'__attribute__(...)=' -D__extension__= -D__inline__= -D__inline= -D__restrict= -D__restrict__= -D'__asm__(x)=' -D'__asm(x)='");
+    // The headers read are listed in OUTPUT.d, so builds can skip bindgen
+    // while they are unchanged.
+    mangle::StrBuf dep_name; dep_name.init();
+    dep_name.push(output_path); dep_name.push(".d");
+    char *dq = bind_quote_shell(dep_name.as_str());
+    dep_name.drop();
+    char *iq = bind_quote_shell(input_path);
+    char *pq = bind_quote_shell(pre_path);
+    if (want_deps) { cmd.push(" -MD -MF "); cmd.push(dq); }
+    cmd.push(" "); cmd.push(iq); cmd.push(" -o "); cmd.push(pq);
+    z::free(iq); z::free(pq); z::free(dq);
+    char *command = cmd.take();
+    int status = bind_system(command);
+    z::free(command);
+    if (status == 0) *out_source = bind_read_all(pre_path);
+    fs::remove(input_path);
+    fs::remove(pre_path);
+    z::free(input_path); z::free(pre_path);
+    return status == 0 && *out_source != null;
+}
+
+static char *bind_last_identifier(const char *s, size_t start, size_t end, size_t *out_start) {
+    char *found = null;
+    size_t found_start = 0;
+    size_t i = start;
+    while (i < end) {
+        if (!bind_is_ident_start(s[i])) { i++; continue; }
+        size_t j = i + 1;
+        while (j < end && bind_is_ident_char(s[j])) j++;
+        char *word = bind_slice(s + i, j - i);
+        if (!bind_is_builtin(word)) {
+            if (found) z::free(found);
+            found = word;
+            found_start = i;
+        } else z::free(word);
+        i = j;
+    }
+    if (found && out_start) *out_start = found_start;
+    return found;
+}
+
+static int bind_is_storage(const char *word) {
+    return string::cmp(word, "extern") == 0 || string::cmp(word, "static") == 0
+        || string::cmp(word, "register") == 0 || string::cmp(word, "auto") == 0
+        || string::cmp(word, "inline") == 0 || string::cmp(word, "__inline") == 0
+        || string::cmp(word, "__inline__") == 0 || string::cmp(word, "typedef") == 0;
+}
+
+static char *bind_canonical_builtin(const char *base) {
+    int is_unsigned = bind_has_word(base, "unsigned");
+    int is_signed = bind_has_word(base, "signed");
+    int is_char = bind_has_word(base, "char");
+    int is_short = bind_has_word(base, "short");
+    int is_long = bind_has_word(base, "long");
+    int is_float = bind_has_word(base, "float");
+    int is_double = bind_has_word(base, "double");
+    int is_void = bind_has_word(base, "void");
+    int is_bool = bind_has_word(base, "_Bool");
+    int is_int = bind_has_word(base, "int");
+    if (is_void) return string::dup("void");
+    if (is_bool) return string::dup("bool");
+    if (is_float) return string::dup("float");
+    if (is_double && is_long) return string::dup("long double");
+    if (is_double) return string::dup("double");
+    if (is_char) {
+        if (is_unsigned) return string::dup("unsigned char");
+        return string::dup("char");
+    }
+    if (is_short) return string::dup(is_unsigned ? "unsigned short" : "short");
+    if (is_long) {
+        int count = 0;
+        for (const char *p = base; (p = string::find(p, "long")) != null; p += 4) count++;
+        if (count > 1) return string::dup(is_unsigned ? "unsigned long long" : "long long");
+        return string::dup(is_unsigned ? "unsigned long" : "long");
+    }
+    if (is_int || is_unsigned || is_signed) return string::dup(is_unsigned ? "unsigned int" : "int");
+    return null;
+}
+
+static char *bind_strip_cv(const char *type) {
+    mangle::StrBuf out; out.init();
+    size_t i = 0;
+    while (type[i]) {
+        if (bind_is_ident_start(type[i])) {
+            size_t j = i + 1;
+            while (bind_is_ident_char(type[j])) j++;
+            char *word = bind_slice(type + i, j - i);
+            if (string::cmp(word, "const") != 0 && string::cmp(word, "volatile") != 0) {
+                if (out.len && bind_is_ident_char(out.data[out.len - 1])) out.push_char(' ');
+                out.push(word);
+            }
+            z::free(word);
+            i = j;
+        } else {
+            if (!bind_is_space(type[i]) || (out.len && out.data[out.len - 1] != ' '))
+                out.push_char(type[i]);
+            i++;
+        }
+    }
+    char *result = bind_trim(out.as_str());
+    out.drop();
+    return result;
+}
+
+static int bind_known_typedef(char **names, size_t count, const char *word) {
+    return bind_list_contains(names, count, word);
+}
+
+static int bind_is_function_pointer_decl(const char *decl) {
+    for (const char *p = decl; *p; p++) {
+        if (*p != '(') continue;
+        p++;
+        while (bind_is_space(*p)) p++;
+        if (*p == '*') return 1;
+        if (!*p) break;
+        p--;
+    }
+    return 0;
+}
+
+static char *bind_decl_type(
+    const char *decl,
+    char **typedef_names,
+    size_t num_typedefs,
+    char **struct_z_names,
+    size_t num_struct_z_names,
+    char **out_name,
+    int *out_array
+) {
+    if (out_name) *out_name = null;
+    if (out_array) *out_array = 0;
+    if (bind_is_function_pointer_decl(decl)) return string::dup("c::unknown");
+    size_t n = string::len(decl);
+    size_t name_at = (size_t)-1;
+    char *name = null;
+    int after_tag = 0;
+    int has_base_type = 0;
+    int bracket_depth = 0;
+    size_t i = 0;
+    while (i < n) {
+        if (!bind_is_ident_start(decl[i])) {
+            if (decl[i] == '[') bracket_depth++;
+            else if (decl[i] == ']' && bracket_depth) bracket_depth--;
+            i++;
+            continue;
+        }
+        size_t j = i + 1;
+        while (j < n && bind_is_ident_char(decl[j])) j++;
+        char *word = bind_slice(decl + i, j - i);
+        if (bracket_depth) {
+            z::free(word);
+            i = j;
+            continue;
+        }
+        if (string::cmp(word, "struct") == 0 || string::cmp(word, "union") == 0 || string::cmp(word, "enum") == 0) {
+            after_tag = 1;
+            has_base_type = 1;
+            z::free(word);
+            i = j;
+            continue;
+        }
+        if (after_tag) {
+            after_tag = 0;
+            has_base_type = 1;
+            z::free(word);
+            i = j;
+            continue;
+        }
+        if (bind_known_typedef(typedef_names, num_typedefs, word)) {
+            if (has_base_type) {
+                name_at = i;
+                if (name) z::free(name);
+                name = word;
+            } else {
+                has_base_type = 1;
+                z::free(word);
+            }
+        } else if (!bind_is_builtin(word) && (has_base_type || string::cmp(word, "bool") != 0)) {
+            name_at = i;
+            if (name) z::free(name);
+            name = word;
+        } else {
+            if (string::cmp(word, "const") != 0 && string::cmp(word, "volatile") != 0
+                && string::cmp(word, "restrict") != 0 && string::cmp(word, "__restrict") != 0
+                && string::cmp(word, "__restrict__") != 0 && !bind_is_storage(word))
+                has_base_type = 1;
+            z::free(word);
+        }
+        i = j;
+    }
+
+    mangle::StrBuf raw; raw.init();
+    for (size_t p = 0; p < n; p++) {
+        if (name_at != (size_t)-1 && p == name_at) {
+            while (p < n && bind_is_ident_char(decl[p])) p++;
+            p--;
+            continue;
+        }
+        raw.push_char(decl[p]);
+    }
+    char *raw_type = bind_trim(raw.as_str());
+    raw.drop();
+
+    // Strip declaration storage classes.
+    mangle::StrBuf cleaned; cleaned.init();
+    i = 0;
+    while (raw_type[i]) {
+        if (bind_is_ident_start(raw_type[i])) {
+            size_t j = i + 1;
+            while (bind_is_ident_char(raw_type[j])) j++;
+            char *word = bind_slice(raw_type + i, j - i);
+            if (!bind_is_storage(word)) {
+                if (cleaned.len && bind_is_ident_char(cleaned.data[cleaned.len - 1])) cleaned.push_char(' ');
+                cleaned.push(word);
+            }
+            z::free(word);
+            i = j;
+        } else {
+            if (!bind_is_space(raw_type[i]) || (cleaned.len && cleaned.data[cleaned.len - 1] != ' '))
+                cleaned.push_char(raw_type[i]);
+            i++;
+        }
+    }
+    z::free(raw_type);
+    char *spelling = bind_trim(cleaned.as_str());
+    cleaned.drop();
+
+    // Normalize pointer and array punctuation.
+    mangle::StrBuf normalized; normalized.init();
+    for (i = 0; spelling[i]; i++) {
+        if (spelling[i] == ' ' && (spelling[i+1] == '*' || spelling[i+1] == '[')) continue;
+        if (spelling[i] == '*' && normalized.len && normalized.data[normalized.len-1] == ' ')
+            normalized.len--;
+        normalized.push_char(spelling[i]);
+    }
+    z::free(spelling);
+    spelling = bind_trim(normalized.as_str());
+    normalized.drop();
+
+    // Preserve parameter array dimensions, but remove them while resolving the base type.
+    char *array = string::chr(spelling, '[');
+    if (array && out_array) *out_array = 1;
+    char *base_end = array ? array : spelling + string::len(spelling);
+    size_t ptrs = 0;
+    mangle::StrBuf base_buf; base_buf.init();
+    for (char *p = spelling; p < base_end; p++) {
+        if (*p == '*') {
+            ptrs++;
+            if (base_buf.len && bind_is_ident_char(p[1])) {
+                char last = base_buf.data[base_buf.len - 1];
+                if (bind_is_ident_char(last)) base_buf.push_char(' ');
+            }
+        } else {
+            base_buf.push_char(*p);
+        }
+    }
+    char *base = bind_trim(base_buf.as_str());
+    base_buf.drop();
+    while (*base == ' ') {
+        char *next = base + 1;
+        char *copy = string::dup(next);
+        z::free(base);
+        base = copy;
+    }
+    int is_const = bind_has_word(base, "const");
+    int is_volatile = bind_has_word(base, "volatile");
+    char *unqualified = bind_strip_cv(base);
+    char *canonical = bind_canonical_builtin(unqualified);
+    // C23 leaves `bool` as a keyword; older headers may instead declare it as a typedef.
+    if (!canonical && string::cmp(unqualified, "bool") == 0
+        && !bind_known_typedef(typedef_names, num_typedefs, unqualified)) {
+        canonical = string::dup("bool");
+    }
+    if (!canonical) {
+        if (string::ncmp(unqualified, "struct ", 7) == 0) {
+            char *tag = bind_trim(unqualified + 7);
+            if (bind_list_contains(struct_z_names, num_struct_z_names, tag)) canonical = string::dup(tag);
+            else {
+                mangle::StrBuf t; t.init(); t.push("c::struct_"); t.push(tag);
+                canonical = t.take();
+            }
+            z::free(tag);
+        } else if (string::ncmp(unqualified, "union ", 6) == 0) {
+            char *tag = bind_trim(unqualified + 6);
+            mangle::StrBuf t; t.init(); t.push("c::union_"); t.push(tag);
+            canonical = t.take(); z::free(tag);
+        } else if (string::ncmp(unqualified, "enum ", 5) == 0) {
+            char *tag = bind_trim(unqualified + 5);
+            mangle::StrBuf t; t.init(); t.push("c::enum_"); t.push(tag);
+            canonical = t.take(); z::free(tag);
+        } else {
+            char *alias = bind_trim(unqualified);
+            if (bind_list_contains(struct_z_names, num_struct_z_names, alias)) canonical = string::dup(alias);
+            else if (string::cmp(alias, "__gnuc_va_list") == 0 || string::cmp(alias, "__builtin_va_list") == 0)
+                canonical = string::dup("c::va_list");
+            else if (string::cmp(alias, "_Bool") == 0) canonical = string::dup("bool");
+            else {
+                mangle::StrBuf t; t.init(); t.push("c::"); t.push(alias);
+                canonical = t.take();
+            }
+            z::free(alias);
+        }
+    }
+    if (is_const || is_volatile) {
+        mangle::StrBuf t; t.init();
+        if (is_const) t.push("const ");
+        else if (is_volatile) t.push("volatile ");
+        t.push(canonical);
+        z::free(canonical);
+        canonical = t.take();
+    }
+    z::free(unqualified);
+    z::free(base);
+
+    mangle::StrBuf result; result.init();
+    result.push(canonical);
+    for (size_t p = 0; p < ptrs; p++) result.push_char('*');
+    if (array) {
+        for (const char *p = array; *p; ) {
+            if (*p != '[') { p++; continue; }
+            const char *close = string::chr((char *)p, ']');
+            if (!close) break;
+            result.push_char('[');
+            char *raw_dimension = bind_slice(p + 1, (size_t)(close - p - 1));
+            char *dimension = bind_trim(raw_dimension);
+            z::free(raw_dimension);
+            int numeric = dimension[0] != '\0';
+            for (size_t d = 0; dimension[d]; d++)
+                if (dimension[d] < '0' || dimension[d] > '9') numeric = 0;
+            if (numeric) {
+                result.push(dimension);
+            }
+            z::free(dimension);
+            result.push_char(']');
+            p = close + 1;
+        }
+    }
+    z::free(canonical);
+    z::free(spelling);
+    if (out_name) *out_name = name;
+    else if (name) z::free(name);
+    return result.take();
+}
+
+static char **bind_split_top(const char *s, char delim, size_t *out_count) {
+    vec::Vec<char *> parts = vec::Vec<char *>::new();
+    size_t start = 0;
+    int paren = 0, bracket = 0, brace = 0;
+    char quote = 0;
+    for (size_t i = 0; ; i++) {
+        char c = s[i];
+        if (quote) {
+            if (c == '\\' && s[i+1]) { i++; continue; }
+            if (c == quote) quote = 0;
+        } else if (c == '"' || c == '\'') quote = c;
+        else if (c == '(') paren++;
+        else if (c == ')' && paren) paren--;
+        else if (c == '[') bracket++;
+        else if (c == ']' && bracket) bracket--;
+        else if (c == '{') brace++;
+        else if (c == '}' && brace) brace--;
+        if ((c == delim && !paren && !bracket && !brace && !quote) || c == '\0') {
+            char *part = bind_slice(s + start, i - start);
+            char *trimmed = bind_trim(part);
+            z::free(part);
+            if (trimmed[0]) parts.push(trimmed); else z::free(trimmed);
+            if (!c) break;
+            start = i + 1;
+        }
+        if (!c) break;
+    }
+    *out_count = parts.length;
+    char **out = parts.data;
+    parts.data = null; parts.free();
+    return out;
+}
+
+static void bind_free_strings(char **items, size_t count) {
+    for (size_t i = 0; i < count; i++) z::free(items[i]);
+    if (items) z::free(items);
+}
+
+static void bind_free_function(BindgenFunction *fn) {
+    if (fn->name) z::free(fn->name);
+    if (fn->ret) z::free(fn->ret);
+    if (fn->zname) z::free(fn->zname);
+    bind_free_strings(fn->types, fn->num_params);
+    bind_free_strings(fn->names, fn->num_params);
+}
+
+static void bind_free_struct(BindgenStruct *st) {
+    if (st->name) z::free(st->name);
+    if (st->tag) z::free(st->tag);
+    if (st->zname) z::free(st->zname);
+    bind_free_strings(st->field_types, st->num_fields);
+    bind_free_strings(st->field_names, st->num_fields);
+}
+
+static void bind_push_chars(vec::Vec<char *> *items, char *value) {
+    vec::Vec<char *> local = *items;
+    local.push(value);
+    *items = local;
+}
+
+static void bind_push_records(vec::Vec<void *> *items, void *value) {
+    vec::Vec<void *> local = *items;
+    local.push(value);
+    *items = local;
+}
+
+static int bind_statement_has_tag_body(const char *s, size_t end) {
+    size_t tag_at = 0;
+    const char *kw = null;
+    const char *p = s;
+    while ((p = string::find(p, "struct")) != null && (size_t)(p - s) < end) { kw = p; p += 6; }
+    p = s;
+    while ((p = string::find(p, "union")) != null && (size_t)(p - s) < end) { if (!kw || p > kw) kw = p; p += 5; }
+    p = s;
+    while ((p = string::find(p, "enum")) != null && (size_t)(p - s) < end) { if (!kw || p > kw) kw = p; p += 4; }
+    if (!kw) return 0;
+    tag_at = (size_t)(kw - s);
+    for (size_t i = tag_at; i < end; i++) if (s[i] == ')') return 0;
+    return 1;
+}
+
+static int bind_next_statement(const char *src, size_t n, size_t *cursor, char **out_stmt, size_t *out_start) {
+    size_t start = *cursor;
+    int paren = 0, bracket = 0, brace = 0, skipping_body = 0;
+    char quote = 0;
+    for (size_t i = start; i < n; i++) {
+        char c = src[i];
+        if (quote) {
+            if (c == '\\' && src[i+1]) { i++; continue; }
+            if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '"' || c == '\'') { quote = c; continue; }
+        if (c == '(') { paren++; continue; }
+        if (c == ')' && paren) { paren--; continue; }
+        if (c == '[') { bracket++; continue; }
+        if (c == ']' && bracket) { bracket--; continue; }
+        if (c == '{' && !paren && !bracket && !brace) {
+            if (!bind_statement_has_tag_body(src + start, i - start)) {
+                brace = 1; skipping_body = 1;
+                for (i++; i < n && brace; i++) {
+                    if (src[i] == '"' || src[i] == '\'') {
+                        char q = src[i++];
+                        while (i < n) {
+                            if (src[i] == '\\' && src[i+1]) { i += 2; continue; }
+                            if (src[i++] == q) break;
+                        }
+                        i--;
+                    } else if (src[i] == '{') brace++;
+                    else if (src[i] == '}') brace--;
+                }
+                start = i;
+                paren = 0; bracket = 0; brace = 0; skipping_body = 0; quote = 0;
+                i--;
+                continue;
+            }
+            brace++;
+            continue;
+        }
+        if (c == '{') { brace++; continue; }
+        if (c == '}' && brace) { brace--; continue; }
+        if (c == ';' && !paren && !bracket && !brace) {
+            while (start < i && bind_is_space(src[start])) start++;
+            size_t end = i;
+            while (end > start && bind_is_space(src[end - 1])) end--;
+            *out_start = start;
+            *out_stmt = bind_slice(src + start, end - start);
+            *cursor = i + 1;
+            return 1;
+        }
+    }
+    *cursor = n;
+    return 0;
+}
+
+// A `c::` with no name after it: a type name the header parser did not resolve.
+static int bind_ends_with_scope(const char *type) {
+    size_t n = string::len(type);
+    return n >= 3 && string::cmp(type + n - 3, "c::") == 0;
+}
+
+static int bind_type_supported(const char *type) {
+    return !string::find(type, "unknown") && !string::find(type, "anon_struct")
+        && !string::find(type, "anon_union") && !string::find(type, "anon_enum")
+        && !(string::ncmp(type, "const ", 6) == 0 && string::find(type, "**"))
+        && type[0] && !string::find(type, "c:: ") && !bind_ends_with_scope(type);
+}
+
+static int bind_typedef_is_public(const char *name) {
+    if (!name || !name[0] || name[0] == '_') return 0;
+    for (size_t i = 0; name[i]; i++) {
+        if ((name[i] >= 'A' && name[i] <= 'Z')
+            || (!(name[i] >= 'a' && name[i] <= 'z')
+                && !(name[i] >= '0' && name[i] <= '9')
+                && name[i] != '_'))
+            return 1;
+    }
+    return 0;
+}
+
+static int bind_parse_function(
+    const char *stmt,
+    char **typedef_names,
+    size_t num_typedefs,
+    char **z_structs,
+    size_t num_z_structs,
+    BindgenFunction *out
+) {
+    size_t n = string::len(stmt), open = (size_t)-1;
+    int depth = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (stmt[i] == '(') {
+            if (!depth) { open = i; break; }
+            depth++;
+        }
+    }
+    if (open == (size_t)-1 || !open) return 0;
+    size_t name_at = 0;
+    char *name = bind_last_identifier(stmt, 0, open, &name_at);
+    if (!name || !name[0] || name_at == 0) { if (name) z::free(name); return 0; }
+    // Function pointers have a parenthesis before the function name and are not wrapper declarations.
+    for (size_t i = 0; i < open; i++) if (stmt[i] == '(' || stmt[i] == ')') { z::free(name); return 0; }
+
+    size_t close = open + 1;
+    int paren = 1, bracket = 0;
+    char quote = 0;
+    for (; close < n && paren; close++) {
+        char c = stmt[close];
+        if (quote) {
+            if (c == '\\' && stmt[close+1]) { close++; continue; }
+            if (c == quote) quote = 0;
+        } else if (c == '"' || c == '\'') quote = c;
+        else if (c == '(') paren++;
+        else if (c == ')' && --paren == 0) break;
+        else if (c == '[') bracket++;
+        else if (c == ']' && bracket) bracket--;
+    }
+    if (paren) { z::free(name); return 0; }
+
+    char *ret_decl = bind_slice(stmt, name_at);
+    char *ret_name = null;
+    int ret_array = 0;
+    char *ret = bind_decl_type(ret_decl, typedef_names, num_typedefs, z_structs, num_z_structs, &ret_name, &ret_array);
+    z::free(ret_decl);
+    if (ret_name) z::free(ret_name);
+    if (!bind_type_supported(ret)) { z::free(name); z::free(ret); return 0; }
+
+    char *arg_src = bind_slice(stmt + open + 1, close - open - 1);
+    size_t num_parts = 0;
+    char **parts = bind_split_top(arg_src, ',', &num_parts);
+    z::free(arg_src);
+    if (num_parts == 1 && string::cmp(parts[0], "void") == 0) {
+        bind_free_strings(parts, num_parts); parts = null; num_parts = 0;
+    }
+    vec::Vec<char *> types = vec::Vec<char *>::new();
+    vec::Vec<char *> names = vec::Vec<char *>::new();
+    int variadic = 0;
+    for (size_t i = 0; i < num_parts; i++) {
+        if (string::cmp(parts[i], "...") == 0) { variadic = 1; continue; }
+        char *arg_name = null;
+        int is_array = 0;
+        char *type = bind_decl_type(parts[i], typedef_names, num_typedefs, z_structs, num_z_structs, &arg_name, &is_array);
+        if (!bind_type_supported(type)) {
+            z::free(type); if (arg_name) z::free(arg_name);
+            bind_free_strings(parts, num_parts);
+            bind_free_strings(types.data, types.length); bind_free_strings(names.data, names.length);
+            z::free(name); z::free(ret);
+            return 0;
+        }
+        if (!arg_name) {
+            mangle::StrBuf arg; arg.init(); arg.push("arg");
+            arg.push_size(i); arg_name = arg.take();
+        }
+        types.push(type); names.push(arg_name);
+    }
+    bind_free_strings(parts, num_parts);
+    out->name = name;
+    out->ret = ret;
+    out->types = types.data; out->num_params = types.length; types.data = null; types.free();
+    out->names = names.data; names.data = null; names.free();
+    out->variadic = variadic;
+    out->zname = null;
+    out->emit = 0;
+    return 1;
+}
+
+static void bind_functions_free(vec::Vec<void *> *items) {
+    for (size_t i = 0; i < items->length; i++) {
+        bind_free_function((BindgenFunction *)items->data[i]);
+        z::free(items->data[i]);
+    }
+    vec::Vec<void *> local = *items;
+    local.free();
+    *items = local;
+}
+
+static void bind_typedefs_free(vec::Vec<void *> *items) {
+    for (size_t i = 0; i < items->length; i++) {
+        BindgenTypedef *td = (BindgenTypedef *)items->data[i];
+        z::free(td->name); z::free(td->type); if (td->zname) z::free(td->zname); z::free(td);
+    }
+    vec::Vec<void *> local = *items;
+    local.free();
+    *items = local;
+}
+
+static void bind_globals_free(vec::Vec<void *> *items) {
+    for (size_t i = 0; i < items->length; i++) {
+        BindgenGlobal *g = (BindgenGlobal *)items->data[i];
+        z::free(g->name); z::free(g->type); z::free(g);
+    }
+    vec::Vec<void *> local = *items;
+    local.free();
+    *items = local;
+}
+
+static void bind_structs_free(vec::Vec<void *> *items) {
+    for (size_t i = 0; i < items->length; i++) {
+        bind_free_struct((BindgenStruct *)items->data[i]);
+        z::free(items->data[i]);
+    }
+    vec::Vec<void *> local = *items;
+    local.free();
+    *items = local;
+}
+
+static int bind_function_exists(vec::Vec<void *> *items, const char *name) {
+    for (size_t i = 0; i < items->length; i++)
+        if (string::cmp(((BindgenFunction *)items->data[i])->name, name) == 0) return 1;
+    return 0;
+}
+
+static char *bind_emit_decl(const char *type, const char *name) {
+    char *array = string::chr(type, '[');
+    mangle::StrBuf b; b.init();
+    if (array) {
+        char *base = bind_slice(type, (size_t)(array - type));
+        b.push(base); b.push(" "); b.push(name); b.push(array);
+        z::free(base);
+    } else {
+        b.push(type); b.push(" "); b.push(name);
+    }
+    return b.take();
+}
+
+static int bind_type_uses_struct(const char *type, const char *name) {
+    return string::find(type, name) != null;
+}
+
+static char *bind_struct_tag_from_type(const char *type) {
+    const char *p = string::find(type, "c::struct_");
+    if (!p) return null;
+    p += 10;
+    const char *end = p;
+    while (bind_is_ident_char(*end)) end++;
+    return bind_slice(p, (size_t)(end - p));
+}
+
+static char *bind_alias_from_type(const char *type) {
+    const char *p = string::find(type, "c::");
+    if (!p) return null;
+    p += 3;
+    const char *end = p;
+    while (bind_is_ident_char(*end)) end++;
+    return bind_slice(p, (size_t)(end - p));
+}
+
+static int bind_find_struct(vec::Vec<void *> *items, const char *name) {
+    for (size_t i = 0; i < items->length; i++) {
+        BindgenStruct *st = (BindgenStruct *)items->data[i];
+        if (string::cmp(st->name, name) == 0 || string::cmp(st->tag, name) == 0) return (int)i;
+    }
+    return -1;
+}
+
+// The name declared by a function-pointer declarator: `NAME` in `(*NAME)(...)`.
+static char *bind_function_pointer_name(const char *decl) {
+    for (const char *p = decl; *p; p++) {
+        if (*p != '(') continue;
+        const char *q = p + 1;
+        while (bind_is_space(*q)) q++;
+        if (*q != '*') continue;
+        q++;
+        while (bind_is_space(*q) || *q == '*') q++;
+        const char *start = q;
+        while (bind_is_ident_char(*q)) q++;
+        if (q > start && bind_is_ident_start(*start)) return bind_slice(start, (size_t)(q - start));
+    }
+    return null;
+}
+
+static void bind_collect_typedef_names(
+    const char *src,
+    vec::Vec<char *> *names,
+    vec::Vec<BindgenStatement> *statements,
+    const vec::Vec<BindgenDoc> *docs
+) {
+    size_t length = string::len(src);
+    size_t cursor = 0;
+    size_t start = 0, doc = 0;
+    char *stmt;
+    while (bind_next_statement(src, length, &cursor, &stmt, &start)) {
+        while (doc < docs->length && docs->data[doc].declaration < start) doc++;
+        const char *comment = doc < docs->length && docs->data[doc].declaration == start ? docs->data[doc].text : null;
+        BindgenStatement statement = {stmt, comment};
+        statements->push(statement);
+        if (string::ncmp(stmt, "typedef", 7) == 0) {
+            size_t name_at = 0;
+            char *name = bind_is_function_pointer_decl(stmt) && !string::chr(stmt, '{') ? bind_function_pointer_name(stmt) : null;
+            if (!name) name = bind_last_identifier(stmt, 7, string::len(stmt), &name_at);
+            if (name && !bind_list_contains(names->data, names->length, name)) bind_push_chars(names, name);
+            else if (name) z::free(name);
+        }
+    }
+}
+
+static int bind_adjacent(const char *source, size_t end, size_t start) {
+    int lines = 0;
+    for (size_t i = end; i < start; i++) {
+        if (!bind_is_space(source[i]) || (source[i] == '\n' && ++lines > 1)) return 0;
+    }
+    return 1;
+}
+
+static void bind_docs_free(vec::Vec<BindgenDoc> *docs) {
+    for (size_t i = 0; i < docs->length; i++) z::free(docs->data[i].text);
+    docs->free();
+}
+
+// Keep documentation by declaration offset while masking comments before parsing C.
+static void bind_extract_docs(char *source, vec::Vec<BindgenDoc> *docs) {
+    SyntaxLexer lexer;
+    syntax_lexer_init(&lexer, source);
+    SyntaxToken token;
+    mangle::StrBuf pending; pending.init();
+    size_t end = 0;
+    int last_line = 0;
+    while (1) {
+        syntax_lexer_next(&lexer, &token);
+        if (!token.kind) break;
+        if (token.kind == 1) continue;  // whitespace
+        if (!syntax_token_is_comment(&token)) {
+            if (pending.len && !token.directive_id && source[token.start] != '#' &&
+                bind_adjacent(source, end, token.start)) {
+                BindgenDoc doc = {token.start, pending.take()};
+                docs->push(doc);
+                pending.init();
+            } else {
+                pending.len = 0;
+            }
+            continue;
+        }
+
+        char *p = source + token.start;
+        int leading = 1;
+        for (const char *q = p; q > source && q[-1] != '\n'; q--) {
+            if (!bind_is_space(q[-1])) { leading = 0; break; }
+        }
+        int line = p[1] == '/';
+        int doc = leading && token.length >= 3 &&
+                  (p[2] == '!' || (line ? p[2] == '/' : p[2] == '*')) &&
+                  (token.length == 3 || p[3] != '<');
+        if (!doc || !line || !last_line || !bind_adjacent(source, end, token.start)) pending.len = 0;
+        if (doc) {
+            if (pending.len) pending.push_char('\n');
+            char *raw = bind_slice(p, token.length);
+            pending.push(raw);
+            z::free(raw);
+        }
+        last_line = doc && line;
+        end = token.start + token.length;
+        for (size_t i = 0; i < token.length; i++) if (p[i] != '\n') p[i] = ' ';
+    }
+    pending.drop();
+}
+
+static int bind_parse_struct(
+    const char *stmt,
+    char **typedef_names,
+    size_t num_typedefs,
+    vec::Vec<void *> *structs
+) {
+    const char *kw = string::find(stmt, "struct");
+    const char *union_kw = string::find(stmt, "union");
+    if (!kw || (union_kw && union_kw < kw)) return 0;
+    const char *brace = string::chr((char *)kw, '{');
+    if (!brace) return 0;
+    const char *close = string::rchr(brace, '}');
+    if (!close) return 0;
+    size_t tag_start = 0;
+    char *tag = bind_last_identifier(stmt, 0, (size_t)(brace - stmt), &tag_start);
+    // The final identifier before the body is the tag, unless it is the typedef keyword.
+    if (tag && string::cmp(tag, "typedef") == 0) { z::free(tag); tag = null; }
+    const char *stmt_start = stmt;
+    while (bind_is_space(*stmt_start)) stmt_start++;
+    int is_typedef = string::ncmp(stmt_start, "typedef", 7) == 0;
+    char *alias = null;
+    if (is_typedef) {
+        size_t after = (size_t)(close - stmt) + 1;
+        alias = bind_last_identifier(stmt, after, string::len(stmt), null);
+        if (alias && string::cmp(alias, "typedef") == 0) { z::free(alias); alias = null; }
+    }
+    char *name = alias ? string::dup(alias) : (tag ? string::dup(tag) : null);
+    if (!name) return 0;
+    if (bind_find_struct(structs, name) >= 0) { z::free(name); if (tag) z::free(tag); if (alias) z::free(alias); return 1; }
+
+    char *fields_src = bind_slice(brace + 1, (size_t)(close - brace - 1));
+    size_t num_fields = 0;
+    char **field_decls = bind_split_top(fields_src, ';', &num_fields);
+    z::free(fields_src);
+    vec::Vec<char *> field_types = vec::Vec<char *>::new();
+    vec::Vec<char *> field_names = vec::Vec<char *>::new();
+    int supported = 1;
+    for (size_t i = 0; i < num_fields; i++) {
+        char *field_name = null;
+        int is_array = 0;
+        char *field_type = bind_decl_type(field_decls[i], typedef_names, num_typedefs, null, 0, &field_name, &is_array);
+        if (!field_name) { z::free(field_type); continue; }
+        if (!bind_type_supported(field_type) || string::find(field_type, "c::") || string::find(field_type, "anon_")) supported = 0;
+        field_types.push(field_type);
+        field_names.push(field_name);
+    }
+    bind_free_strings(field_decls, num_fields);
+
+    BindgenStruct *st = (BindgenStruct *)z::malloc(sizeof(BindgenStruct));
+    if (!st) {
+        z::free(name); if (tag) z::free(tag);
+        bind_free_strings(field_types.data, field_types.length);
+        bind_free_strings(field_names.data, field_names.length);
+        field_types.data = null; field_names.data = null;
+        field_types.free(); field_names.free();
+        if (alias) z::free(alias);
+        return 0;
+    }
+    st->name = name;
+    st->tag = tag;
+    st->zname = null;
+    st->field_types = field_types.data; st->num_fields = field_types.length; field_types.data = null; field_types.free();
+    st->field_names = field_names.data; field_names.data = null; field_names.free();
+    st->is_anonymous = tag == null;
+    st->supported = supported && st->num_fields > 0;
+    st->fields_supported = st->supported;
+    if (alias) z::free(alias);
+    bind_push_records(structs, st);
+    return 1;
+}
+
+// `__x` and `_lowercase` names are C library internals (e.g. mingw's `_filbuf`
+// or `_strtok_s_l`): headers declare many that the runtime does not export, and
+// a wrapper would leave the whole binding module with undefined references.
+// They remain reachable as `c::name`.
+static int bind_is_internal(const char *name) {
+    if (name[0] != '_') return 0;
+    return name[1] == '_' || (name[1] >= 'a' && name[1] <= 'z');
+}
+
+static int bind_patterns_match(vec::Vec<BindgenPattern> *list, const char *name) {
+    for (size_t i = 0; i < list->length; i++) {
+        BindgenPattern *p = &list->data[i];
+        if (p->exact ? string::cmp(p->text, name) == 0 : p->re.is_match(name)) return 1;
+    }
+    return 0;
+}
+
+static int bind_is_denied(BindgenConfig *cfg, const char *name) {
+    return bind_patterns_match(&cfg->deny, name);
+}
+
+static int bind_is_allowed(BindgenConfig *cfg, const char *name) {
+    return !cfg->allow.length || bind_patterns_match(&cfg->allow, name);
+}
+
+// Internal names are kept only when `allow` names them exactly.
+static int bind_allow_names(BindgenConfig *cfg, const char *name) {
+    for (size_t i = 0; i < cfg->allow.length; i++)
+        if (cfg->allow.data[i].exact && string::cmp(cfg->allow.data[i].text, name) == 0) return 1;
+    return 0;
+}
+
+static void bind_macro_directive(BindgenConfig *cfg, const char *p, const char *end,
+                                 int *header_depth, vec::Vec<BindgenMacro> *macros) {
+    if (p[0] == '#' && p[1] == ' ') {
+        p += 2;
+        if (*p < '0' || *p > '9') return;
+        while (*p >= '0' && *p <= '9') p++;
+        while (p < end && bind_is_space(*p)) p++;
+        if (p == end || *p != '"') return;
+        // The generated input starts after builtins and implicit preincludes.
+        if (*header_depth < 0) {
+            if (string::ncmp(p, BINDGEN_INPUT_FILE, sizeof(BINDGEN_INPUT_FILE) - 1) == 0) *header_depth = 0;
+            return;
+        }
+        for (p++; p < end && *p != '"'; p++) {
+            if (*p == '\\' && p + 1 < end) p++;
+        }
+        if (p == end) return;
+        for (p++; p < end && bind_is_space(*p); p++) {}
+        // GCC/Clang linemarker flags 1 and 2 enter and leave an include.
+        if (p < end && (p + 1 == end || bind_is_space(p[1]))) {
+            if (*p == '1') (*header_depth)++;
+            else if (*p == '2' && *header_depth > 0) (*header_depth)--;
+        }
+        return;
+    }
+
+    if (*header_depth <= 0) return;
+    int defining = string::ncmp(p, "#define ", 8) == 0;
+    if (!defining && string::ncmp(p, "#undef ", 7) != 0) return;
+    p += defining ? 8 : 7;
+    while (p < end && bind_is_space(*p)) p++;
+    const char *start = p;
+    if (p == end || !bind_is_ident_start(*p)) return;
+    while (p < end && bind_is_ident_char(*p)) p++;
+    char *name = bind_slice(start, (size_t)(p - start));
+    if (!bind_is_allowed(cfg, name) || bind_is_denied(cfg, name) ||
+        (bind_is_internal(name) && !bind_allow_names(cfg, name))) {
+        z::free(name);
+        return;
+    }
+
+    BindgenMacroKind kind = BindgenMacroKind::Undefined;
+    if (defining) {
+        int function_like = p < end && *p == '(';
+        if (function_like) {
+            while (p < end && *p != ')') p++;
+            if (p < end) p++;
+        }
+        while (p < end && bind_is_space(*p)) p++;
+        if (p < end) kind = function_like ? BindgenMacroKind::Function : BindgenMacroKind::Object;
+    }
+    for (size_t i = 0; i < macros->length; i++) {
+        if (string::cmp(macros->data[i].name, name) != 0) continue;
+        macros->data[i].kind = kind;
+        z::free(name);
+        return;
+    }
+    if (kind == BindgenMacroKind::Undefined) z::free(name);
+    else {
+        BindgenMacro macro = {name, kind, null};
+        macros->push(macro);
+    }
+}
+
+// Keep declarations separate from preprocessing directives and track active
+// header macros from the same preprocessing pass.
+static int bind_strip_directives(BindgenConfig *cfg, char *source, vec::Vec<BindgenMacro> *macros) {
+    int header_depth = -1;
+    for (char *line = source; *line;) {
+        char *end = line;
+        while (*end && *end != '\n') end++;
+        const char *p = line;
+        while (p < end && bind_is_space(*p)) p++;
+        if (*p == '#') {
+            if (cfg->import_macros) bind_macro_directive(cfg, p, end, &header_depth, macros);
+            for (char *r = line; r < end; r++) *r = ' ';
+        }
+        line = *end ? end + 1 : end;
+    }
+    return !cfg->import_macros || header_depth >= 0;
+}
+
+static int bind_try_global(
+    const char *stmt,
+    char **typedef_names,
+    size_t num_typedefs,
+    char **z_structs,
+    size_t num_z_structs,
+    vec::Vec<void *> *globals
+) {
+    if (string::find(stmt, "(") || string::find(stmt, "{")) return 0;
+    char *name = null;
+    int is_array = 0;
+    char *type = bind_decl_type(stmt, typedef_names, num_typedefs, z_structs, num_z_structs, &name, &is_array);
+    if (!name || !type || !bind_type_supported(type) || is_array || string::find(type, "[")) {
+        if (name) z::free(name); if (type) z::free(type);
+        return 0;
+    }
+    for (size_t i = 0; i < globals->length; i++) {
+        if (string::cmp(((BindgenGlobal *)globals->data[i])->name, name) == 0) { z::free(name); z::free(type); return 1; }
+    }
+    BindgenGlobal *g = (BindgenGlobal *)z::malloc(sizeof(BindgenGlobal));
+    if (!g) { z::free(name); z::free(type); return 0; }
+    g->name = name; g->type = type; g->is_extern = bind_has_word(stmt, "extern");
+    bind_push_records(globals, g);
+    return 1;
+}
+
+static int bind_parse_typedef(
+    const char *stmt,
+    char **typedef_names,
+    size_t num_typedefs,
+    char **z_structs,
+    size_t num_z_structs,
+    vec::Vec<void *> *typedefs
+) {
+    if (string::ncmp(stmt, "typedef", 7) != 0) return 0;
+    char *name = null;
+    int is_array = 0;
+    char *type = null;
+    const char *body = string::find(stmt, "{");
+    if (body) {
+        const char *close = string::rchr((char *)body, '}');
+        if (!close) return 1;
+        name = bind_last_identifier(stmt, (size_t)(close - stmt) + 1, string::len(stmt), null);
+        if (bind_typedef_is_public(name)) {
+            mangle::StrBuf alias; alias.init(); alias.push("c::"); alias.push(name);
+            type = alias.take();
+        }
+    } else {
+        type = bind_decl_type(stmt, typedef_names, num_typedefs, z_structs, num_z_structs, &name, &is_array);
+    }
+    if (!name || !type || !bind_typedef_is_public(name)
+        || !bind_type_supported(type) || string::find(type, "c::anon_")) {
+        if (name) z::free(name); if (type) z::free(type);
+        return 1;
+    }
+    if (!string::find(type, "*")
+        && (string::ncmp(type, "c::struct_", 10) == 0
+            || string::ncmp(type, "c::union_", 9) == 0
+            || string::ncmp(type, "c::enum_", 8) == 0)) {
+        mangle::StrBuf alias; alias.init(); alias.push("c::"); alias.push(name);
+        z::free(type); type = alias.take();
+    }
+    BindgenTypedef *td = (BindgenTypedef *)z::malloc(sizeof(BindgenTypedef));
+    if (!td) { z::free(name); z::free(type); return 1; }
+    td->name = name; td->type = type; td->zname = null; td->emit = 0;
+    bind_push_records(typedefs, td);
+    return 1;
+}
+
+static void bind_find_structs_for_api(vec::Vec<void *> *functions, vec::Vec<void *> *structs) {
+    for (size_t si = 0; si < structs->length; si++) {
+        BindgenStruct *st = (BindgenStruct *)structs->data[si];
+        int used = 0;
+        int used_by_value = 0;
+        for (size_t fi = 0; fi < functions->length; fi++) {
+            BindgenFunction *fn = (BindgenFunction *)functions->data[fi];
+            if (st->tag) {
+                mangle::StrBuf tag; tag.init(); tag.push("c::struct_"); tag.push(st->tag);
+                char *tag_type = tag.take();
+                if (bind_type_uses_struct(fn->ret, tag_type)) {
+                    if (string::find(fn->ret, "*")) used = 1; else used_by_value = 1;
+                }
+                for (size_t pi = 0; pi < fn->num_params; pi++) {
+                    if (bind_type_uses_struct(fn->types[pi], tag_type)) {
+                        if (string::find(fn->types[pi], "*")) used = 1; else used_by_value = 1;
+                    }
+                }
+                z::free(tag_type);
+            }
+            mangle::StrBuf alias; alias.init(); alias.push("c::"); alias.push(st->name);
+            char *alias_type = alias.take();
+            if (bind_type_uses_struct(fn->ret, alias_type)) {
+                if (string::find(fn->ret, "*")) used = 1; else used_by_value = 1;
+            }
+            for (size_t pi = 0; pi < fn->num_params; pi++) {
+                if (bind_type_uses_struct(fn->types[pi], alias_type)) {
+                    if (string::find(fn->types[pi], "*")) used = 1; else used_by_value = 1;
+                }
+            }
+            z::free(alias_type);
+        }
+        st->supported = st->fields_supported && used && !used_by_value;
+    }
+}
+
+// Whether `type` mentions `c::ident` as a whole name.
+static int bind_type_names(const char *type, const char *ident) {
+    size_t n = string::len(ident);
+    for (const char *p = type; (p = string::find(p, "c::")) != null; p += 3) {
+        if (p > type && bind_is_ident_char(p[-1])) continue;
+        if (string::ncmp(p + 3, ident, n) == 0 && !bind_is_ident_char(p[3 + n])) return 1;
+    }
+    return 0;
+}
+
+// Open-addressing string map (keys and values are borrowed).
+struct BindMap {
+    const char **keys;
+    const char **vals;
+    size_t cap;
+};
+
+static void bind_map_init(BindMap *m, size_t n) {
+    size_t cap = 16;
+    while (cap < n * 2 + 2) cap *= 2;
+    m->cap = cap;
+    m->keys = (const char **)z::calloc(cap, sizeof(const char *));
+    m->vals = (const char **)z::calloc(cap, sizeof(const char *));
+}
+
+static void bind_map_free(BindMap *m) {
+    z::free(m->keys);
+    z::free(m->vals);
+}
+
+static size_t bind_map_slot(BindMap *m, const char *key) {
+    unsigned int h = 2166136261u;
+    for (const char *p = key; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u;
+    size_t mask = m->cap - 1;
+    size_t i = (size_t)h & mask;
+    while (m->keys[i] && string::cmp(m->keys[i], key) != 0) i = (i + 1) & mask;
+    return i;
+}
+
+// Returns 0 (and changes nothing) when `key` is already present.
+static int bind_map_put(BindMap *m, const char *key, const char *val) {
+    size_t i = bind_map_slot(m, key);
+    if (m->keys[i]) return 0;
+    m->keys[i] = key;
+    m->vals[i] = val;
+    return 1;
+}
+
+static const char *bind_map_get(BindMap *m, const char *key) {
+    if (!m || !m->cap) return null;
+    return m->vals[bind_map_slot(m, key)];
+}
+
+// Words a generated name must not be: C and Z keywords, and `c` (the C scope).
+static int bind_reserved(const char *name) {
+    const char *words[] = {
+        "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum",
+        "extern", "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return",
+        "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void",
+        "volatile", "while", "alignof", "asm", "typeof", "offsetof", "static_assert", "bool", "true", "false",
+        "null", "str", "ns", "namespace", "import", "export", "using", "cdep", "cextern", "defer", "implicit",
+        "generic", "interface", "class", "fn", "in", "as", "result", "option", "ok", "err", "some", "none",
+        "self", "test", "expect", "c"
+    };
+    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++)
+        if (string::cmp(name, words[i]) == 0) return 1;
+    return 0;
+}
+
+static int bind_valid_name(const char *name) {
+    return bind_is_identifier(name) && !bind_reserved(name);
+}
+
+// Applies `\l`/`\u` (lower/upper-case the next character) in a rename result.
+static char *bind_apply_case(const char *s) {
+    mangle::StrBuf b; b.init();
+    for (size_t i = 0; s[i]; i++) {
+        if (s[i] == '\\' && (s[i + 1] == 'l' || s[i + 1] == 'u')) {
+            int lower = s[i + 1] == 'l';
+            i += 2;
+            if (!s[i]) break;
+            char ch = s[i];
+            if (lower && ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+            if (!lower && ch >= 'a' && ch <= 'z') ch = (char)(ch - 32);
+            b.push_char(ch);
+            continue;
+        }
+        b.push_char(s[i]);
+    }
+    return b.take();
+}
+
+// The Z name for C symbol `name`: the first matching `rename` rule, else the
+// first matching `strip_*_prefix`. A result that is not a usable identifier
+// (empty, a leading digit, a keyword) keeps the C name.
+static char *bind_z_name(BindgenConfig *cfg, const char *name, int kind) {
+    for (size_t i = 0; i < cfg->renames.length; i++) {
+        BindgenRename *r = &cfg->renames.data[i];
+        if (!r->re.is_match(name)) continue;
+        string::String s = r->re.replace(name, r->replacement);
+        char *out = bind_apply_case(s.cstr());
+        s.free();
+        if (bind_valid_name(out)) return out;
+        z::free(out);
+        return string::dup(name);
+    }
+    int k = cfg->num_strip[kind] ? kind : BIND_ANY;
+    for (size_t i = 0; i < cfg->num_strip[k]; i++) {
+        const char *prefix = cfg->strip[k][i];
+        size_t n = string::len(prefix);
+        if (string::ncmp(name, prefix, n) != 0 || !name[n]) continue;
+        char *out = string::dup(name + n);
+        if (kind == BIND_FN && out[0] >= 'A' && out[0] <= 'Z') out[0] = (char)(out[0] + 32);
+        if (kind == BIND_TYPE && out[0] >= 'a' && out[0] <= 'z') out[0] = (char)(out[0] - 32);
+        if (bind_valid_name(out)) return out;
+        z::free(out);
+        break;
+    }
+    return string::dup(name);
+}
+
+struct BindNameSlot {
+    char **zname;
+    const char *name;
+    int kind;
+};
+
+// Names every emitted symbol. Unrenamed symbols claim their names first; a
+// renamed symbol whose new name is already taken keeps its C name.
+static void bind_assign_names(BindgenConfig *cfg, vec::Vec<BindNameSlot> *slots) {
+    BindMap used;
+    bind_map_init(&used, slots->length);
+    for (size_t i = 0; i < slots->length; i++) {
+        BindNameSlot *s = &slots->data[i];
+        *s->zname = bind_z_name(cfg, s->name, s->kind);
+        if (string::cmp(*s->zname, s->name) == 0) bind_map_put(&used, *s->zname, "");
+    }
+    for (size_t i = 0; i < slots->length; i++) {
+        BindNameSlot *s = &slots->data[i];
+        if (string::cmp(*s->zname, s->name) == 0 || bind_map_put(&used, *s->zname, "")) continue;
+        z::free(*s->zname);
+        *s->zname = string::dup(s->name);
+        bind_map_put(&used, *s->zname, "");
+    }
+    bind_map_free(&used);
+}
+
+// Rewrites `c::` names in `type` to the Z structs and (when `typedefs` is
+// given) Z typedef names emitted for them.
+static char *bind_rewrite_type(const char *type, vec::Vec<void *> *structs, BindMap *typedefs) {
+    mangle::StrBuf out; out.init();
+    for (size_t i = 0; type[i]; ) {
+        if (type[i] == 'c' && type[i+1] == ':' && type[i+2] == ':' && (i == 0 || !bind_is_ident_char(type[i-1]))) {
+            size_t end = i + 3;
+            while (bind_is_ident_char(type[end])) end++;
+            char *native_name = bind_slice(type + i + 3, end - i - 3);
+            char *tag_name = null;
+            if (string::ncmp(native_name, "struct_", 7) == 0)
+                tag_name = string::dup(native_name + 7);
+            BindgenStruct *match = null;
+            for (size_t si = 0; si < structs->length; si++) {
+                BindgenStruct *st = (BindgenStruct *)structs->data[si];
+                if (!st->supported) continue;
+                if (string::cmp(native_name, st->name) == 0
+                    || (tag_name && st->tag && string::cmp(tag_name, st->tag) == 0))
+                { match = st; break; }
+            }
+            const char *alias = match ? null : bind_map_get(typedefs, native_name);
+            if (match) out.push(match->zname);
+            else if (alias) out.push(alias);
+            else { out.push("c::"); out.push(native_name); }
+            if (tag_name) z::free(tag_name);
+            z::free(native_name);
+            i = end;
+        } else out.push_char(type[i++]);
+    }
+    return out.take();
+}
+
+static int bind_z_struct_pointer(const char *type, BindgenStruct *st, size_t *out_ptrs) {
+    const char *p = type;
+    while (string::ncmp(p, "const ", 6) == 0 || string::ncmp(p, "volatile ", 9) == 0) {
+        if (string::ncmp(p, "const ", 6) == 0) p += 6;
+        else p += 9;
+    }
+    size_t n = string::len(p);
+    size_t ptrs = 0;
+    while (n && p[n-1] == '*') { ptrs++; n--; }
+    if (out_ptrs) *out_ptrs = ptrs;
+    return ptrs > 0 && string::ncmp(p, st->zname, n) == 0 && string::len(st->zname) == n;
+}
+
+static char *bind_cast_struct_arg(const char *type, const char *name, vec::Vec<void *> *structs) {
+    for (size_t i = 0; i < structs->length; i++) {
+        BindgenStruct *st = (BindgenStruct *)structs->data[i];
+        size_t ptrs = 0;
+        if (!st->supported || !bind_z_struct_pointer(type, st, &ptrs)) continue;
+        mangle::StrBuf cast; cast.init(); cast.push("(");
+        if (st->is_anonymous) { cast.push("c::"); cast.push(st->name); }
+        else { cast.push("c::struct_"); cast.push(st->tag); }
+        for (size_t p = 0; p < ptrs; p++) cast.push_char('*');
+        cast.push(")"); cast.push(name);
+        return cast.take();
+    }
+    return string::dup(name);
+}
+
+// Whether a wrapper can be written: supported types, and a `v*` variant to
+// forward a variadic function to.
+static int bind_wrapper_possible(BindgenFunction *fn, vec::Vec<void *> *functions) {
+    if (!bind_type_supported(fn->ret)) return 0;
+    for (size_t i = 0; i < fn->num_params; i++) if (!bind_type_supported(fn->types[i])) return 0;
+    if (!fn->variadic) return 1;
+    if (!fn->num_params) return 0;
+    mangle::StrBuf v; v.init(); v.push("v"); v.push(fn->name);
+    int found = bind_function_exists(functions, v.as_str());
+    v.drop();
+    return found;
+}
+
+static char *bind_emit_wrapper(BindgenFunction *fn, vec::Vec<void *> *structs) {
+    mangle::StrBuf out; out.init();
+    out.push(fn->ret); out.push(" "); out.push(fn->zname); out.push("(");
+    if (!fn->num_params && !fn->variadic) out.push("void");
+    for (size_t i = 0; i < fn->num_params; i++) {
+        if (i) out.push(", ");
+        char *decl = bind_emit_decl(fn->types[i], fn->names[i]); out.push(decl); z::free(decl);
+    }
+    if (fn->variadic) {
+        if (fn->num_params) out.push(", ");
+        out.push("...");
+    }
+    out.push(") {\n");
+
+    if (fn->variadic) {
+        size_t last = fn->num_params - 1;
+        out.push("    c::va_list args;\n    c::va_start(args, "); out.push(fn->names[last]); out.push(");\n");
+        if (string::cmp(fn->ret, "void") == 0) {
+            out.push("    c::v"); out.push(fn->name); out.push("(");
+        } else {
+            out.push("    "); out.push(fn->ret); out.push(" ret = c::v"); out.push(fn->name); out.push("(");
+        }
+        for (size_t i = 0; i < fn->num_params; i++) {
+            if (i) out.push(", ");
+            char *arg = bind_cast_struct_arg(fn->types[i], fn->names[i], structs);
+            out.push(arg); z::free(arg);
+        }
+        if (fn->num_params) out.push(", ");
+        out.push("args);\n    c::va_end(args);\n");
+        if (string::cmp(fn->ret, "void") != 0) out.push("    return ret;\n");
+    } else {
+        int cast_ret = 0;
+        for (size_t i = 0; i < structs->length; i++) {
+            size_t ptrs = 0;
+            BindgenStruct *st = (BindgenStruct *)structs->data[i];
+            if (st->supported && bind_z_struct_pointer(fn->ret, st, &ptrs)) cast_ret = 1;
+        }
+        if (string::cmp(fn->ret, "void") != 0) {
+            out.push("    return ");
+            if (cast_ret) { out.push("("); out.push(fn->ret); out.push(")"); }
+        } else out.push("    ");
+        out.push("c::"); out.push(fn->name); out.push("(");
+        for (size_t i = 0; i < fn->num_params; i++) {
+            if (i) out.push(", ");
+            char *arg = bind_cast_struct_arg(fn->types[i], fn->names[i], structs);
+            out.push(arg); z::free(arg);
+        }
+        out.push(");\n");
+    }
+    out.push("}");
+    return out.take();
+}
+
+static int bind_global_emitted(BindgenConfig *cfg, BindgenGlobal *g) {
+    return bind_is_allowed(cfg, g->name) && !bind_is_denied(cfg, g->name);
+}
+
+// Whether an emitted function or global mentions `c::ident`.
+static int bind_api_uses(BindgenConfig *cfg, vec::Vec<void *> *functions, vec::Vec<void *> *globals,
+                         const char *ident) {
+    for (size_t i = 0; i < functions->length; i++) {
+        BindgenFunction *fn = (BindgenFunction *)functions->data[i];
+        if (!fn->emit) continue;
+        if (bind_type_names(fn->ret, ident)) return 1;
+        for (size_t j = 0; j < fn->num_params; j++) if (bind_type_names(fn->types[j], ident)) return 1;
+    }
+    for (size_t i = 0; i < globals->length; i++) {
+        BindgenGlobal *g = (BindgenGlobal *)globals->data[i];
+        if (bind_global_emitted(cfg, g) && bind_type_names(g->type, ident)) return 1;
+    }
+    return 0;
+}
+
+static int bind_struct_named(vec::Vec<void *> *structs, const char *name) {
+    for (size_t i = 0; i < structs->length; i++) {
+        BindgenStruct *st = (BindgenStruct *)structs->data[i];
+        if (st->supported && string::cmp(st->name, name) == 0) return 1;
+    }
+    return 0;
+}
+
+// Decides what is emitted. `allow` selects functions, globals, types and macros;
+// structs and typedefs that an emitted declaration mentions are kept as well,
+// so filtering never leaves a signature naming a type the module lacks.
+// Lower-case typedefs (`size_t`, `uint32_t`) are never emitted and stay `c::`.
+static void bind_select(BindgenConfig *cfg, vec::Vec<void *> *functions, vec::Vec<void *> *typedefs,
+                        vec::Vec<void *> *globals, vec::Vec<void *> *structs) {
+    bind_find_structs_for_api(functions, structs);
+    for (size_t i = 0; i < functions->length; i++) {
+        BindgenFunction *fn = (BindgenFunction *)functions->data[i];
+        fn->emit = bind_is_allowed(cfg, fn->name) && !bind_is_denied(cfg, fn->name)
+                   && (!bind_is_internal(fn->name) || bind_allow_names(cfg, fn->name))
+                   && bind_wrapper_possible(fn, functions);
+    }
+    for (size_t i = 0; i < structs->length; i++) {
+        BindgenStruct *st = (BindgenStruct *)structs->data[i];
+        if (!st->supported) continue;
+        if (bind_is_denied(cfg, st->name)) { st->supported = 0; continue; }
+        if (bind_is_allowed(cfg, st->name) || (st->tag && bind_patterns_match(&cfg->allow, st->tag))) continue;
+        int used = bind_api_uses(cfg, functions, globals, st->name);
+        if (!used && st->tag) {
+            mangle::StrBuf tag; tag.init(); tag.push("struct_"); tag.push(st->tag);
+            used = bind_api_uses(cfg, functions, globals, tag.as_str());
+            tag.drop();
+        }
+        st->supported = used;
+    }
+    for (size_t i = 0; i < typedefs->length; i++) {
+        BindgenTypedef *td = (BindgenTypedef *)typedefs->data[i];
+        td->emit = !bind_is_denied(cfg, td->name) && !bind_struct_named(structs, td->name)
+                   && (bind_is_allowed(cfg, td->name) || bind_api_uses(cfg, functions, globals, td->name));
+    }
+    for (int changed = 1; changed; ) {
+        changed = 0;
+        for (size_t i = 0; i < typedefs->length; i++) {
+            BindgenTypedef *td = (BindgenTypedef *)typedefs->data[i];
+            if (!td->emit) continue;
+            for (size_t j = 0; j < typedefs->length; j++) {
+                BindgenTypedef *dep = (BindgenTypedef *)typedefs->data[j];
+                if (dep->emit || bind_is_denied(cfg, dep->name) || bind_struct_named(structs, dep->name)) continue;
+                if (bind_type_names(td->type, dep->name)) { dep->emit = 1; changed = 1; }
+            }
+        }
+    }
+}
+
+static char *bind_generate_source(
+    BindgenConfig *cfg,
+    vec::Vec<void *> *functions,
+    vec::Vec<void *> *typedefs,
+    vec::Vec<void *> *globals,
+    vec::Vec<void *> *structs,
+    vec::Vec<BindgenMacro> *macros
+) {
+    bind_select(cfg, functions, typedefs, globals, structs);
+
+    vec::Vec<BindNameSlot> slots = vec::Vec<BindNameSlot>::new();
+    for (size_t i = 0; i < functions->length; i++) {
+        BindgenFunction *fn = (BindgenFunction *)functions->data[i];
+        if (fn->emit) { BindNameSlot s = {&fn->zname, fn->name, BIND_FN}; slots.push(s); }
+    }
+    for (size_t i = 0; i < structs->length; i++) {
+        BindgenStruct *st = (BindgenStruct *)structs->data[i];
+        if (st->supported) { BindNameSlot s = {&st->zname, st->name, BIND_TYPE}; slots.push(s); }
+    }
+    for (size_t i = 0; i < typedefs->length; i++) {
+        BindgenTypedef *td = (BindgenTypedef *)typedefs->data[i];
+        if (td->emit) { BindNameSlot s = {&td->zname, td->name, BIND_TYPE}; slots.push(s); }
+    }
+    for (size_t i = 0; i < macros->length; i++) {
+        BindgenMacro *m = &macros->data[i];
+        if (m->kind != BindgenMacroKind::Undefined) { BindNameSlot s = {&m->zname, m->name, BIND_MACRO}; slots.push(s); }
+    }
+    bind_assign_names(cfg, &slots);
+    slots.free();
+
+    // Signatures name the Z structs and typedefs; typedef bodies keep `c::`
+    // spellings so they never depend on one another's order.
+    BindMap aliases;
+    bind_map_init(&aliases, typedefs->length);
+    for (size_t i = 0; i < typedefs->length; i++) {
+        BindgenTypedef *td = (BindgenTypedef *)typedefs->data[i];
+        if (td->emit) bind_map_put(&aliases, td->name, td->zname);
+    }
+    for (size_t i = 0; i < functions->length; i++) {
+        BindgenFunction *fn = (BindgenFunction *)functions->data[i];
+        if (!fn->emit) continue;
+        char *rewritten = bind_rewrite_type(fn->ret, structs, &aliases);
+        z::free(fn->ret); fn->ret = rewritten;
+        for (size_t j = 0; j < fn->num_params; j++) {
+            rewritten = bind_rewrite_type(fn->types[j], structs, &aliases);
+            z::free(fn->types[j]); fn->types[j] = rewritten;
+        }
+    }
+    for (size_t i = 0; i < typedefs->length; i++) {
+        BindgenTypedef *td = (BindgenTypedef *)typedefs->data[i];
+        char *rewritten = bind_rewrite_type(td->type, structs, null);
+        z::free(td->type); td->type = rewritten;
+    }
+    for (size_t i = 0; i < globals->length; i++) {
+        BindgenGlobal *g = (BindgenGlobal *)globals->data[i];
+        char *rewritten = bind_rewrite_type(g->type, structs, &aliases);
+        z::free(g->type); g->type = rewritten;
+    }
+    for (size_t i = 0; i < structs->length; i++) {
+        BindgenStruct *st = (BindgenStruct *)structs->data[i];
+        if (!st->supported) continue;
+        for (size_t j = 0; j < st->num_fields; j++) {
+            char *rewritten = bind_rewrite_type(st->field_types[j], structs, null);
+            z::free(st->field_types[j]); st->field_types[j] = rewritten;
+        }
+    }
+    bind_map_free(&aliases);
+
+    mangle::StrBuf out; out.init();
+    if (cfg->prepend_comment) out.push("// generated by zc bindgen; edit config and regenerate\n");
+    out.push("ns "); out.push(cfg->module); out.push(";\n\n");
+    for (size_t i = 0; i < cfg->num_headers; i++) {
+        out.push("export cdep \""); out.push(cfg->headers[i]); out.push("\";\n");
+    }
+    out.push("\n");
+    size_t emitted = 0;
+    for (size_t i = 0; i < typedefs->length; i++) {
+        BindgenTypedef *td = (BindgenTypedef *)typedefs->data[i];
+        if (!td->emit) continue;
+        out.push("typedef "); out.push(td->type); out.push(" "); out.push(td->zname); out.push(";\n");
+        emitted++;
+    }
+    if (emitted) out.push("\n");
+    for (size_t i = 0; i < structs->length; i++) {
+        BindgenStruct *st = (BindgenStruct *)structs->data[i];
+        if (!st->supported) continue;
+        out.push("struct "); out.push(st->zname); out.push(" {\n");
+        for (size_t j = 0; j < st->num_fields; j++) {
+            char *decl = bind_emit_decl(st->field_types[j], st->field_names[j]);
+            out.push("    "); out.push(decl); out.push(";\n"); z::free(decl);
+        }
+        out.push("};\n\n");
+        emitted++;
+    }
+    for (size_t i = 0; i < globals->length; i++) {
+        BindgenGlobal *g = (BindgenGlobal *)globals->data[i];
+        if (!bind_global_emitted(cfg, g)) continue;
+        if (g->is_extern) out.push("extern ");
+        out.push(g->type); out.push(" c::"); out.push(g->name); out.push(";\n\n");
+        emitted++;
+    }
+    for (size_t i = 0; i < functions->length; i++) {
+        BindgenFunction *fn = (BindgenFunction *)functions->data[i];
+        if (!fn->emit) continue;
+        char *wrapper = bind_emit_wrapper(fn, structs);
+        if (fn->doc) { out.push(fn->doc); out.push("\n"); }
+        out.push(wrapper); out.push("\n\n"); z::free(wrapper);
+        emitted++;
+    }
+    // Put aliases last so their local #define forms cannot rewrite wrappers.
+    for (size_t i = 0; i < macros->length; i++) {
+        const BindgenMacro *m = &macros->data[i];
+        if (m->kind == BindgenMacroKind::Undefined) continue;
+        out.push("#Xdefine "); out.push(m->zname);
+        if (m->kind == BindgenMacroKind::Function) out.push("(...)");
+        out.push(" c::"); out.push(m->name);
+        if (m->kind == BindgenMacroKind::Function) out.push("(__VA_ARGS__)");
+        out.push("\n");
+        emitted++;
+    }
+    if (!emitted)
+        out.push("// no wrappers emitted (check allow/deny and variadic v* availability)\n");
+    return out.take();
+}
+
+static char *bind_default_output(const char *config_path, BindgenConfig *cfg) {
+    if (cfg->output && cfg->output[0]) {
+        if (cfg->output[0] == '/') return string::dup(cfg->output);
+        mangle::StrBuf b; b.init();
+        char *slash = string::rchr(config_path, '/');
+        if (slash) b.push(bind_slice(config_path, (size_t)(slash - config_path) + 1));
+        else b.push("./");
+        b.push(cfg->output);
+        char *out = b.take();
+        return out;
+    }
+    size_t n = string::len(config_path);
+    if (n >= 5 && string::cmp(config_path + n - 5, ".zgen") == 0) {
+        const char *src_part = null;
+        const char *search = config_path;
+        while ((search = string::find(search, "/src/")) != null) {
+            src_part = search;
+            search += 5;
+        }
+        if (src_part) {
+            mangle::StrBuf b; b.init();
+            if (src_part == config_path) b.push("/");
+            else b.push(bind_slice(config_path, (size_t)(src_part - config_path)));
+            b.push("/build/_gen/");
+            b.push(src_part + 5);
+            b.data[b.len - 5] = '\0';
+            b.len -= 5;
+            b.push(".z");
+            return b.take();
+        }
+        char *out = bind_slice(config_path, n - 5);
+        mangle::StrBuf b; b.init(); b.push(out); b.push(".z"); z::free(out);
+        return b.take();
+    }
+    mangle::StrBuf b; b.init(); b.push(config_path); b.push(".z"); return b.take();
+}
+
+// Whether the last bindgen_run changed its output file.
+int bindgen_wrote = 0;
+
+static int bind_file_equals(const char *path, const char *text) {
+    void *f = bind_open(path, "rb");
+    if (!f) return 0;
+    size_t n = string::len(text);
+    char *buf = (char *)z::malloc(n + 2);
+    size_t got = buf ? c::fread(buf, 1, n + 1, (c::FILE *)f) : 0;
+    bind_close(f);
+    int same = buf && got == n && string::ncmp(buf, text, n) == 0;
+    if (buf) z::free(buf);
+    return same;
+}
+
+const char *bindgen_run(const char *config_path, const char *output_override, int stdout_mode) {
+    const char *load_error = null;
+    BindgenConfig *cfg = bind_load_config(config_path, &load_error);
+    if (!cfg) return load_error ? load_error : "failed to load bindgen config";
+    char *output_path = output_override ? string::dup(output_override) : bind_default_output(config_path, cfg);
+    char *slash = string::rchr(output_path, '/');
+    if (slash) {
+        char *parent = bind_slice(output_path, (size_t)(slash - output_path));
+        int mkdir_failed = parent[0] && fs::mkdir_all(parent).error;
+        z::free(parent);
+        if (mkdir_failed) {
+            z::free(output_path); bind_config_free(cfg);
+            return "failed to create bindgen output directory";
+        }
+    }
+    char *preprocessed = null;
+    if (!bind_preprocess(cfg, config_path, output_path, !stdout_mode, &preprocessed)) {
+        z::free(output_path); bind_config_free(cfg);
+        return "C header preprocessing failed";
+    }
+
+    vec::Vec<BindgenDoc> docs = vec::Vec<BindgenDoc>::new();
+    if (cfg->import_docs) bind_extract_docs(preprocessed, &docs);
+    vec::Vec<BindgenMacro> macros = vec::Vec<BindgenMacro>::new();
+    if (!bind_strip_directives(cfg, preprocessed, &macros)) {
+        macros.free();
+        bind_docs_free(&docs);
+        z::free(preprocessed); z::free(output_path); bind_config_free(cfg);
+        return "bindgen.import_macros requires C preprocessor line markers (do not use -P)";
+    }
+    vec::Vec<char *> typedef_names = vec::Vec<char *>::new();
+    vec::Vec<BindgenStatement> statements = vec::Vec<BindgenStatement>::new();
+    bind_collect_typedef_names(preprocessed, &typedef_names, &statements, &docs);
+    vec::Vec<void *> structs = vec::Vec<void *>::new();
+    for (size_t i = 0; i < statements.length; i++)
+        bind_parse_struct(statements.data[i].text, typedef_names.data, typedef_names.length, &structs);
+
+    vec::Vec<void *> functions = vec::Vec<void *>::new();
+    vec::Vec<void *> typedefs = vec::Vec<void *>::new();
+    vec::Vec<void *> globals = vec::Vec<void *>::new();
+    for (size_t i = 0; i < statements.length; i++) {
+        const char *stmt = statements.data[i].text;
+        if (string::ncmp(stmt, "typedef", 7) == 0) {
+            bind_parse_typedef(stmt, typedef_names.data, typedef_names.length, null, 0, &typedefs);
+            continue;
+        }
+        if (string::find(stmt, "{")) continue;
+        BindgenFunction fn;
+        if (bind_parse_function(stmt, typedef_names.data, typedef_names.length, null, 0, &fn)) {
+            fn.doc = statements.data[i].doc;
+            int duplicate = 0;
+            for (size_t j = 0; j < functions.length; j++) {
+                BindgenFunction *old = (BindgenFunction *)functions.data[j];
+                if (string::cmp(old->name, fn.name) == 0 && string::cmp(old->ret, fn.ret) == 0
+                    && old->num_params == fn.num_params && old->variadic == fn.variadic) {
+                    int same = 1;
+                    for (size_t k = 0; k < fn.num_params; k++) if (string::cmp(old->types[k], fn.types[k]) != 0) same = 0;
+                    if (same) {
+                        duplicate = 1;
+                        if (!old->doc) old->doc = fn.doc;
+                        break;
+                    }
+                }
+            }
+            if (duplicate) bind_free_function(&fn);
+            else {
+                BindgenFunction *stored = (BindgenFunction *)z::malloc(sizeof(BindgenFunction));
+                if (!stored) bind_free_function(&fn);
+                else { *stored = fn; functions.push((void *)stored); }
+            }
+        } else {
+            bind_try_global(stmt, typedef_names.data, typedef_names.length, null, 0, &globals);
+        }
+    }
+
+    char *generated = bind_generate_source(cfg, &functions, &typedefs, &globals, &structs, &macros);
+    int success = 1;
+    bindgen_wrote = 0;
+    if (stdout_mode) bind_stdout_write(generated, string::len(generated));
+    else if (!bind_file_equals(output_path, generated)) {
+        // Rewriting identical output would make the generated file look changed.
+        bindgen_wrote = 1;
+        void *f = bind_open(output_path, "w");
+        if (!f) success = 0;
+        else { bind_fprint(f, generated); bind_close(f); }
+    }
+    z::free(generated);
+    bind_functions_free(&functions);
+    bind_typedefs_free(&typedefs);
+    bind_globals_free(&globals);
+    bind_structs_free(&structs);
+    for (size_t i = 0; i < macros.length; i++) {
+        z::free(macros.data[i].name);
+        if (macros.data[i].zname) z::free(macros.data[i].zname);
+    }
+    macros.free();
+    bind_free_strings(typedef_names.data, typedef_names.length);
+    for (size_t i = 0; i < statements.length; i++) z::free(statements.data[i].text);
+    statements.free();
+    bind_docs_free(&docs);
+    z::free(preprocessed); z::free(output_path); bind_config_free(cfg);
+    if (!success) return "failed to write bindgen output";
+    return null;
+}

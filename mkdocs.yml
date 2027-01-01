@@ -1,0 +1,71 @@
+site_name: Z Language
+site_description: Documentation for Z, a headerless, C-compatible systems programming language.
+site_dir: build/docs
+
+theme:
+  name: material
+  logo: assets/z.svg
+  favicon: assets/z.svg
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+  font: false
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.indexes
+    - navigation.footer
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+
+plugins:
+  - search
+
+markdown_extensions:
+  - admonition
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - toc:
+      permalink: true
+      slugify: !!python/object/apply:pymdownx.slugs.slugify {kwds: {case: lower}}
+
+validation:
+  links:
+    anchors: warn
+
+nav:
+  - Overview: README.md
+  - Getting Started: getting-started.md
+  - Language:
+      - Syntax: syntax.md
+      - Modules: modules.md
+      - Types: types.md
+      - Functions: functions.md
+      - Typed Variadics: variadics.md
+      - Macros: macros.md
+      - Error Handling: error-handling.md
+      - C Interop: c-interop.md
+      - ABI: abi.md
+  - Libraries:
+      - Standard Library: stdlib.md
+      - Serialization: serialization.md
+  - Tooling:
+      - Build System: build-system.md
+      - Testing: testing.md
+      - Diagnostics: diagnostics.md
+      - Editor and CLI Tools: tooling.md
+      - Packages and Registries: registry.md

@@ -1,0 +1,2278 @@
+// @lp64
+// @cflags: -O2
+// Generated: division and remainder by constants (strength-reduced by the
+// native optimizer) must agree with division by the same runtime value.
+import z::io;
+
+static long seeds[8];
+static int bad = 0;
+
+static int t_char_2(char x, char dv) {
+    char q = x / (char)2;
+    char r = x % (char)2;
+    if (q != (char)(x / dv) || r != (char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_char_2", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_char_3(char x, char dv) {
+    char q = x / (char)3;
+    char r = x % (char)3;
+    if (q != (char)(x / dv) || r != (char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_char_3", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_char_4(char x, char dv) {
+    char q = x / (char)4;
+    char r = x % (char)4;
+    if (q != (char)(x / dv) || r != (char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_char_4", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_char_5(char x, char dv) {
+    char q = x / (char)5;
+    char r = x % (char)5;
+    if (q != (char)(x / dv) || r != (char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_char_5", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_char_6(char x, char dv) {
+    char q = x / (char)6;
+    char r = x % (char)6;
+    if (q != (char)(x / dv) || r != (char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_char_6", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_char_7(char x, char dv) {
+    char q = x / (char)7;
+    char r = x % (char)7;
+    if (q != (char)(x / dv) || r != (char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_char_7", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_char_9(char x, char dv) {
+    char q = x / (char)9;
+    char r = x % (char)9;
+    if (q != (char)(x / dv) || r != (char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_char_9", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_char_10(char x, char dv) {
+    char q = x / (char)10;
+    char r = x % (char)10;
+    if (q != (char)(x / dv) || r != (char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_char_10", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_char_12(char x, char dv) {
+    char q = x / (char)12;
+    char r = x % (char)12;
+    if (q != (char)(x / dv) || r != (char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_char_12", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_char_16(char x, char dv) {
+    char q = x / (char)16;
+    char r = x % (char)16;
+    if (q != (char)(x / dv) || r != (char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_char_16", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_char_25(char x, char dv) {
+    char q = x / (char)25;
+    char r = x % (char)25;
+    if (q != (char)(x / dv) || r != (char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_char_25", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_char_60(char x, char dv) {
+    char q = x / (char)60;
+    char r = x % (char)60;
+    if (q != (char)(x / dv) || r != (char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_char_60", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_char_100(char x, char dv) {
+    char q = x / (char)100;
+    char r = x % (char)100;
+    if (q != (char)(x / dv) || r != (char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_char_100", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_char_125(char x, char dv) {
+    char q = x / (char)125;
+    char r = x % (char)125;
+    if (q != (char)(x / dv) || r != (char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_char_125", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_char_127(char x, char dv) {
+    char q = x / (char)127;
+    char r = x % (char)127;
+    if (q != (char)(x / dv) || r != (char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_char_127", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_char_m2(char x, char dv) {
+    char q = x / (char)-2;
+    char r = x % (char)-2;
+    if (q != (char)(x / dv) || r != (char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_char_m2", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_char_m3(char x, char dv) {
+    char q = x / (char)-3;
+    char r = x % (char)-3;
+    if (q != (char)(x / dv) || r != (char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_char_m3", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_char_m7(char x, char dv) {
+    char q = x / (char)-7;
+    char r = x % (char)-7;
+    if (q != (char)(x / dv) || r != (char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_char_m7", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_char_m8(char x, char dv) {
+    char q = x / (char)-8;
+    char r = x % (char)-8;
+    if (q != (char)(x / dv) || r != (char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_char_m8", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_char_m10(char x, char dv) {
+    char q = x / (char)-10;
+    char r = x % (char)-10;
+    if (q != (char)(x / dv) || r != (char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_char_m10", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_char_m100(char x, char dv) {
+    char q = x / (char)-100;
+    char r = x % (char)-100;
+    if (q != (char)(x / dv) || r != (char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_char_m100", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_char_m64(char x, char dv) {
+    char q = x / (char)-64;
+    char r = x % (char)-64;
+    if (q != (char)(x / dv) || r != (char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_char_m64", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_char_2(unsigned char x, unsigned char dv) {
+    unsigned char q = x / (unsigned char)2;
+    unsigned char r = x % (unsigned char)2;
+    if (q != (unsigned char)(x / dv) || r != (unsigned char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_char_2", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_char_3(unsigned char x, unsigned char dv) {
+    unsigned char q = x / (unsigned char)3;
+    unsigned char r = x % (unsigned char)3;
+    if (q != (unsigned char)(x / dv) || r != (unsigned char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_char_3", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_char_4(unsigned char x, unsigned char dv) {
+    unsigned char q = x / (unsigned char)4;
+    unsigned char r = x % (unsigned char)4;
+    if (q != (unsigned char)(x / dv) || r != (unsigned char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_char_4", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_char_5(unsigned char x, unsigned char dv) {
+    unsigned char q = x / (unsigned char)5;
+    unsigned char r = x % (unsigned char)5;
+    if (q != (unsigned char)(x / dv) || r != (unsigned char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_char_5", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_char_6(unsigned char x, unsigned char dv) {
+    unsigned char q = x / (unsigned char)6;
+    unsigned char r = x % (unsigned char)6;
+    if (q != (unsigned char)(x / dv) || r != (unsigned char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_char_6", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_char_7(unsigned char x, unsigned char dv) {
+    unsigned char q = x / (unsigned char)7;
+    unsigned char r = x % (unsigned char)7;
+    if (q != (unsigned char)(x / dv) || r != (unsigned char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_char_7", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_char_9(unsigned char x, unsigned char dv) {
+    unsigned char q = x / (unsigned char)9;
+    unsigned char r = x % (unsigned char)9;
+    if (q != (unsigned char)(x / dv) || r != (unsigned char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_char_9", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_char_10(unsigned char x, unsigned char dv) {
+    unsigned char q = x / (unsigned char)10;
+    unsigned char r = x % (unsigned char)10;
+    if (q != (unsigned char)(x / dv) || r != (unsigned char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_char_10", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_char_12(unsigned char x, unsigned char dv) {
+    unsigned char q = x / (unsigned char)12;
+    unsigned char r = x % (unsigned char)12;
+    if (q != (unsigned char)(x / dv) || r != (unsigned char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_char_12", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_char_16(unsigned char x, unsigned char dv) {
+    unsigned char q = x / (unsigned char)16;
+    unsigned char r = x % (unsigned char)16;
+    if (q != (unsigned char)(x / dv) || r != (unsigned char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_char_16", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_char_25(unsigned char x, unsigned char dv) {
+    unsigned char q = x / (unsigned char)25;
+    unsigned char r = x % (unsigned char)25;
+    if (q != (unsigned char)(x / dv) || r != (unsigned char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_char_25", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_char_60(unsigned char x, unsigned char dv) {
+    unsigned char q = x / (unsigned char)60;
+    unsigned char r = x % (unsigned char)60;
+    if (q != (unsigned char)(x / dv) || r != (unsigned char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_char_60", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_char_100(unsigned char x, unsigned char dv) {
+    unsigned char q = x / (unsigned char)100;
+    unsigned char r = x % (unsigned char)100;
+    if (q != (unsigned char)(x / dv) || r != (unsigned char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_char_100", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_char_125(unsigned char x, unsigned char dv) {
+    unsigned char q = x / (unsigned char)125;
+    unsigned char r = x % (unsigned char)125;
+    if (q != (unsigned char)(x / dv) || r != (unsigned char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_char_125", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_char_129(unsigned char x, unsigned char dv) {
+    unsigned char q = x / (unsigned char)129;
+    unsigned char r = x % (unsigned char)129;
+    if (q != (unsigned char)(x / dv) || r != (unsigned char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_char_129", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_char_232(unsigned char x, unsigned char dv) {
+    unsigned char q = x / (unsigned char)232;
+    unsigned char r = x % (unsigned char)232;
+    if (q != (unsigned char)(x / dv) || r != (unsigned char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_char_232", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_char_239(unsigned char x, unsigned char dv) {
+    unsigned char q = x / (unsigned char)239;
+    unsigned char r = x % (unsigned char)239;
+    if (q != (unsigned char)(x / dv) || r != (unsigned char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_char_239", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_char_255(unsigned char x, unsigned char dv) {
+    unsigned char q = x / (unsigned char)255;
+    unsigned char r = x % (unsigned char)255;
+    if (q != (unsigned char)(x / dv) || r != (unsigned char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_char_255", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_char_127(unsigned char x, unsigned char dv) {
+    unsigned char q = x / (unsigned char)127;
+    unsigned char r = x % (unsigned char)127;
+    if (q != (unsigned char)(x / dv) || r != (unsigned char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_char_127", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_char_128(unsigned char x, unsigned char dv) {
+    unsigned char q = x / (unsigned char)128;
+    unsigned char r = x % (unsigned char)128;
+    if (q != (unsigned char)(x / dv) || r != (unsigned char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_char_128", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_char_85(unsigned char x, unsigned char dv) {
+    unsigned char q = x / (unsigned char)85;
+    unsigned char r = x % (unsigned char)85;
+    if (q != (unsigned char)(x / dv) || r != (unsigned char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_char_85", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_char_205(unsigned char x, unsigned char dv) {
+    unsigned char q = x / (unsigned char)205;
+    unsigned char r = x % (unsigned char)205;
+    if (q != (unsigned char)(x / dv) || r != (unsigned char)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_char_205", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_2(short x, short dv) {
+    short q = x / (short)2;
+    short r = x % (short)2;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_2", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_3(short x, short dv) {
+    short q = x / (short)3;
+    short r = x % (short)3;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_3", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_4(short x, short dv) {
+    short q = x / (short)4;
+    short r = x % (short)4;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_4", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_5(short x, short dv) {
+    short q = x / (short)5;
+    short r = x % (short)5;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_5", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_6(short x, short dv) {
+    short q = x / (short)6;
+    short r = x % (short)6;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_6", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_7(short x, short dv) {
+    short q = x / (short)7;
+    short r = x % (short)7;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_7", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_9(short x, short dv) {
+    short q = x / (short)9;
+    short r = x % (short)9;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_9", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_10(short x, short dv) {
+    short q = x / (short)10;
+    short r = x % (short)10;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_10", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_12(short x, short dv) {
+    short q = x / (short)12;
+    short r = x % (short)12;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_12", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_16(short x, short dv) {
+    short q = x / (short)16;
+    short r = x % (short)16;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_16", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_25(short x, short dv) {
+    short q = x / (short)25;
+    short r = x % (short)25;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_25", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_60(short x, short dv) {
+    short q = x / (short)60;
+    short r = x % (short)60;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_60", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_100(short x, short dv) {
+    short q = x / (short)100;
+    short r = x % (short)100;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_100", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_125(short x, short dv) {
+    short q = x / (short)125;
+    short r = x % (short)125;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_125", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_641(short x, short dv) {
+    short q = x / (short)641;
+    short r = x % (short)641;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_641", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_1000(short x, short dv) {
+    short q = x / (short)1000;
+    short r = x % (short)1000;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_1000", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_7919(short x, short dv) {
+    short q = x / (short)7919;
+    short r = x % (short)7919;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_7919", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_32767(short x, short dv) {
+    short q = x / (short)32767;
+    short r = x % (short)32767;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_32767", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_m2(short x, short dv) {
+    short q = x / (short)-2;
+    short r = x % (short)-2;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_m2", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_m3(short x, short dv) {
+    short q = x / (short)-3;
+    short r = x % (short)-3;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_m3", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_m7(short x, short dv) {
+    short q = x / (short)-7;
+    short r = x % (short)-7;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_m7", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_m8(short x, short dv) {
+    short q = x / (short)-8;
+    short r = x % (short)-8;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_m8", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_m10(short x, short dv) {
+    short q = x / (short)-10;
+    short r = x % (short)-10;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_m10", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_m100(short x, short dv) {
+    short q = x / (short)-100;
+    short r = x % (short)-100;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_m100", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_m641(short x, short dv) {
+    short q = x / (short)-641;
+    short r = x % (short)-641;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_m641", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_short_m16384(short x, short dv) {
+    short q = x / (short)-16384;
+    short r = x % (short)-16384;
+    if (q != (short)(x / dv) || r != (short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_short_m16384", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_2(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)2;
+    unsigned short r = x % (unsigned short)2;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_2", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_3(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)3;
+    unsigned short r = x % (unsigned short)3;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_3", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_4(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)4;
+    unsigned short r = x % (unsigned short)4;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_4", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_5(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)5;
+    unsigned short r = x % (unsigned short)5;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_5", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_6(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)6;
+    unsigned short r = x % (unsigned short)6;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_6", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_7(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)7;
+    unsigned short r = x % (unsigned short)7;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_7", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_9(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)9;
+    unsigned short r = x % (unsigned short)9;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_9", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_10(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)10;
+    unsigned short r = x % (unsigned short)10;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_10", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_12(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)12;
+    unsigned short r = x % (unsigned short)12;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_12", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_16(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)16;
+    unsigned short r = x % (unsigned short)16;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_16", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_25(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)25;
+    unsigned short r = x % (unsigned short)25;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_25", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_60(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)60;
+    unsigned short r = x % (unsigned short)60;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_60", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_100(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)100;
+    unsigned short r = x % (unsigned short)100;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_100", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_125(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)125;
+    unsigned short r = x % (unsigned short)125;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_125", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_641(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)641;
+    unsigned short r = x % (unsigned short)641;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_641", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_1000(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)1000;
+    unsigned short r = x % (unsigned short)1000;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_1000", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_7919(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)7919;
+    unsigned short r = x % (unsigned short)7919;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_7919", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_65535(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)65535;
+    unsigned short r = x % (unsigned short)65535;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_65535", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_51719(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)51719;
+    unsigned short r = x % (unsigned short)51719;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_51719", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_32767(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)32767;
+    unsigned short r = x % (unsigned short)32767;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_32767", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_32769(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)32769;
+    unsigned short r = x % (unsigned short)32769;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_32769", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_32768(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)32768;
+    unsigned short r = x % (unsigned short)32768;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_32768", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_21845(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)21845;
+    unsigned short r = x % (unsigned short)21845;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_21845", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_short_52429(unsigned short x, unsigned short dv) {
+    unsigned short q = x / (unsigned short)52429;
+    unsigned short r = x % (unsigned short)52429;
+    if (q != (unsigned short)(x / dv) || r != (unsigned short)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_short_52429", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_2(int x, int dv) {
+    int q = x / (int)2;
+    int r = x % (int)2;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_2", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_3(int x, int dv) {
+    int q = x / (int)3;
+    int r = x % (int)3;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_3", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_4(int x, int dv) {
+    int q = x / (int)4;
+    int r = x % (int)4;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_4", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_5(int x, int dv) {
+    int q = x / (int)5;
+    int r = x % (int)5;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_5", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_6(int x, int dv) {
+    int q = x / (int)6;
+    int r = x % (int)6;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_6", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_7(int x, int dv) {
+    int q = x / (int)7;
+    int r = x % (int)7;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_7", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_9(int x, int dv) {
+    int q = x / (int)9;
+    int r = x % (int)9;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_9", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_10(int x, int dv) {
+    int q = x / (int)10;
+    int r = x % (int)10;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_10", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_12(int x, int dv) {
+    int q = x / (int)12;
+    int r = x % (int)12;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_12", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_16(int x, int dv) {
+    int q = x / (int)16;
+    int r = x % (int)16;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_16", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_25(int x, int dv) {
+    int q = x / (int)25;
+    int r = x % (int)25;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_25", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_60(int x, int dv) {
+    int q = x / (int)60;
+    int r = x % (int)60;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_60", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_100(int x, int dv) {
+    int q = x / (int)100;
+    int r = x % (int)100;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_100", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_125(int x, int dv) {
+    int q = x / (int)125;
+    int r = x % (int)125;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_125", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_641(int x, int dv) {
+    int q = x / (int)641;
+    int r = x % (int)641;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_641", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_1000(int x, int dv) {
+    int q = x / (int)1000;
+    int r = x % (int)1000;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_1000", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_7919(int x, int dv) {
+    int q = x / (int)7919;
+    int r = x % (int)7919;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_7919", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_65535(int x, int dv) {
+    int q = x / (int)65535;
+    int r = x % (int)65535;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_65535", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_65537(int x, int dv) {
+    int q = x / (int)65537;
+    int r = x % (int)65537;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_65537", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_1000000007(int x, int dv) {
+    int q = x / (int)1000000007;
+    int r = x % (int)1000000007;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_1000000007", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_2147483647(int x, int dv) {
+    int q = x / (int)2147483647;
+    int r = x % (int)2147483647;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_2147483647", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_m2(int x, int dv) {
+    int q = x / (int)-2;
+    int r = x % (int)-2;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_m2", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_m3(int x, int dv) {
+    int q = x / (int)-3;
+    int r = x % (int)-3;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_m3", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_m7(int x, int dv) {
+    int q = x / (int)-7;
+    int r = x % (int)-7;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_m7", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_m8(int x, int dv) {
+    int q = x / (int)-8;
+    int r = x % (int)-8;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_m8", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_m10(int x, int dv) {
+    int q = x / (int)-10;
+    int r = x % (int)-10;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_m10", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_m100(int x, int dv) {
+    int q = x / (int)-100;
+    int r = x % (int)-100;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_m100", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_m641(int x, int dv) {
+    int q = x / (int)-641;
+    int r = x % (int)-641;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_m641", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_int_m1073741824(int x, int dv) {
+    int q = x / (int)-1073741824;
+    int r = x % (int)-1073741824;
+    if (q != (int)(x / dv) || r != (int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_int_m1073741824", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_2(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)2;
+    unsigned int r = x % (unsigned int)2;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_2", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_3(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)3;
+    unsigned int r = x % (unsigned int)3;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_3", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_4(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)4;
+    unsigned int r = x % (unsigned int)4;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_4", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_5(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)5;
+    unsigned int r = x % (unsigned int)5;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_5", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_6(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)6;
+    unsigned int r = x % (unsigned int)6;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_6", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_7(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)7;
+    unsigned int r = x % (unsigned int)7;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_7", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_9(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)9;
+    unsigned int r = x % (unsigned int)9;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_9", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_10(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)10;
+    unsigned int r = x % (unsigned int)10;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_10", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_12(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)12;
+    unsigned int r = x % (unsigned int)12;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_12", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_16(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)16;
+    unsigned int r = x % (unsigned int)16;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_16", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_25(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)25;
+    unsigned int r = x % (unsigned int)25;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_25", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_60(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)60;
+    unsigned int r = x % (unsigned int)60;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_60", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_100(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)100;
+    unsigned int r = x % (unsigned int)100;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_100", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_125(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)125;
+    unsigned int r = x % (unsigned int)125;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_125", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_641(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)641;
+    unsigned int r = x % (unsigned int)641;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_641", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_1000(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)1000;
+    unsigned int r = x % (unsigned int)1000;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_1000", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_7919(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)7919;
+    unsigned int r = x % (unsigned int)7919;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_7919", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_65535(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)65535;
+    unsigned int r = x % (unsigned int)65535;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_65535", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_65537(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)65537;
+    unsigned int r = x % (unsigned int)65537;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_65537", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_1000000007(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)1000000007;
+    unsigned int r = x % (unsigned int)1000000007;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_1000000007", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_2147483647(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)2147483647;
+    unsigned int r = x % (unsigned int)2147483647;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_2147483647", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_2147483649(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)2147483649;
+    unsigned int r = x % (unsigned int)2147483649;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_2147483649", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_4294967295(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)4294967295;
+    unsigned int r = x % (unsigned int)4294967295;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_4294967295", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_2147483648(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)2147483648;
+    unsigned int r = x % (unsigned int)2147483648;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_2147483648", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_1431655765(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)1431655765;
+    unsigned int r = x % (unsigned int)1431655765;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_1431655765", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_int_3435973837(unsigned int x, unsigned int dv) {
+    unsigned int q = x / (unsigned int)3435973837;
+    unsigned int r = x % (unsigned int)3435973837;
+    if (q != (unsigned int)(x / dv) || r != (unsigned int)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_int_3435973837", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_2(long x, long dv) {
+    long q = x / (long)2;
+    long r = x % (long)2;
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_2", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_3(long x, long dv) {
+    long q = x / (long)3;
+    long r = x % (long)3;
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_3", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_4(long x, long dv) {
+    long q = x / (long)4;
+    long r = x % (long)4;
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_4", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_5(long x, long dv) {
+    long q = x / (long)5;
+    long r = x % (long)5;
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_5", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_6(long x, long dv) {
+    long q = x / (long)6;
+    long r = x % (long)6;
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_6", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_7(long x, long dv) {
+    long q = x / (long)7;
+    long r = x % (long)7;
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_7", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_9(long x, long dv) {
+    long q = x / (long)9;
+    long r = x % (long)9;
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_9", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_10(long x, long dv) {
+    long q = x / (long)10;
+    long r = x % (long)10;
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_10", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_12(long x, long dv) {
+    long q = x / (long)12;
+    long r = x % (long)12;
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_12", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_16(long x, long dv) {
+    long q = x / (long)16;
+    long r = x % (long)16;
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_16", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_25(long x, long dv) {
+    long q = x / (long)25;
+    long r = x % (long)25;
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_25", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_60(long x, long dv) {
+    long q = x / (long)60;
+    long r = x % (long)60;
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_60", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_100(long x, long dv) {
+    long q = x / (long)100;
+    long r = x % (long)100;
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_100", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_125(long x, long dv) {
+    long q = x / (long)125;
+    long r = x % (long)125;
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_125", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_641(long x, long dv) {
+    long q = x / (long)641;
+    long r = x % (long)641;
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_641", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_1000(long x, long dv) {
+    long q = x / (long)1000;
+    long r = x % (long)1000;
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_1000", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_7919(long x, long dv) {
+    long q = x / (long)7919;
+    long r = x % (long)7919;
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_7919", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_65535(long x, long dv) {
+    long q = x / (long)65535;
+    long r = x % (long)65535;
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_65535", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_65537(long x, long dv) {
+    long q = x / (long)65537;
+    long r = x % (long)65537;
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_65537", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_1000000007(long x, long dv) {
+    long q = x / (long)1000000007;
+    long r = x % (long)1000000007;
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_1000000007", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_9223372036854775807(long x, long dv) {
+    long q = x / (long)9223372036854775807;
+    long r = x % (long)9223372036854775807;
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_9223372036854775807", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_6148914691236517205(long x, long dv) {
+    long q = x / (long)6148914691236517205;
+    long r = x % (long)6148914691236517205;
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_6148914691236517205", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_m2(long x, long dv) {
+    long q = x / (long)(-2);
+    long r = x % (long)(-2);
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_m2", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_m3(long x, long dv) {
+    long q = x / (long)(-3);
+    long r = x % (long)(-3);
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_m3", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_m7(long x, long dv) {
+    long q = x / (long)(-7);
+    long r = x % (long)(-7);
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_m7", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_m8(long x, long dv) {
+    long q = x / (long)(-8);
+    long r = x % (long)(-8);
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_m8", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_m10(long x, long dv) {
+    long q = x / (long)(-10);
+    long r = x % (long)(-10);
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_m10", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_m100(long x, long dv) {
+    long q = x / (long)(-100);
+    long r = x % (long)(-100);
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_m100", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_m641(long x, long dv) {
+    long q = x / (long)(-641);
+    long r = x % (long)(-641);
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_m641", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_long_m4611686018427387904(long x, long dv) {
+    long q = x / (long)(-4611686018427387904);
+    long r = x % (long)(-4611686018427387904);
+    if (q != (long)(x / dv) || r != (long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_long_m4611686018427387904", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_2(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)2UL;
+    unsigned long r = x % (unsigned long)2UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_2", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_3(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)3UL;
+    unsigned long r = x % (unsigned long)3UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_3", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_4(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)4UL;
+    unsigned long r = x % (unsigned long)4UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_4", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_5(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)5UL;
+    unsigned long r = x % (unsigned long)5UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_5", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_6(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)6UL;
+    unsigned long r = x % (unsigned long)6UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_6", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_7(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)7UL;
+    unsigned long r = x % (unsigned long)7UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_7", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_9(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)9UL;
+    unsigned long r = x % (unsigned long)9UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_9", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_10(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)10UL;
+    unsigned long r = x % (unsigned long)10UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_10", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_12(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)12UL;
+    unsigned long r = x % (unsigned long)12UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_12", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_16(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)16UL;
+    unsigned long r = x % (unsigned long)16UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_16", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_25(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)25UL;
+    unsigned long r = x % (unsigned long)25UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_25", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_60(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)60UL;
+    unsigned long r = x % (unsigned long)60UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_60", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_100(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)100UL;
+    unsigned long r = x % (unsigned long)100UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_100", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_125(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)125UL;
+    unsigned long r = x % (unsigned long)125UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_125", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_641(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)641UL;
+    unsigned long r = x % (unsigned long)641UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_641", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_1000(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)1000UL;
+    unsigned long r = x % (unsigned long)1000UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_1000", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_7919(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)7919UL;
+    unsigned long r = x % (unsigned long)7919UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_7919", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_65535(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)65535UL;
+    unsigned long r = x % (unsigned long)65535UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_65535", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_65537(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)65537UL;
+    unsigned long r = x % (unsigned long)65537UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_65537", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_1000000007(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)1000000007UL;
+    unsigned long r = x % (unsigned long)1000000007UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_1000000007", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_9223372036854775807(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)9223372036854775807UL;
+    unsigned long r = x % (unsigned long)9223372036854775807UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_9223372036854775807", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_9223372036854775809(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)9223372036854775809UL;
+    unsigned long r = x % (unsigned long)9223372036854775809UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_9223372036854775809", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_18446744073709551615(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)18446744073709551615UL;
+    unsigned long r = x % (unsigned long)18446744073709551615UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_18446744073709551615", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_9223372036854775808(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)9223372036854775808UL;
+    unsigned long r = x % (unsigned long)9223372036854775808UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_9223372036854775808", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_6148914691236517205(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)6148914691236517205UL;
+    unsigned long r = x % (unsigned long)6148914691236517205UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_6148914691236517205", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static int t_unsigned_long_14757395258967641293(unsigned long x, unsigned long dv) {
+    unsigned long q = x / (unsigned long)14757395258967641293UL;
+    unsigned long r = x % (unsigned long)14757395258967641293UL;
+    if (q != (unsigned long)(x / dv) || r != (unsigned long)(x % dv)) {
+        if (bad++ < 10) io::println("{} {} / {}", "t_unsigned_long_14757395258967641293", (long)x, (long)dv);
+        return 0;
+    }
+    return 1;
+}
+static unsigned long rng = 88172645463325252UL;
+static unsigned long next() { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }
+int c::main(int argc, char **argv) {
+    long z0 = (long)argc - 1;
+    long vals[64];
+    int n = 0;
+    long fixed[16] = {0, 1, -1, 2, -2, 127, -128, 255, 32767, -32768, 65535, 2147483647, -2147483648L, 4294967295L, 9223372036854775807L, -9223372036854775807L - 1};
+    for (int i = 0; i < 16; i++) vals[n++] = fixed[i];
+    for (int i = 0; i < 48; i++) vals[n++] = (long)next();
+    long total = 0;
+    for (int i = 0; i < 64; i++) seeds[i % 8] += vals[i];
+    { char dv = (char)(z0 + (2));
+      for (int i = 0; i < 64; i++) { total += t_char_2((char)vals[i], dv); total += t_char_2((char)((long)dv * (i - 32)), dv); total += t_char_2((char)((long)dv * (i - 32) - 1), dv); } }
+    { char dv = (char)(z0 + (3));
+      for (int i = 0; i < 64; i++) { total += t_char_3((char)vals[i], dv); total += t_char_3((char)((long)dv * (i - 32)), dv); total += t_char_3((char)((long)dv * (i - 32) - 1), dv); } }
+    { char dv = (char)(z0 + (4));
+      for (int i = 0; i < 64; i++) { total += t_char_4((char)vals[i], dv); total += t_char_4((char)((long)dv * (i - 32)), dv); total += t_char_4((char)((long)dv * (i - 32) - 1), dv); } }
+    { char dv = (char)(z0 + (5));
+      for (int i = 0; i < 64; i++) { total += t_char_5((char)vals[i], dv); total += t_char_5((char)((long)dv * (i - 32)), dv); total += t_char_5((char)((long)dv * (i - 32) - 1), dv); } }
+    { char dv = (char)(z0 + (6));
+      for (int i = 0; i < 64; i++) { total += t_char_6((char)vals[i], dv); total += t_char_6((char)((long)dv * (i - 32)), dv); total += t_char_6((char)((long)dv * (i - 32) - 1), dv); } }
+    { char dv = (char)(z0 + (7));
+      for (int i = 0; i < 64; i++) { total += t_char_7((char)vals[i], dv); total += t_char_7((char)((long)dv * (i - 32)), dv); total += t_char_7((char)((long)dv * (i - 32) - 1), dv); } }
+    { char dv = (char)(z0 + (9));
+      for (int i = 0; i < 64; i++) { total += t_char_9((char)vals[i], dv); total += t_char_9((char)((long)dv * (i - 32)), dv); total += t_char_9((char)((long)dv * (i - 32) - 1), dv); } }
+    { char dv = (char)(z0 + (10));
+      for (int i = 0; i < 64; i++) { total += t_char_10((char)vals[i], dv); total += t_char_10((char)((long)dv * (i - 32)), dv); total += t_char_10((char)((long)dv * (i - 32) - 1), dv); } }
+    { char dv = (char)(z0 + (12));
+      for (int i = 0; i < 64; i++) { total += t_char_12((char)vals[i], dv); total += t_char_12((char)((long)dv * (i - 32)), dv); total += t_char_12((char)((long)dv * (i - 32) - 1), dv); } }
+    { char dv = (char)(z0 + (16));
+      for (int i = 0; i < 64; i++) { total += t_char_16((char)vals[i], dv); total += t_char_16((char)((long)dv * (i - 32)), dv); total += t_char_16((char)((long)dv * (i - 32) - 1), dv); } }
+    { char dv = (char)(z0 + (25));
+      for (int i = 0; i < 64; i++) { total += t_char_25((char)vals[i], dv); total += t_char_25((char)((long)dv * (i - 32)), dv); total += t_char_25((char)((long)dv * (i - 32) - 1), dv); } }
+    { char dv = (char)(z0 + (60));
+      for (int i = 0; i < 64; i++) { total += t_char_60((char)vals[i], dv); total += t_char_60((char)((long)dv * (i - 32)), dv); total += t_char_60((char)((long)dv * (i - 32) - 1), dv); } }
+    { char dv = (char)(z0 + (100));
+      for (int i = 0; i < 64; i++) { total += t_char_100((char)vals[i], dv); total += t_char_100((char)((long)dv * (i - 32)), dv); total += t_char_100((char)((long)dv * (i - 32) - 1), dv); } }
+    { char dv = (char)(z0 + (125));
+      for (int i = 0; i < 64; i++) { total += t_char_125((char)vals[i], dv); total += t_char_125((char)((long)dv * (i - 32)), dv); total += t_char_125((char)((long)dv * (i - 32) - 1), dv); } }
+    { char dv = (char)(z0 + (127));
+      for (int i = 0; i < 64; i++) { total += t_char_127((char)vals[i], dv); total += t_char_127((char)((long)dv * (i - 32)), dv); total += t_char_127((char)((long)dv * (i - 32) - 1), dv); } }
+    { char dv = (char)(z0 + (-2));
+      for (int i = 0; i < 64; i++) { total += t_char_m2((char)vals[i], dv); total += t_char_m2((char)((long)dv * (i - 32)), dv); total += t_char_m2((char)((long)dv * (i - 32) - 1), dv); } }
+    { char dv = (char)(z0 + (-3));
+      for (int i = 0; i < 64; i++) { total += t_char_m3((char)vals[i], dv); total += t_char_m3((char)((long)dv * (i - 32)), dv); total += t_char_m3((char)((long)dv * (i - 32) - 1), dv); } }
+    { char dv = (char)(z0 + (-7));
+      for (int i = 0; i < 64; i++) { total += t_char_m7((char)vals[i], dv); total += t_char_m7((char)((long)dv * (i - 32)), dv); total += t_char_m7((char)((long)dv * (i - 32) - 1), dv); } }
+    { char dv = (char)(z0 + (-8));
+      for (int i = 0; i < 64; i++) { total += t_char_m8((char)vals[i], dv); total += t_char_m8((char)((long)dv * (i - 32)), dv); total += t_char_m8((char)((long)dv * (i - 32) - 1), dv); } }
+    { char dv = (char)(z0 + (-10));
+      for (int i = 0; i < 64; i++) { total += t_char_m10((char)vals[i], dv); total += t_char_m10((char)((long)dv * (i - 32)), dv); total += t_char_m10((char)((long)dv * (i - 32) - 1), dv); } }
+    { char dv = (char)(z0 + (-100));
+      for (int i = 0; i < 64; i++) { total += t_char_m100((char)vals[i], dv); total += t_char_m100((char)((long)dv * (i - 32)), dv); total += t_char_m100((char)((long)dv * (i - 32) - 1), dv); } }
+    { char dv = (char)(z0 + (-64));
+      for (int i = 0; i < 64; i++) { total += t_char_m64((char)vals[i], dv); total += t_char_m64((char)((long)dv * (i - 32)), dv); total += t_char_m64((char)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned char dv = (unsigned char)(z0 + (2));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_char_2((unsigned char)vals[i], dv); total += t_unsigned_char_2((unsigned char)((long)dv * (i - 32)), dv); total += t_unsigned_char_2((unsigned char)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned char dv = (unsigned char)(z0 + (3));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_char_3((unsigned char)vals[i], dv); total += t_unsigned_char_3((unsigned char)((long)dv * (i - 32)), dv); total += t_unsigned_char_3((unsigned char)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned char dv = (unsigned char)(z0 + (4));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_char_4((unsigned char)vals[i], dv); total += t_unsigned_char_4((unsigned char)((long)dv * (i - 32)), dv); total += t_unsigned_char_4((unsigned char)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned char dv = (unsigned char)(z0 + (5));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_char_5((unsigned char)vals[i], dv); total += t_unsigned_char_5((unsigned char)((long)dv * (i - 32)), dv); total += t_unsigned_char_5((unsigned char)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned char dv = (unsigned char)(z0 + (6));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_char_6((unsigned char)vals[i], dv); total += t_unsigned_char_6((unsigned char)((long)dv * (i - 32)), dv); total += t_unsigned_char_6((unsigned char)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned char dv = (unsigned char)(z0 + (7));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_char_7((unsigned char)vals[i], dv); total += t_unsigned_char_7((unsigned char)((long)dv * (i - 32)), dv); total += t_unsigned_char_7((unsigned char)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned char dv = (unsigned char)(z0 + (9));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_char_9((unsigned char)vals[i], dv); total += t_unsigned_char_9((unsigned char)((long)dv * (i - 32)), dv); total += t_unsigned_char_9((unsigned char)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned char dv = (unsigned char)(z0 + (10));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_char_10((unsigned char)vals[i], dv); total += t_unsigned_char_10((unsigned char)((long)dv * (i - 32)), dv); total += t_unsigned_char_10((unsigned char)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned char dv = (unsigned char)(z0 + (12));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_char_12((unsigned char)vals[i], dv); total += t_unsigned_char_12((unsigned char)((long)dv * (i - 32)), dv); total += t_unsigned_char_12((unsigned char)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned char dv = (unsigned char)(z0 + (16));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_char_16((unsigned char)vals[i], dv); total += t_unsigned_char_16((unsigned char)((long)dv * (i - 32)), dv); total += t_unsigned_char_16((unsigned char)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned char dv = (unsigned char)(z0 + (25));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_char_25((unsigned char)vals[i], dv); total += t_unsigned_char_25((unsigned char)((long)dv * (i - 32)), dv); total += t_unsigned_char_25((unsigned char)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned char dv = (unsigned char)(z0 + (60));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_char_60((unsigned char)vals[i], dv); total += t_unsigned_char_60((unsigned char)((long)dv * (i - 32)), dv); total += t_unsigned_char_60((unsigned char)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned char dv = (unsigned char)(z0 + (100));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_char_100((unsigned char)vals[i], dv); total += t_unsigned_char_100((unsigned char)((long)dv * (i - 32)), dv); total += t_unsigned_char_100((unsigned char)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned char dv = (unsigned char)(z0 + (125));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_char_125((unsigned char)vals[i], dv); total += t_unsigned_char_125((unsigned char)((long)dv * (i - 32)), dv); total += t_unsigned_char_125((unsigned char)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned char dv = (unsigned char)(z0 + (129));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_char_129((unsigned char)vals[i], dv); total += t_unsigned_char_129((unsigned char)((long)dv * (i - 32)), dv); total += t_unsigned_char_129((unsigned char)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned char dv = (unsigned char)(z0 + (232));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_char_232((unsigned char)vals[i], dv); total += t_unsigned_char_232((unsigned char)((long)dv * (i - 32)), dv); total += t_unsigned_char_232((unsigned char)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned char dv = (unsigned char)(z0 + (239));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_char_239((unsigned char)vals[i], dv); total += t_unsigned_char_239((unsigned char)((long)dv * (i - 32)), dv); total += t_unsigned_char_239((unsigned char)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned char dv = (unsigned char)(z0 + (255));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_char_255((unsigned char)vals[i], dv); total += t_unsigned_char_255((unsigned char)((long)dv * (i - 32)), dv); total += t_unsigned_char_255((unsigned char)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned char dv = (unsigned char)(z0 + (127));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_char_127((unsigned char)vals[i], dv); total += t_unsigned_char_127((unsigned char)((long)dv * (i - 32)), dv); total += t_unsigned_char_127((unsigned char)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned char dv = (unsigned char)(z0 + (128));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_char_128((unsigned char)vals[i], dv); total += t_unsigned_char_128((unsigned char)((long)dv * (i - 32)), dv); total += t_unsigned_char_128((unsigned char)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned char dv = (unsigned char)(z0 + (85));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_char_85((unsigned char)vals[i], dv); total += t_unsigned_char_85((unsigned char)((long)dv * (i - 32)), dv); total += t_unsigned_char_85((unsigned char)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned char dv = (unsigned char)(z0 + (205));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_char_205((unsigned char)vals[i], dv); total += t_unsigned_char_205((unsigned char)((long)dv * (i - 32)), dv); total += t_unsigned_char_205((unsigned char)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (2));
+      for (int i = 0; i < 64; i++) { total += t_short_2((short)vals[i], dv); total += t_short_2((short)((long)dv * (i - 32)), dv); total += t_short_2((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (3));
+      for (int i = 0; i < 64; i++) { total += t_short_3((short)vals[i], dv); total += t_short_3((short)((long)dv * (i - 32)), dv); total += t_short_3((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (4));
+      for (int i = 0; i < 64; i++) { total += t_short_4((short)vals[i], dv); total += t_short_4((short)((long)dv * (i - 32)), dv); total += t_short_4((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (5));
+      for (int i = 0; i < 64; i++) { total += t_short_5((short)vals[i], dv); total += t_short_5((short)((long)dv * (i - 32)), dv); total += t_short_5((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (6));
+      for (int i = 0; i < 64; i++) { total += t_short_6((short)vals[i], dv); total += t_short_6((short)((long)dv * (i - 32)), dv); total += t_short_6((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (7));
+      for (int i = 0; i < 64; i++) { total += t_short_7((short)vals[i], dv); total += t_short_7((short)((long)dv * (i - 32)), dv); total += t_short_7((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (9));
+      for (int i = 0; i < 64; i++) { total += t_short_9((short)vals[i], dv); total += t_short_9((short)((long)dv * (i - 32)), dv); total += t_short_9((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (10));
+      for (int i = 0; i < 64; i++) { total += t_short_10((short)vals[i], dv); total += t_short_10((short)((long)dv * (i - 32)), dv); total += t_short_10((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (12));
+      for (int i = 0; i < 64; i++) { total += t_short_12((short)vals[i], dv); total += t_short_12((short)((long)dv * (i - 32)), dv); total += t_short_12((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (16));
+      for (int i = 0; i < 64; i++) { total += t_short_16((short)vals[i], dv); total += t_short_16((short)((long)dv * (i - 32)), dv); total += t_short_16((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (25));
+      for (int i = 0; i < 64; i++) { total += t_short_25((short)vals[i], dv); total += t_short_25((short)((long)dv * (i - 32)), dv); total += t_short_25((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (60));
+      for (int i = 0; i < 64; i++) { total += t_short_60((short)vals[i], dv); total += t_short_60((short)((long)dv * (i - 32)), dv); total += t_short_60((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (100));
+      for (int i = 0; i < 64; i++) { total += t_short_100((short)vals[i], dv); total += t_short_100((short)((long)dv * (i - 32)), dv); total += t_short_100((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (125));
+      for (int i = 0; i < 64; i++) { total += t_short_125((short)vals[i], dv); total += t_short_125((short)((long)dv * (i - 32)), dv); total += t_short_125((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (641));
+      for (int i = 0; i < 64; i++) { total += t_short_641((short)vals[i], dv); total += t_short_641((short)((long)dv * (i - 32)), dv); total += t_short_641((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (1000));
+      for (int i = 0; i < 64; i++) { total += t_short_1000((short)vals[i], dv); total += t_short_1000((short)((long)dv * (i - 32)), dv); total += t_short_1000((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (7919));
+      for (int i = 0; i < 64; i++) { total += t_short_7919((short)vals[i], dv); total += t_short_7919((short)((long)dv * (i - 32)), dv); total += t_short_7919((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (32767));
+      for (int i = 0; i < 64; i++) { total += t_short_32767((short)vals[i], dv); total += t_short_32767((short)((long)dv * (i - 32)), dv); total += t_short_32767((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (-2));
+      for (int i = 0; i < 64; i++) { total += t_short_m2((short)vals[i], dv); total += t_short_m2((short)((long)dv * (i - 32)), dv); total += t_short_m2((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (-3));
+      for (int i = 0; i < 64; i++) { total += t_short_m3((short)vals[i], dv); total += t_short_m3((short)((long)dv * (i - 32)), dv); total += t_short_m3((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (-7));
+      for (int i = 0; i < 64; i++) { total += t_short_m7((short)vals[i], dv); total += t_short_m7((short)((long)dv * (i - 32)), dv); total += t_short_m7((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (-8));
+      for (int i = 0; i < 64; i++) { total += t_short_m8((short)vals[i], dv); total += t_short_m8((short)((long)dv * (i - 32)), dv); total += t_short_m8((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (-10));
+      for (int i = 0; i < 64; i++) { total += t_short_m10((short)vals[i], dv); total += t_short_m10((short)((long)dv * (i - 32)), dv); total += t_short_m10((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (-100));
+      for (int i = 0; i < 64; i++) { total += t_short_m100((short)vals[i], dv); total += t_short_m100((short)((long)dv * (i - 32)), dv); total += t_short_m100((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (-641));
+      for (int i = 0; i < 64; i++) { total += t_short_m641((short)vals[i], dv); total += t_short_m641((short)((long)dv * (i - 32)), dv); total += t_short_m641((short)((long)dv * (i - 32) - 1), dv); } }
+    { short dv = (short)(z0 + (-16384));
+      for (int i = 0; i < 64; i++) { total += t_short_m16384((short)vals[i], dv); total += t_short_m16384((short)((long)dv * (i - 32)), dv); total += t_short_m16384((short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (2));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_2((unsigned short)vals[i], dv); total += t_unsigned_short_2((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_2((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (3));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_3((unsigned short)vals[i], dv); total += t_unsigned_short_3((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_3((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (4));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_4((unsigned short)vals[i], dv); total += t_unsigned_short_4((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_4((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (5));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_5((unsigned short)vals[i], dv); total += t_unsigned_short_5((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_5((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (6));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_6((unsigned short)vals[i], dv); total += t_unsigned_short_6((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_6((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (7));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_7((unsigned short)vals[i], dv); total += t_unsigned_short_7((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_7((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (9));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_9((unsigned short)vals[i], dv); total += t_unsigned_short_9((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_9((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (10));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_10((unsigned short)vals[i], dv); total += t_unsigned_short_10((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_10((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (12));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_12((unsigned short)vals[i], dv); total += t_unsigned_short_12((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_12((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (16));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_16((unsigned short)vals[i], dv); total += t_unsigned_short_16((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_16((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (25));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_25((unsigned short)vals[i], dv); total += t_unsigned_short_25((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_25((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (60));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_60((unsigned short)vals[i], dv); total += t_unsigned_short_60((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_60((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (100));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_100((unsigned short)vals[i], dv); total += t_unsigned_short_100((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_100((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (125));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_125((unsigned short)vals[i], dv); total += t_unsigned_short_125((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_125((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (641));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_641((unsigned short)vals[i], dv); total += t_unsigned_short_641((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_641((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (1000));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_1000((unsigned short)vals[i], dv); total += t_unsigned_short_1000((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_1000((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (7919));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_7919((unsigned short)vals[i], dv); total += t_unsigned_short_7919((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_7919((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (65535));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_65535((unsigned short)vals[i], dv); total += t_unsigned_short_65535((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_65535((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (51719));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_51719((unsigned short)vals[i], dv); total += t_unsigned_short_51719((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_51719((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (32767));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_32767((unsigned short)vals[i], dv); total += t_unsigned_short_32767((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_32767((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (32769));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_32769((unsigned short)vals[i], dv); total += t_unsigned_short_32769((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_32769((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (32768));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_32768((unsigned short)vals[i], dv); total += t_unsigned_short_32768((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_32768((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (21845));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_21845((unsigned short)vals[i], dv); total += t_unsigned_short_21845((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_21845((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned short dv = (unsigned short)(z0 + (52429));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_short_52429((unsigned short)vals[i], dv); total += t_unsigned_short_52429((unsigned short)((long)dv * (i - 32)), dv); total += t_unsigned_short_52429((unsigned short)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (2));
+      for (int i = 0; i < 64; i++) { total += t_int_2((int)vals[i], dv); total += t_int_2((int)((long)dv * (i - 32)), dv); total += t_int_2((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (3));
+      for (int i = 0; i < 64; i++) { total += t_int_3((int)vals[i], dv); total += t_int_3((int)((long)dv * (i - 32)), dv); total += t_int_3((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (4));
+      for (int i = 0; i < 64; i++) { total += t_int_4((int)vals[i], dv); total += t_int_4((int)((long)dv * (i - 32)), dv); total += t_int_4((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (5));
+      for (int i = 0; i < 64; i++) { total += t_int_5((int)vals[i], dv); total += t_int_5((int)((long)dv * (i - 32)), dv); total += t_int_5((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (6));
+      for (int i = 0; i < 64; i++) { total += t_int_6((int)vals[i], dv); total += t_int_6((int)((long)dv * (i - 32)), dv); total += t_int_6((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (7));
+      for (int i = 0; i < 64; i++) { total += t_int_7((int)vals[i], dv); total += t_int_7((int)((long)dv * (i - 32)), dv); total += t_int_7((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (9));
+      for (int i = 0; i < 64; i++) { total += t_int_9((int)vals[i], dv); total += t_int_9((int)((long)dv * (i - 32)), dv); total += t_int_9((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (10));
+      for (int i = 0; i < 64; i++) { total += t_int_10((int)vals[i], dv); total += t_int_10((int)((long)dv * (i - 32)), dv); total += t_int_10((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (12));
+      for (int i = 0; i < 64; i++) { total += t_int_12((int)vals[i], dv); total += t_int_12((int)((long)dv * (i - 32)), dv); total += t_int_12((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (16));
+      for (int i = 0; i < 64; i++) { total += t_int_16((int)vals[i], dv); total += t_int_16((int)((long)dv * (i - 32)), dv); total += t_int_16((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (25));
+      for (int i = 0; i < 64; i++) { total += t_int_25((int)vals[i], dv); total += t_int_25((int)((long)dv * (i - 32)), dv); total += t_int_25((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (60));
+      for (int i = 0; i < 64; i++) { total += t_int_60((int)vals[i], dv); total += t_int_60((int)((long)dv * (i - 32)), dv); total += t_int_60((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (100));
+      for (int i = 0; i < 64; i++) { total += t_int_100((int)vals[i], dv); total += t_int_100((int)((long)dv * (i - 32)), dv); total += t_int_100((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (125));
+      for (int i = 0; i < 64; i++) { total += t_int_125((int)vals[i], dv); total += t_int_125((int)((long)dv * (i - 32)), dv); total += t_int_125((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (641));
+      for (int i = 0; i < 64; i++) { total += t_int_641((int)vals[i], dv); total += t_int_641((int)((long)dv * (i - 32)), dv); total += t_int_641((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (1000));
+      for (int i = 0; i < 64; i++) { total += t_int_1000((int)vals[i], dv); total += t_int_1000((int)((long)dv * (i - 32)), dv); total += t_int_1000((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (7919));
+      for (int i = 0; i < 64; i++) { total += t_int_7919((int)vals[i], dv); total += t_int_7919((int)((long)dv * (i - 32)), dv); total += t_int_7919((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (65535));
+      for (int i = 0; i < 64; i++) { total += t_int_65535((int)vals[i], dv); total += t_int_65535((int)((long)dv * (i - 32)), dv); total += t_int_65535((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (65537));
+      for (int i = 0; i < 64; i++) { total += t_int_65537((int)vals[i], dv); total += t_int_65537((int)((long)dv * (i - 32)), dv); total += t_int_65537((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (1000000007));
+      for (int i = 0; i < 64; i++) { total += t_int_1000000007((int)vals[i], dv); total += t_int_1000000007((int)((long)dv * (i - 32)), dv); total += t_int_1000000007((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (2147483647));
+      for (int i = 0; i < 64; i++) { total += t_int_2147483647((int)vals[i], dv); total += t_int_2147483647((int)((long)dv * (i - 32)), dv); total += t_int_2147483647((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (-2));
+      for (int i = 0; i < 64; i++) { total += t_int_m2((int)vals[i], dv); total += t_int_m2((int)((long)dv * (i - 32)), dv); total += t_int_m2((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (-3));
+      for (int i = 0; i < 64; i++) { total += t_int_m3((int)vals[i], dv); total += t_int_m3((int)((long)dv * (i - 32)), dv); total += t_int_m3((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (-7));
+      for (int i = 0; i < 64; i++) { total += t_int_m7((int)vals[i], dv); total += t_int_m7((int)((long)dv * (i - 32)), dv); total += t_int_m7((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (-8));
+      for (int i = 0; i < 64; i++) { total += t_int_m8((int)vals[i], dv); total += t_int_m8((int)((long)dv * (i - 32)), dv); total += t_int_m8((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (-10));
+      for (int i = 0; i < 64; i++) { total += t_int_m10((int)vals[i], dv); total += t_int_m10((int)((long)dv * (i - 32)), dv); total += t_int_m10((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (-100));
+      for (int i = 0; i < 64; i++) { total += t_int_m100((int)vals[i], dv); total += t_int_m100((int)((long)dv * (i - 32)), dv); total += t_int_m100((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (-641));
+      for (int i = 0; i < 64; i++) { total += t_int_m641((int)vals[i], dv); total += t_int_m641((int)((long)dv * (i - 32)), dv); total += t_int_m641((int)((long)dv * (i - 32) - 1), dv); } }
+    { int dv = (int)(z0 + (-1073741824));
+      for (int i = 0; i < 64; i++) { total += t_int_m1073741824((int)vals[i], dv); total += t_int_m1073741824((int)((long)dv * (i - 32)), dv); total += t_int_m1073741824((int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (2));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_2((unsigned int)vals[i], dv); total += t_unsigned_int_2((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_2((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (3));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_3((unsigned int)vals[i], dv); total += t_unsigned_int_3((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_3((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (4));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_4((unsigned int)vals[i], dv); total += t_unsigned_int_4((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_4((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (5));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_5((unsigned int)vals[i], dv); total += t_unsigned_int_5((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_5((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (6));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_6((unsigned int)vals[i], dv); total += t_unsigned_int_6((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_6((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (7));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_7((unsigned int)vals[i], dv); total += t_unsigned_int_7((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_7((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (9));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_9((unsigned int)vals[i], dv); total += t_unsigned_int_9((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_9((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (10));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_10((unsigned int)vals[i], dv); total += t_unsigned_int_10((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_10((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (12));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_12((unsigned int)vals[i], dv); total += t_unsigned_int_12((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_12((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (16));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_16((unsigned int)vals[i], dv); total += t_unsigned_int_16((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_16((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (25));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_25((unsigned int)vals[i], dv); total += t_unsigned_int_25((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_25((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (60));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_60((unsigned int)vals[i], dv); total += t_unsigned_int_60((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_60((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (100));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_100((unsigned int)vals[i], dv); total += t_unsigned_int_100((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_100((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (125));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_125((unsigned int)vals[i], dv); total += t_unsigned_int_125((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_125((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (641));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_641((unsigned int)vals[i], dv); total += t_unsigned_int_641((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_641((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (1000));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_1000((unsigned int)vals[i], dv); total += t_unsigned_int_1000((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_1000((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (7919));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_7919((unsigned int)vals[i], dv); total += t_unsigned_int_7919((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_7919((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (65535));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_65535((unsigned int)vals[i], dv); total += t_unsigned_int_65535((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_65535((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (65537));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_65537((unsigned int)vals[i], dv); total += t_unsigned_int_65537((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_65537((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (1000000007));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_1000000007((unsigned int)vals[i], dv); total += t_unsigned_int_1000000007((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_1000000007((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (2147483647));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_2147483647((unsigned int)vals[i], dv); total += t_unsigned_int_2147483647((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_2147483647((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (2147483649));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_2147483649((unsigned int)vals[i], dv); total += t_unsigned_int_2147483649((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_2147483649((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (4294967295));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_4294967295((unsigned int)vals[i], dv); total += t_unsigned_int_4294967295((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_4294967295((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (2147483648));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_2147483648((unsigned int)vals[i], dv); total += t_unsigned_int_2147483648((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_2147483648((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (1431655765));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_1431655765((unsigned int)vals[i], dv); total += t_unsigned_int_1431655765((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_1431655765((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned int dv = (unsigned int)(z0 + (3435973837));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_int_3435973837((unsigned int)vals[i], dv); total += t_unsigned_int_3435973837((unsigned int)((long)dv * (i - 32)), dv); total += t_unsigned_int_3435973837((unsigned int)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + (2));
+      for (int i = 0; i < 64; i++) { total += t_long_2((long)vals[i], dv); total += t_long_2((long)((long)dv * (i - 32)), dv); total += t_long_2((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + (3));
+      for (int i = 0; i < 64; i++) { total += t_long_3((long)vals[i], dv); total += t_long_3((long)((long)dv * (i - 32)), dv); total += t_long_3((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + (4));
+      for (int i = 0; i < 64; i++) { total += t_long_4((long)vals[i], dv); total += t_long_4((long)((long)dv * (i - 32)), dv); total += t_long_4((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + (5));
+      for (int i = 0; i < 64; i++) { total += t_long_5((long)vals[i], dv); total += t_long_5((long)((long)dv * (i - 32)), dv); total += t_long_5((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + (6));
+      for (int i = 0; i < 64; i++) { total += t_long_6((long)vals[i], dv); total += t_long_6((long)((long)dv * (i - 32)), dv); total += t_long_6((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + (7));
+      for (int i = 0; i < 64; i++) { total += t_long_7((long)vals[i], dv); total += t_long_7((long)((long)dv * (i - 32)), dv); total += t_long_7((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + (9));
+      for (int i = 0; i < 64; i++) { total += t_long_9((long)vals[i], dv); total += t_long_9((long)((long)dv * (i - 32)), dv); total += t_long_9((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + (10));
+      for (int i = 0; i < 64; i++) { total += t_long_10((long)vals[i], dv); total += t_long_10((long)((long)dv * (i - 32)), dv); total += t_long_10((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + (12));
+      for (int i = 0; i < 64; i++) { total += t_long_12((long)vals[i], dv); total += t_long_12((long)((long)dv * (i - 32)), dv); total += t_long_12((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + (16));
+      for (int i = 0; i < 64; i++) { total += t_long_16((long)vals[i], dv); total += t_long_16((long)((long)dv * (i - 32)), dv); total += t_long_16((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + (25));
+      for (int i = 0; i < 64; i++) { total += t_long_25((long)vals[i], dv); total += t_long_25((long)((long)dv * (i - 32)), dv); total += t_long_25((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + (60));
+      for (int i = 0; i < 64; i++) { total += t_long_60((long)vals[i], dv); total += t_long_60((long)((long)dv * (i - 32)), dv); total += t_long_60((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + (100));
+      for (int i = 0; i < 64; i++) { total += t_long_100((long)vals[i], dv); total += t_long_100((long)((long)dv * (i - 32)), dv); total += t_long_100((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + (125));
+      for (int i = 0; i < 64; i++) { total += t_long_125((long)vals[i], dv); total += t_long_125((long)((long)dv * (i - 32)), dv); total += t_long_125((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + (641));
+      for (int i = 0; i < 64; i++) { total += t_long_641((long)vals[i], dv); total += t_long_641((long)((long)dv * (i - 32)), dv); total += t_long_641((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + (1000));
+      for (int i = 0; i < 64; i++) { total += t_long_1000((long)vals[i], dv); total += t_long_1000((long)((long)dv * (i - 32)), dv); total += t_long_1000((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + (7919));
+      for (int i = 0; i < 64; i++) { total += t_long_7919((long)vals[i], dv); total += t_long_7919((long)((long)dv * (i - 32)), dv); total += t_long_7919((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + (65535));
+      for (int i = 0; i < 64; i++) { total += t_long_65535((long)vals[i], dv); total += t_long_65535((long)((long)dv * (i - 32)), dv); total += t_long_65535((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + (65537));
+      for (int i = 0; i < 64; i++) { total += t_long_65537((long)vals[i], dv); total += t_long_65537((long)((long)dv * (i - 32)), dv); total += t_long_65537((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + (1000000007));
+      for (int i = 0; i < 64; i++) { total += t_long_1000000007((long)vals[i], dv); total += t_long_1000000007((long)((long)dv * (i - 32)), dv); total += t_long_1000000007((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + (9223372036854775807));
+      for (int i = 0; i < 64; i++) { total += t_long_9223372036854775807((long)vals[i], dv); total += t_long_9223372036854775807((long)((long)dv * (i - 32)), dv); total += t_long_9223372036854775807((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + (6148914691236517205));
+      for (int i = 0; i < 64; i++) { total += t_long_6148914691236517205((long)vals[i], dv); total += t_long_6148914691236517205((long)((long)dv * (i - 32)), dv); total += t_long_6148914691236517205((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + ((-2)));
+      for (int i = 0; i < 64; i++) { total += t_long_m2((long)vals[i], dv); total += t_long_m2((long)((long)dv * (i - 32)), dv); total += t_long_m2((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + ((-3)));
+      for (int i = 0; i < 64; i++) { total += t_long_m3((long)vals[i], dv); total += t_long_m3((long)((long)dv * (i - 32)), dv); total += t_long_m3((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + ((-7)));
+      for (int i = 0; i < 64; i++) { total += t_long_m7((long)vals[i], dv); total += t_long_m7((long)((long)dv * (i - 32)), dv); total += t_long_m7((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + ((-8)));
+      for (int i = 0; i < 64; i++) { total += t_long_m8((long)vals[i], dv); total += t_long_m8((long)((long)dv * (i - 32)), dv); total += t_long_m8((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + ((-10)));
+      for (int i = 0; i < 64; i++) { total += t_long_m10((long)vals[i], dv); total += t_long_m10((long)((long)dv * (i - 32)), dv); total += t_long_m10((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + ((-100)));
+      for (int i = 0; i < 64; i++) { total += t_long_m100((long)vals[i], dv); total += t_long_m100((long)((long)dv * (i - 32)), dv); total += t_long_m100((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + ((-641)));
+      for (int i = 0; i < 64; i++) { total += t_long_m641((long)vals[i], dv); total += t_long_m641((long)((long)dv * (i - 32)), dv); total += t_long_m641((long)((long)dv * (i - 32) - 1), dv); } }
+    { long dv = (long)(z0 + ((-4611686018427387904)));
+      for (int i = 0; i < 64; i++) { total += t_long_m4611686018427387904((long)vals[i], dv); total += t_long_m4611686018427387904((long)((long)dv * (i - 32)), dv); total += t_long_m4611686018427387904((long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (2UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_2((unsigned long)vals[i], dv); total += t_unsigned_long_2((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_2((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (3UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_3((unsigned long)vals[i], dv); total += t_unsigned_long_3((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_3((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (4UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_4((unsigned long)vals[i], dv); total += t_unsigned_long_4((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_4((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (5UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_5((unsigned long)vals[i], dv); total += t_unsigned_long_5((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_5((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (6UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_6((unsigned long)vals[i], dv); total += t_unsigned_long_6((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_6((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (7UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_7((unsigned long)vals[i], dv); total += t_unsigned_long_7((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_7((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (9UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_9((unsigned long)vals[i], dv); total += t_unsigned_long_9((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_9((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (10UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_10((unsigned long)vals[i], dv); total += t_unsigned_long_10((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_10((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (12UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_12((unsigned long)vals[i], dv); total += t_unsigned_long_12((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_12((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (16UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_16((unsigned long)vals[i], dv); total += t_unsigned_long_16((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_16((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (25UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_25((unsigned long)vals[i], dv); total += t_unsigned_long_25((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_25((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (60UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_60((unsigned long)vals[i], dv); total += t_unsigned_long_60((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_60((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (100UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_100((unsigned long)vals[i], dv); total += t_unsigned_long_100((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_100((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (125UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_125((unsigned long)vals[i], dv); total += t_unsigned_long_125((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_125((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (641UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_641((unsigned long)vals[i], dv); total += t_unsigned_long_641((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_641((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (1000UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_1000((unsigned long)vals[i], dv); total += t_unsigned_long_1000((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_1000((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (7919UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_7919((unsigned long)vals[i], dv); total += t_unsigned_long_7919((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_7919((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (65535UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_65535((unsigned long)vals[i], dv); total += t_unsigned_long_65535((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_65535((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (65537UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_65537((unsigned long)vals[i], dv); total += t_unsigned_long_65537((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_65537((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (1000000007UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_1000000007((unsigned long)vals[i], dv); total += t_unsigned_long_1000000007((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_1000000007((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (9223372036854775807UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_9223372036854775807((unsigned long)vals[i], dv); total += t_unsigned_long_9223372036854775807((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_9223372036854775807((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (9223372036854775809UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_9223372036854775809((unsigned long)vals[i], dv); total += t_unsigned_long_9223372036854775809((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_9223372036854775809((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (18446744073709551615UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_18446744073709551615((unsigned long)vals[i], dv); total += t_unsigned_long_18446744073709551615((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_18446744073709551615((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (9223372036854775808UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_9223372036854775808((unsigned long)vals[i], dv); total += t_unsigned_long_9223372036854775808((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_9223372036854775808((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (6148914691236517205UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_6148914691236517205((unsigned long)vals[i], dv); total += t_unsigned_long_6148914691236517205((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_6148914691236517205((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    { unsigned long dv = (unsigned long)(z0 + (14757395258967641293UL));
+      for (int i = 0; i < 64; i++) { total += t_unsigned_long_14757395258967641293((unsigned long)vals[i], dv); total += t_unsigned_long_14757395258967641293((unsigned long)((long)dv * (i - 32)), dv); total += t_unsigned_long_14757395258967641293((unsigned long)((long)dv * (i - 32) - 1), dv); } }
+    io::println("checks {} bad {}", total, bad);
+    return 0;
+}

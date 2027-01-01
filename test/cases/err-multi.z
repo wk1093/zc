@@ -1,0 +1,11 @@
+// @error
+// @backends: llvm c native
+struct Point { int x; int y; };
+int add(int a, int b) { return a + b; }
+char *name_of(Point *p) { return p->x; }
+int c::main() {
+    int count = add(1, 2, 3);
+    add("hello", count);
+    Pont r;
+    return cout;
+}

@@ -1,0 +1,10 @@
+c = 9 12 15
+dot = 32, cross.z = -3
+c = 100 14 18 len=5
+eq 1 ne 1
+p = 3 4 5 1
+has 1 q = 1 1 1 1
+det 24 16
+iv -3 4
+z::linalg::vec3 { x: 1, y: 2, z: 3 }
+new 5 -6 1 1.5 4

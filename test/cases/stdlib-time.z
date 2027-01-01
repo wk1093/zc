@@ -1,0 +1,24 @@
+import z::io;
+import z::time;
+
+int c::main() {
+    time::Duration d = time::Duration::millis(1500);
+    io::println("{} s, {} ms, {} us, {:.2} s", d.as_secs(), d.as_millis(), d.as_micros(), d.as_secs_f());
+    io::println("{} ns", time::Duration::secs(2).plus(time::Duration::micros(3)).minus(time::Duration::nanos(1)).as_nanos());
+    io::println("{} ms", time::Duration::secs_f(0.25).as_millis());
+
+    time::Instant start = time::Instant::now();
+    time::sleep(time::Duration::millis(20));
+    long long waited = start.elapsed().as_millis();
+    io::println("slept {}", waited >= 20 && waited < 2000);
+    io::println("later {}", time::Instant::now().since(start).as_nanos() > 0);
+
+    io::println("wall clock after 2020 {}", time::unix_secs() > 1577836800LL);
+    time::DateTime t = time::utc(951782400LL).unwrap();   // 2000-02-29 00:00:00 UTC
+    io::println("{}-{}-{} weekday {} yearday {}", t.year, t.month, t.day, t.weekday, t.yearday);
+    char buf[32];
+    size_t n = time::format(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", time::utc(1700000000LL).unwrap()).unwrap();
+    io::println("{} ({} chars)", buf, n);
+    io::println("{}", time::format(buf, 4, "%Y-%m-%d", t).errmsg);
+    return 0;
+}

@@ -1,0 +1,75 @@
+cdep "stdio.h";
+
+int add(int a, int b) {
+    return a + b;
+}
+
+int sub(int a, int b) {
+    return a - b;
+}
+
+int mul(int a, int b) {
+    return a * b;
+}
+
+int max_val(int a, int b) {
+    if (a > b) return a;
+    return b;
+}
+
+int min_val(int a, int b) {
+    if (a < b) return a;
+    return b;
+}
+
+int clamp(int val, int lo, int hi) {
+    return min_val(max_val(val, lo), hi);
+}
+
+void print_sum(int a, int b) {
+    c::printf("%d + %d = %d\n", a, b, add(a, b));
+}
+
+void print_result(const char* label, int val) {
+    c::printf("%s: %d\n", label, val);
+}
+
+result<int> safe_div(int a, int b) {
+    if (b == 0) return err("division by zero");
+    return ok(a / b);
+}
+
+result<int> checked_sqrt(int n) {
+    if (n < 0) return err("negative input");
+    int r = 0;
+    while ((r + 1) * (r + 1) <= n) r = r + 1;
+    return ok(r);
+}
+
+int sum_array(int arr[], int len) {
+    int total = 0;
+    for (int i = 0; i < len; i++) {
+        total = total + arr[i];
+    }
+    return total;
+}
+
+void print_array(int arr[], int len) {
+    c::printf("[");
+    for (int i = 0; i < len; i++) {
+        if (i > 0) c::printf(", ");
+        c::printf("%d", arr[i]);
+    }
+    c::printf("]");
+}
+
+// An exported (preemptible) global array, read and updated by constant index
+// both here and from the application.
+int counters[4] = {10, 20, 30, 40};
+
+int bump_counter() {
+    counters[2] += 5;
+    counters[3]++;
+    if (counters[1] > 15) return counters[2] + counters[3];
+    return 0;
+}

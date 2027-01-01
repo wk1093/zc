@@ -1,0 +1,7 @@
+// `_Generic` in a C header function body is reported only when the function
+// is used: `gs_unused` is never called, so only `gs_kind` is an error.
+cdep "gsel.h";
+
+int c::main() {
+    return c::gs_kind(3);
+}

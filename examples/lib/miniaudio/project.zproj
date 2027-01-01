@@ -1,0 +1,16 @@
+[project]
+name = miniaudio
+target = lib
+output = miniaudio
+
+[build]
+src = src
+out = build
+
+[clib.miniaudio]
+git = https://github.com/mackron/miniaudio.git
+build = commands
+command = printf '#define MINIAUDIO_IMPLEMENTATION\n#define MA_NO_ENCODING\n#define MA_NO_DECODING\n#include "miniaudio.h"\n' > "$ZC_BUILD/miniaudio.c"
+command = $CC $CFLAGS -I. -c "$ZC_BUILD/miniaudio.c" -o "$ZC_BUILD/miniaudio.o"
+command = mkdir -p "$ZC_PREFIX/lib" "$ZC_PREFIX/include" && ar rcs "$ZC_PREFIX/lib/libminiaudio.a" "$ZC_BUILD/miniaudio.o" && cp miniaudio.h "$ZC_PREFIX/include/"
+link = -lpthread -lm -ldl

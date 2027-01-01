@@ -1,0 +1,14 @@
+pre bind
+post lib
+1043 1003
+1043 1003
+static: fully static
+1043 1003
+2043 2003
+include/bind/g/g.h
+include/bind/p/p.h
+CINCLUDE ../include/bind/g
+CINCLUDE ../include/bind/p
+2043 2003
+error: [clib.nope]: not installed (pkg-config cannot find `zc-test-missing-pkg`)
+ok

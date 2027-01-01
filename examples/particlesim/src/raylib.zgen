@@ -1,0 +1,9 @@
+[bindgen]
+module = particlesim::raylib
+headers = raylib.h
+include_dirs = 
+defines = 
+allow = 
+deny = 
+prepend_comment = true
+import_macros = true

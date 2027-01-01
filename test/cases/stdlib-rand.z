@@ -1,0 +1,47 @@
+import z::io;
+import z::rand;
+import z::sort;
+
+int c::main() {
+    rand::Rng a = rand::Rng::new(42);
+    rand::Rng b = rand::Rng::new(42);
+    int same = 1;
+    for (int i = 0; i < 100; i++) same = same && a.next_u64() == b.next_u64();
+    io::println("deterministic {}", same);
+    rand::Rng other = rand::Rng::new(43);
+    io::println("seeds differ {}", other.next_u64() != a.next_u64());
+
+    // Ranges stay in bounds and reach both ends.
+    int seen[6] = {0, 0, 0, 0, 0, 0};
+    int ok = 1;
+    for (int i = 0; i < 6000; i++) {
+        long long d = a.range(1, 7);
+        ok = ok && d >= 1 && d <= 6;
+        if (ok) seen[d - 1]++;
+        double f = a.next_f64();
+        ok = ok && f >= 0.0 && f < 1.0;
+    }
+    int all = 1;
+    for (int n in seen) all = all && n > 800 && n < 1200;
+    io::println("in range {} uniform {}", ok, all);
+    io::println("empty range {} negative {}", a.range(5, 5), a.range(-3, -2));
+
+    int deck[52];
+    for (int i = 0; i < 52; i++) deck[i] = i;
+    rand::shuffle(&a, deck);
+    int moved = 0;
+    for (int i = 0; i < 52; i++) moved += deck[i] != i;
+    sort::sort(deck);
+    int perm = 1;
+    for (int i = 0; i < 52; i++) perm = perm && deck[i] == i;
+    io::println("shuffled {} permutation {}", moved > 20, perm);
+    int pick = rand::choose(&a, deck).unwrap();
+    io::println("choose in deck {}", pick >= 0 && pick < 52);
+
+    unsigned char bytes[13];
+    a.fill(bytes, sizeof(bytes));
+    rand::Rng e1 = rand::Rng::from_entropy();
+    rand::Rng e2 = rand::Rng::from_entropy();
+    io::println("entropy differs {}", e1.next_u64() != e2.next_u64());
+    return 0;
+}

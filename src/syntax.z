@@ -1,0 +1,2471 @@
+ns zc::syntax;
+
+import z;
+import z::io;
+import z::string;
+
+using namespace z;
+
+#define TOKEN_END         0
+#define TOKEN_WHITESPACE  1
+#define TOKEN_COMMENT     2
+#define TOKEN_IDENTIFIER  3
+#define TOKEN_NUMBER      4
+#define TOKEN_STRING      5
+#define TOKEN_CHARACTER   6
+#define TOKEN_PUNCTUATOR  7
+#define TOKEN_INVALID     8
+#define TOKEN_HEADER      9
+#define TOKEN_OTHER       10
+
+struct SyntaxToken {
+    int kind;
+    size_t start;
+    size_t length;
+    size_t line;
+    size_t column;
+    size_t directive_id;
+};
+
+struct SyntaxLexer {
+    const char *source;
+    size_t offset;
+    size_t line;
+    size_t column;
+    int beginning_of_line;
+    int directive;
+    int header_expected;
+    size_t directive_id;
+};
+
+void syntax_lexer_init(SyntaxLexer *lexer, const char *source) {
+    lexer->source = source ? source : "";
+    lexer->offset = 0;
+    lexer->line = 1;
+    lexer->column = 1;
+    lexer->beginning_of_line = 1;
+    lexer->directive = 0;
+    lexer->header_expected = 0;
+    lexer->directive_id = 0;
+}
+
+static void syntax_advance_physical(SyntaxLexer *lexer) {
+    char ch = lexer->source[lexer->offset];
+    if (!ch) return;
+    lexer->offset++;
+    if (ch == '\n') {
+        lexer->line++;
+        lexer->column = 1;
+    } else {
+        lexer->column++;
+    }
+}
+
+static size_t syntax_skip_splices(const char *source, size_t offset) {
+    while (source[offset] == '\\') {
+        if (source[offset + 1] == '\n') offset += 2;
+        else if (source[offset + 1] == '\r' && source[offset + 2] == '\n') offset += 3;
+        else break;
+    }
+    return offset;
+}
+
+static char syntax_peek(SyntaxLexer *lexer, size_t index) {
+    const char *at = lexer->source + lexer->offset;
+    for (size_t i = 0;; i++) {
+        char ch = at[i];
+        if (ch == '\\') break;
+        if (!ch || i == index) return ch;
+    }
+    size_t offset = lexer->offset;
+    while (1) {
+        offset = syntax_skip_splices(lexer->source, offset);
+        char ch = lexer->source[offset];
+        if (!ch || index == 0) return ch;
+        offset++;
+        index--;
+    }
+}
+
+static void syntax_advance(SyntaxLexer *lexer) {
+    if (lexer->source[lexer->offset] != '\\') {
+        syntax_advance_physical(lexer);
+        return;
+    }
+    size_t end = syntax_skip_splices(lexer->source, lexer->offset);
+    while (lexer->offset < end) syntax_advance_physical(lexer);
+    syntax_advance_physical(lexer);
+}
+
+// 1: space, 2: starts an identifier, 4: continues one.
+static const unsigned char SYNTAX_CLASS[256] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0,
+    0, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 0, 0, 0, 0, 6,
+    0, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 0, 0, 0, 0, 0,
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+};
+
+static int syntax_is_space(char ch) {
+    return SYNTAX_CLASS[(unsigned char)ch] & 1;
+}
+
+static int syntax_is_ident_start(char ch) {
+    return (SYNTAX_CLASS[(unsigned char)ch] & 2) != 0;
+}
+
+static int syntax_is_ident_char(char ch) {
+    return (SYNTAX_CLASS[(unsigned char)ch] & 4) != 0;
+}
+
+static int syntax_is_hex(char ch) {
+    return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+}
+
+static int syntax_universal_length(SyntaxLexer *lexer) {
+    if (syntax_peek(lexer, 0) != '\\') return 0;
+    char kind = syntax_peek(lexer, 1);
+    int digits = kind == 'u' ? 4 : kind == 'U' ? 8 : 0;
+    if (!digits) return 0;
+    for (int i = 0; i < digits; i++) {
+        if (!syntax_is_hex(syntax_peek(lexer, (size_t)i + 2))) return 0;
+    }
+    return digits + 2;
+}
+
+static int syntax_match(SyntaxLexer *lexer, const char *text) {
+    for (size_t i = 0; text[i]; i++) {
+        if (syntax_peek(lexer, i) != text[i]) return 0;
+    }
+    return 1;
+}
+
+static int syntax_literal_prefix(SyntaxLexer *lexer) {
+    char ch = syntax_peek(lexer, 0);
+    if (ch == '"' || ch == '\'') return 0;
+    if ((ch == 'L' || ch == 'u' || ch == 'U') &&
+        (syntax_peek(lexer, 1) == '"' || syntax_peek(lexer, 1) == '\'')) return 1;
+    if (ch == 'u' && syntax_peek(lexer, 1) == '8' &&
+        (syntax_peek(lexer, 2) == '"' || syntax_peek(lexer, 2) == '\'')) return 2;
+    return -1;
+}
+
+static size_t syntax_punctuator_length(SyntaxLexer *lexer) {
+    static const char *ops[] = {
+        "%:%:", ">>=", "<<=", "...",
+        "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=",
+        "&&", "||", "*=", "/=", "%=", "+=", "-=", "&=", "^=", "|=",
+        "##", "::", "<:", ":>", "<%", "%>", "%:"
+    };
+    char ch = syntax_peek(lexer, 0);
+    for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
+        if (ops[i][0] == ch && syntax_match(lexer, ops[i])) return string::len(ops[i]);
+    }
+    if (string::chr("[](){}.&*+-~!/%<>^|?:;=,#", ch)) return 1;
+    return 0;
+}
+
+// syntax_punctuator_length for text known to hold no backslash in its
+// first four bytes.
+static size_t syntax_punct_fast(const char *s) {
+    char a = s[0], b = s[1];
+    switch (a) {
+        case '%':
+            if (b == ':' && s[2] == '%' && s[3] == ':') return 4;
+            return b == '=' || b == '>' || b == ':' ? 2 : 1;
+        case '>':
+            if (b == '>') return s[2] == '=' ? 3 : 2;
+            return b == '=' ? 2 : 1;
+        case '<':
+            if (b == '<') return s[2] == '=' ? 3 : 2;
+            return b == '=' || b == ':' || b == '%' ? 2 : 1;
+        case '.': return b == '.' && s[2] == '.' ? 3 : 1;
+        case '-': return b == '>' || b == '-' || b == '=' ? 2 : 1;
+        case '+': return b == '+' || b == '=' ? 2 : 1;
+        case '&': return b == '&' || b == '=' ? 2 : 1;
+        case '|': return b == '|' || b == '=' ? 2 : 1;
+        case '=': case '!': case '*': case '/': case '^': return b == '=' ? 2 : 1;
+        case '#': return b == '#' ? 2 : 1;
+        case ':': return b == ':' || b == '>' ? 2 : 1;
+        case '[': case ']': case '(': case ')': case '{': case '}': case '~': case '?': case ';': case ',': case '@':
+            return 1;
+        default: return 0;
+    }
+}
+
+static int syntax_token_matches_n(const char *source, const SyntaxToken *token, const char *text, size_t length) {
+    size_t offset = token->start;
+    size_t end = offset + token->length;
+    size_t i = 0;
+    while (offset < end) {
+        size_t next = syntax_skip_splices(source, offset);
+        if (next != offset) {
+            offset = next;
+            continue;
+        }
+        if (i >= length || source[offset] != text[i]) return 0;
+        offset++;
+        i++;
+    }
+    return i == length;
+}
+
+int syntax_token_matches(const char *source, const SyntaxToken *token, const char *text) {
+    return syntax_token_matches_n(source, token, text, string::len(text));
+}
+
+int syntax_is_implicit_native_type(const char *name) {
+    const char *names[] = {
+        "bool", "size_t", "ssize_t", "ptrdiff_t", "wchar_t", "max_align_t", "off_t",
+        "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+        "intptr_t", "uintptr_t", "intmax_t", "uintmax_t",
+        "int_least8_t", "int_least16_t", "int_least32_t", "int_least64_t",
+        "uint_least8_t", "uint_least16_t", "uint_least32_t", "uint_least64_t",
+        "int_fast8_t", "int_fast16_t", "int_fast32_t", "int_fast64_t",
+        "uint_fast8_t", "uint_fast16_t", "uint_fast32_t", "uint_fast64_t"
+    };
+    if (!name) return 0;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (string::cmp(name, names[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static void syntax_lexer_finish(SyntaxLexer *lexer, SyntaxToken *token) {
+    const char *source = lexer->source;
+    if (token->kind == TOKEN_COMMENT) return;
+    if (token->kind == TOKEN_WHITESPACE) {
+        size_t offset = token->start;
+        size_t end = offset + token->length;
+        while (offset < end) {
+            size_t next = source[offset] == '\\' ? syntax_skip_splices(source, offset) : offset;
+            if (next != offset) {
+                offset = next;
+            } else {
+                if (source[offset] == '\n') {
+                    lexer->beginning_of_line = 1;
+                    lexer->directive = 0;
+                    lexer->header_expected = 0;
+                }
+                offset++;
+            }
+        }
+        return;
+    }
+    char first = source[token->start];
+    if (lexer->beginning_of_line && (first == '#' || first == '%' || first == '\\') &&
+        (syntax_token_matches(source, token, "#") || syntax_token_matches(source, token, "%:"))) {
+        lexer->directive = 1;
+        lexer->directive_id++;
+    } else if (lexer->directive == 1) {
+        if (token->kind == TOKEN_IDENTIFIER && (first == 'i' || first == '\\') &&
+            (syntax_token_matches(source, token, "include") ||
+             syntax_token_matches(source, token, "include_next"))) {
+            lexer->header_expected = 1;
+        }
+        lexer->directive = 2;
+    } else if (lexer->header_expected) {
+        lexer->header_expected = 0;
+    }
+    lexer->beginning_of_line = 0;
+}
+
+// Lexes the common tokens (whitespace, identifiers, numbers, punctuators) that
+// contain no backslash straight from the buffer. Returns 0, consuming nothing,
+// when the general path is needed.
+static int syntax_fast_token(SyntaxLexer *lexer, SyntaxToken *token) {
+    const char *s = lexer->source + lexer->offset;
+    char ch = s[0];
+    size_t n = 0;
+    if (syntax_is_space(ch)) {
+        size_t line = lexer->line;
+        size_t column = lexer->column;
+        while (syntax_is_space(s[n])) {
+            if (s[n] == '\n') {
+                line++;
+                column = 1;
+            } else {
+                column++;
+            }
+            n++;
+        }
+        if (s[n] == '\\') return 0;
+        token->kind = TOKEN_WHITESPACE;
+        // What syntax_lexer_finish does for whitespace, which this has no
+        // line splices in.
+        if (line != lexer->line) {
+            lexer->beginning_of_line = 1;
+            lexer->directive = 0;
+            lexer->header_expected = 0;
+        }
+        lexer->offset += n;
+        lexer->line = line;
+        lexer->column = column;
+        return 1;
+    }
+    if (syntax_is_ident_start(ch)) {
+        if ((ch == 'L' || ch == 'u' || ch == 'U') && (s[1] == '"' || s[1] == '\'')) return 0;
+        if (ch == 'u' && s[1] == '8' && (s[2] == '"' || s[2] == '\'')) return 0;
+        while (syntax_is_ident_char(s[n])) n++;
+        if (s[n] == '\\') return 0;
+        token->kind = TOKEN_IDENTIFIER;
+    } else if ((ch >= '0' && ch <= '9') || (ch == '.' && s[1] >= '0' && s[1] <= '9')) {
+        char previous = ch;
+        n = 1;
+        while (1) {
+            char current = s[n];
+            if (syntax_is_ident_char(current) || current == '.' ||
+                ((current == '+' || current == '-') &&
+                 (previous == 'e' || previous == 'E' || previous == 'p' || previous == 'P'))) {
+                n++;
+                previous = current;
+            } else {
+                break;
+            }
+        }
+        if (s[n] == '\\') return 0;
+        token->kind = TOKEN_NUMBER;
+    } else if (ch == '/' && s[1] == '/') {
+        n = 2;
+        while (s[n] && s[n] != '\n') {
+            if (s[n] == '\\' && (s[n + 1] == '\n' || s[n + 1] == '\r')) return 0;
+            n++;
+        }
+        token->kind = TOKEN_COMMENT;
+    } else if (ch == '/' && s[1] == '*') {
+        size_t line = lexer->line;
+        size_t column = lexer->column + 2;
+        n = 2;
+        while (1) {
+            char cur = s[n];
+            if (!cur || (cur == '\\' && (s[n + 1] == '\n' || s[n + 1] == '\r'))) return 0;
+            if (cur == '*' && s[n + 1] == '/') {
+                n += 2;
+                column += 2;
+                break;
+            }
+            if (cur == '\n') {
+                line++;
+                column = 1;
+            } else {
+                column++;
+            }
+            n++;
+        }
+        token->kind = TOKEN_COMMENT;
+        lexer->offset += n;
+        lexer->line = line;
+        lexer->column = column;
+        return 1;
+    } else if (ch == '"' || ch == '\'') {
+        n = 1;
+        while (1) {
+            char cur = s[n];
+            if (!cur || cur == '\n') return 0;
+            if (cur == '\\') {
+                if (!s[n + 1] || s[n + 1] == '\n' || s[n + 1] == '\r') return 0;
+                n += 2;
+                continue;
+            }
+            n++;
+            if (cur == ch) break;
+        }
+        token->kind = ch == '"' ? TOKEN_STRING : TOKEN_CHARACTER;
+    } else {
+        if (ch == '`' || ch == '\\' || !ch) return 0;
+        if (ch == '<' && lexer->header_expected) return 0;
+        for (size_t i = 1; i < 4 && s[i - 1]; i++) {
+            if (s[i] == '\\') return 0;
+        }
+        n = syntax_punct_fast(s);
+        if (!n) return 0;
+        token->kind = TOKEN_PUNCTUATOR;
+    }
+    lexer->offset += n;
+    lexer->column += n;
+    return 1;
+}
+
+void syntax_lexer_next(SyntaxLexer *lexer, SyntaxToken *token) {
+    const char *source = lexer->source;
+    token->start = lexer->offset;
+    token->line = lexer->line;
+    token->column = lexer->column;
+    token->directive_id = lexer->directive ? lexer->directive_id : 0;
+    token->length = 0;
+    token->kind = TOKEN_END;
+    if (!source[lexer->offset]) return;
+
+    if (syntax_fast_token(lexer, token)) {
+        token->length = lexer->offset - token->start;
+        if (token->kind != TOKEN_WHITESPACE) syntax_lexer_finish(lexer, token);
+        token->directive_id = lexer->directive ? lexer->directive_id : 0;
+        return;
+    }
+
+    size_t after_splices = syntax_skip_splices(source, lexer->offset);
+    if (after_splices != lexer->offset) {
+        token->kind = TOKEN_WHITESPACE;
+        while (lexer->offset < after_splices) syntax_advance_physical(lexer);
+    } else if (syntax_is_space(syntax_peek(lexer, 0))) {
+        token->kind = TOKEN_WHITESPACE;
+        do {
+            syntax_advance(lexer);
+        } while (syntax_is_space(syntax_peek(lexer, 0)));
+    } else if (syntax_match(lexer, "//")) {
+        token->kind = TOKEN_COMMENT;
+        syntax_advance(lexer);
+        syntax_advance(lexer);
+        while (syntax_peek(lexer, 0) && syntax_peek(lexer, 0) != '\n') syntax_advance(lexer);
+    } else if (syntax_match(lexer, "/*")) {
+        token->kind = TOKEN_COMMENT;
+        syntax_advance(lexer);
+        syntax_advance(lexer);
+        while (syntax_peek(lexer, 0) && !syntax_match(lexer, "*/")) syntax_advance(lexer);
+        if (syntax_peek(lexer, 0)) {
+            syntax_advance(lexer);
+            syntax_advance(lexer);
+        } else {
+            token->kind = TOKEN_INVALID;
+        }
+    } else if (lexer->header_expected && syntax_peek(lexer, 0) == '<') {
+        token->kind = TOKEN_HEADER;
+        syntax_advance(lexer);
+        while (syntax_peek(lexer, 0) && syntax_peek(lexer, 0) != '>' &&
+               syntax_peek(lexer, 0) != '\n') {
+            syntax_advance(lexer);
+        }
+        if (syntax_peek(lexer, 0) == '>') syntax_advance(lexer);
+        else token->kind = TOKEN_INVALID;
+    } else if (syntax_peek(lexer, 0) == '`') {
+        // Raw string (struct field tags): no escapes, ends at the next backtick on the line.
+        token->kind = TOKEN_STRING;
+        syntax_advance(lexer);
+        while (syntax_peek(lexer, 0) && syntax_peek(lexer, 0) != '`' && syntax_peek(lexer, 0) != '\n') {
+            syntax_advance(lexer);
+        }
+        if (syntax_peek(lexer, 0) == '`') syntax_advance(lexer);
+        else token->kind = TOKEN_INVALID;
+    } else if (syntax_literal_prefix(lexer) >= 0) {
+        int prefix = syntax_literal_prefix(lexer);
+        for (int i = 0; i < prefix; i++) syntax_advance(lexer);
+        char quote = syntax_peek(lexer, 0);
+        token->kind = quote == '"' ? TOKEN_STRING : TOKEN_CHARACTER;
+        syntax_advance(lexer);
+        while (syntax_peek(lexer, 0) && syntax_peek(lexer, 0) != quote &&
+               syntax_peek(lexer, 0) != '\n') {
+            if (syntax_peek(lexer, 0) == '\\') {
+                syntax_advance(lexer);
+                if (!syntax_peek(lexer, 0) || syntax_peek(lexer, 0) == '\n') break;
+            }
+            syntax_advance(lexer);
+        }
+        if (syntax_peek(lexer, 0) == quote) syntax_advance(lexer);
+        else token->kind = TOKEN_INVALID;
+    } else if (syntax_is_ident_start(syntax_peek(lexer, 0)) || syntax_universal_length(lexer)) {
+        token->kind = TOKEN_IDENTIFIER;
+        while (1) {
+            int universal = syntax_universal_length(lexer);
+            if (universal) {
+                for (int i = 0; i < universal; i++) syntax_advance(lexer);
+            } else if (syntax_is_ident_char(syntax_peek(lexer, 0))) {
+                syntax_advance(lexer);
+            } else {
+                break;
+            }
+        }
+    } else if ((syntax_peek(lexer, 0) >= '0' && syntax_peek(lexer, 0) <= '9') ||
+               (syntax_peek(lexer, 0) == '.' && syntax_peek(lexer, 1) >= '0' &&
+                syntax_peek(lexer, 1) <= '9')) {
+        token->kind = TOKEN_NUMBER;
+        char previous = syntax_peek(lexer, 0);
+        syntax_advance(lexer);
+        while (1) {
+            char current = syntax_peek(lexer, 0);
+            int universal = syntax_universal_length(lexer);
+            if (universal) {
+                for (int i = 0; i < universal; i++) syntax_advance(lexer);
+                previous = '_';
+            } else if (syntax_is_ident_char(current) || current == '.' ||
+                       ((current == '+' || current == '-') &&
+                        (previous == 'e' || previous == 'E' || previous == 'p' || previous == 'P'))) {
+                syntax_advance(lexer);
+                previous = current;
+            } else {
+                break;
+            }
+        }
+    } else {
+        size_t length = syntax_punctuator_length(lexer);
+        token->kind = length ? TOKEN_PUNCTUATOR : TOKEN_OTHER;
+        if (!length) length = 1;
+        for (size_t i = 0; i < length; i++) syntax_advance(lexer);
+    }
+    token->length = lexer->offset - token->start;
+    syntax_lexer_finish(lexer, token);
+    token->directive_id = lexer->directive ? lexer->directive_id : 0;
+}
+
+int syntax_token_is_end(const SyntaxToken *token) {
+    return token->kind == TOKEN_END;
+}
+
+int syntax_token_is_comment(const SyntaxToken *token) {
+    return token->kind == TOKEN_COMMENT;
+}
+
+struct SyntaxExpr {
+    int kind;
+    SyntaxToken token;
+    SyntaxToken operator_token;
+    size_t start;
+    size_t end;
+    size_t type_end;
+    SyntaxExpr *left;
+    SyntaxExpr *right;
+    SyntaxExpr *third;
+    SyntaxExpr *next;
+};
+
+struct SyntaxTypeName {
+    char *name;
+    int is_type;
+    SyntaxTypeName *next;
+};
+
+struct SyntaxParser {
+    SyntaxLexer lexer;
+    SyntaxToken token;
+    const char *error;
+    size_t error_line;
+    size_t error_column;
+    SyntaxTypeName *types;
+    char *namespace_name;
+    size_t scope_depth;
+};
+
+#define EXPR_ATOM        1
+#define EXPR_PREFIX      2
+#define EXPR_POSTFIX     3
+#define EXPR_BINARY      4
+#define EXPR_CONDITIONAL 5
+#define EXPR_CALL        6
+#define EXPR_INDEX       7
+#define EXPR_MEMBER      8
+#define EXPR_CAST        9
+#define EXPR_TYPE        10
+#define EXPR_CONCAT      11
+#define EXPR_INITIALIZER 12
+#define EXPR_DESIGNATOR  13
+#define EXPR_COMPOUND    14
+
+struct SyntaxMessage {
+    char *text;
+    SyntaxMessage *next;
+};
+
+// Parser errors are stored as borrowed pointers that outlive parser copies, so
+// formatted messages are interned for the lifetime of the process.
+static SyntaxMessage *syntax_messages;
+
+static const char *syntax_intern_message(const char *text) {
+    for (SyntaxMessage *message = syntax_messages; message; message = message->next) {
+        if (string::cmp(message->text, text) == 0) return message->text;
+    }
+    SyntaxMessage *message = (SyntaxMessage *)z::malloc(sizeof(SyntaxMessage));
+    if (!message) return null;
+    message->text = string::dup(text);
+    if (!message->text) {
+        z::free(message);
+        return null;
+    }
+    message->next = syntax_messages;
+    syntax_messages = message;
+    return message->text;
+}
+
+static int syntax_is_keyword(const char *source, const SyntaxToken *token) {
+    const char *keywords[] = {
+        "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else",
+        "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register",
+        "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch",
+        "typedef", "union", "unsigned", "void", "volatile", "while", "_Bool", "_Alignof",
+        "ns", "import", "cdep", "using", "namespace"
+    };
+    for (size_t i = 0; i < sizeof(keywords) / sizeof(keywords[0]); i++) {
+        if (syntax_token_matches(source, token, keywords[i])) return 1;
+    }
+    return 0;
+}
+
+// Describes a token for diagnostics, e.g. "keyword `return`" or "end of file".
+void syntax_describe_token(const char *source, const SyntaxToken *token, char *buffer, size_t size) {
+    if (!size) return;
+    if (token->kind == TOKEN_END) {
+        io::format(buffer, size, "end of file");
+        return;
+    }
+    char text[48];
+    size_t length = 0;
+    for (size_t i = 0; i < token->length && length + 1 < sizeof(text); i++) {
+        char ch = source[token->start + i];
+        if (ch == '\n' || ch == '\r') break;
+        text[length++] = ch;
+    }
+    text[length] = '\0';
+    const char *ellipsis = length < token->length && length + 1 >= sizeof(text) ? "..." : "";
+    const char *kind = "";
+    if (token->kind == TOKEN_IDENTIFIER && syntax_is_keyword(source, token)) kind = "keyword ";
+    else if (token->kind == TOKEN_STRING) kind = "string literal ";
+    else if (token->kind == TOKEN_CHARACTER) kind = "character literal ";
+    else if (token->kind == TOKEN_NUMBER) kind = "number ";
+    io::format(buffer, size, "%s`%s%s`", kind, text, ellipsis);
+}
+
+static const char *syntax_invalid_token_message(const char *source, const SyntaxToken *token) {
+    size_t offset = token->start;
+    while (source[offset] == 'L' || source[offset] == 'u' || source[offset] == 'U' || source[offset] == '8') offset++;
+    if (source[token->start] == '/') return "unterminated block comment";
+    if (source[token->start] == '<') return "unterminated header name, expected `>`";
+    if (source[offset] == '\'') return "unterminated character literal";
+    if (source[offset] == '"') return "unterminated string literal";
+    if (source[offset] == '`') return "unterminated raw string, expected a closing backtick on the same line";
+    return "invalid token";
+}
+
+static void syntax_parser_next(SyntaxParser *parser) {
+    do {
+        syntax_lexer_next(&parser->lexer, &parser->token);
+    } while (parser->token.kind == TOKEN_WHITESPACE || parser->token.kind == TOKEN_COMMENT);
+    if (parser->token.kind == TOKEN_INVALID && !parser->error) {
+        parser->error = syntax_invalid_token_message(parser->lexer.source, &parser->token);
+        parser->error_line = parser->token.line;
+        parser->error_column = parser->token.column;
+    }
+}
+
+void syntax_parser_init(SyntaxParser *parser, const char *source) {
+    syntax_lexer_init(&parser->lexer, source);
+    parser->error = null;
+    parser->error_line = 0;
+    parser->error_column = 0;
+    parser->types = null;
+    parser->namespace_name = null;
+    parser->scope_depth = 0;
+    syntax_parser_next(parser);
+}
+
+void syntax_parser_drop(SyntaxParser *parser) {
+    SyntaxTypeName *type = parser->types;
+    while (type) {
+        SyntaxTypeName *next = type->next;
+        z::free(type->name);
+        z::free(type);
+        type = next;
+    }
+    parser->types = null;
+    if (parser->namespace_name) z::free(parser->namespace_name);
+    parser->namespace_name = null;
+}
+
+static int syntax_token_equals(SyntaxParser *parser, const char *text) {
+    return syntax_token_matches(parser->lexer.source, &parser->token, text);
+}
+
+// Adds what was actually found: "expected X" becomes "expected X, found `y`" and
+// "unexpected token[ after X]" becomes "unexpected `y`[ after X]".
+static const char *syntax_parser_contextual_message(SyntaxParser *parser, const char *message) {
+    int expected = string::ncmp(message, "expected ", 9) == 0;
+    int unexpected = string::ncmp(message, "unexpected token", 16) == 0 &&
+        (message[16] == '\0' || message[16] == ' ');
+    if (!expected && !unexpected) return message;
+    char found[80];
+    char text[256];
+    syntax_describe_token(parser->lexer.source, &parser->token, found, sizeof(found));
+    if (expected) io::format(text, sizeof(text), "%s, found %s", message, found);
+    else io::format(text, sizeof(text), "unexpected %s%s", found, message + 16);
+    const char *interned = syntax_intern_message(text);
+    return interned ? interned : message;
+}
+
+static void syntax_parser_error(SyntaxParser *parser, const char *message) {
+    if (parser->error) return;
+    parser->error = syntax_parser_contextual_message(parser, message);
+    parser->error_line = parser->token.line;
+    parser->error_column = parser->token.column;
+}
+
+static int syntax_parser_add_name(SyntaxParser *parser, const char *name, int is_type) {
+    if (!name || !*name) {
+        syntax_parser_error(parser, "empty type name");
+        return 0;
+    }
+    SyntaxTypeName *type = (SyntaxTypeName *)z::malloc(sizeof(SyntaxTypeName));
+    if (!type) {
+        syntax_parser_error(parser, "out of memory");
+        return 0;
+    }
+    type->name = string::dup(name);
+    if (!type->name) {
+        z::free(type);
+        syntax_parser_error(parser, "out of memory");
+        return 0;
+    }
+    type->is_type = is_type;
+    type->next = parser->types;
+    parser->types = type;
+    return 1;
+}
+
+int syntax_parser_add_type(SyntaxParser *parser, const char *name) {
+    return syntax_parser_add_name(parser, name, 1);
+}
+
+static void syntax_parser_restore_names(SyntaxParser *parser, SyntaxTypeName *mark) {
+    while (parser->types != mark) {
+        SyntaxTypeName *type = parser->types;
+        parser->types = type->next;
+        z::free(type->name);
+        z::free(type);
+    }
+}
+
+static int syntax_parser_add_declaration_name(SyntaxParser *parser, const char *name, int is_type) {
+    if (!syntax_parser_add_name(parser, name, is_type)) return 0;
+    if (!is_type || parser->scope_depth || !parser->namespace_name || !*parser->namespace_name) return 1;
+    char *prefix = string::concat(parser->namespace_name, "::");
+    if (!prefix) {
+        syntax_parser_error(parser, "out of memory");
+        return 0;
+    }
+    char *qualified = string::concat(prefix, name);
+    z::free(prefix);
+    if (!qualified) {
+        syntax_parser_error(parser, "out of memory");
+        return 0;
+    }
+    int ok = syntax_parser_add_type(parser, qualified);
+    z::free(qualified);
+    return ok;
+}
+
+static int syntax_accept(SyntaxParser *parser, const char *text) {
+    if (!syntax_token_equals(parser, text)) return 0;
+    syntax_parser_next(parser);
+    return 1;
+}
+
+static int syntax_expect(SyntaxParser *parser, const char *text) {
+    if (syntax_accept(parser, text)) return 1;
+    if (parser->error) return 0;
+    char message[64];
+    io::format(message, sizeof(message), "expected `%s`", text);
+    const char *interned = syntax_intern_message(message);
+    syntax_parser_error(parser, interned ? interned : "unexpected token");
+    return 0;
+}
+
+static SyntaxExpr *syntax_expr_new(SyntaxParser *parser, int kind, SyntaxToken token) {
+    SyntaxExpr *node = (SyntaxExpr *)z::calloc(1, sizeof(SyntaxExpr));
+    if (!node) {
+        syntax_parser_error(parser, "out of memory");
+        return null;
+    }
+    node->kind = kind;
+    node->token = token;
+    node->start = token.start;
+    node->end = token.start + token.length;
+    return node;
+}
+
+void syntax_expr_free(SyntaxExpr *node) {
+    while (node) {
+        SyntaxExpr *next = node->next;
+        syntax_expr_free(node->left);
+        syntax_expr_free(node->right);
+        syntax_expr_free(node->third);
+        z::free(node);
+        node = next;
+    }
+}
+
+static int syntax_binary_precedence(SyntaxParser *parser) {
+    if (syntax_token_equals(parser, ",")) return 1;
+    if (syntax_token_equals(parser, "=") || syntax_token_equals(parser, "+=") ||
+        syntax_token_equals(parser, "-=") || syntax_token_equals(parser, "*=") ||
+        syntax_token_equals(parser, "/=") || syntax_token_equals(parser, "%=") ||
+        syntax_token_equals(parser, "<<=") || syntax_token_equals(parser, ">>=") ||
+        syntax_token_equals(parser, "&=") || syntax_token_equals(parser, "^=") ||
+        syntax_token_equals(parser, "|=")) return 2;
+    if (syntax_token_equals(parser, "?")) return 3;
+    if (syntax_token_equals(parser, "||")) return 4;
+    if (syntax_token_equals(parser, "&&")) return 5;
+    if (syntax_token_equals(parser, "|")) return 6;
+    if (syntax_token_equals(parser, "^")) return 7;
+    if (syntax_token_equals(parser, "&")) return 8;
+    if (syntax_token_equals(parser, "==") || syntax_token_equals(parser, "!=")) return 9;
+    if (syntax_token_equals(parser, "<") || syntax_token_equals(parser, ">") ||
+        syntax_token_equals(parser, "<=") || syntax_token_equals(parser, ">=")) return 10;
+    if (syntax_token_equals(parser, "<<") || syntax_token_equals(parser, ">>")) return 11;
+    if (syntax_token_equals(parser, "+") || syntax_token_equals(parser, "-")) return 12;
+    if (syntax_token_equals(parser, "*") || syntax_token_equals(parser, "/") ||
+        syntax_token_equals(parser, "%")) return 13;
+    return 0;
+}
+
+static int syntax_is_type_qualifier(SyntaxParser *parser) {
+    return syntax_token_equals(parser, "const") || syntax_token_equals(parser, "volatile") ||
+           syntax_token_equals(parser, "restrict") || syntax_token_equals(parser, "_Atomic");
+}
+
+static int syntax_is_builtin_type(SyntaxParser *parser) {
+    return syntax_token_equals(parser, "void") || syntax_token_equals(parser, "char") ||
+           syntax_token_equals(parser, "short") || syntax_token_equals(parser, "int") ||
+           syntax_token_equals(parser, "long") || syntax_token_equals(parser, "float") ||
+           syntax_token_equals(parser, "double") || syntax_token_equals(parser, "signed") ||
+           syntax_token_equals(parser, "unsigned") || syntax_token_equals(parser, "_Bool") ||
+           syntax_token_equals(parser, "_Complex") ||
+           syntax_token_equals(parser, "auto");   // Z: `auto x = expr;` (typed front end)
+}
+
+static int syntax_match_qualified_name(SyntaxParser *parser, const char *name) {
+    SyntaxParser probe = *parser;
+    const char *part = name;
+    while (*part) {
+        const char *end = part;
+        while (*end && !(end[0] == ':' && end[1] == ':')) end++;
+        int matches = probe.token.kind == TOKEN_IDENTIFIER &&
+            syntax_token_matches_n(probe.lexer.source, &probe.token, part, (size_t)(end - part));
+        if (!matches) return 0;
+        syntax_parser_next(&probe);
+        if (!*end) {
+            if (syntax_token_equals(&probe, "::")) return 0;
+            *parser = probe;
+            return 1;
+        }
+        if (!syntax_accept(&probe, "::")) return 0;
+        part = end + 2;
+    }
+    return 0;
+}
+
+static int syntax_consume_known_type(SyntaxParser *parser) {
+    for (SyntaxTypeName *type = parser->types; type; type = type->next) {
+        SyntaxParser probe = *parser;
+        if (syntax_match_qualified_name(&probe, type->name)) {
+            if (type->is_type) *parser = probe;
+            return type->is_type;
+        }
+        if (probe.error && !parser->error) {
+            *parser = probe;
+            return 0;
+        }
+    }
+    const char *names[] = {
+        "result", "option", "bool", "size_t", "ssize_t", "ptrdiff_t", "wchar_t", "max_align_t", "off_t",
+        "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+        "intptr_t", "uintptr_t", "intmax_t", "uintmax_t",
+        "int_least8_t", "int_least16_t", "int_least32_t", "int_least64_t",
+        "uint_least8_t", "uint_least16_t", "uint_least32_t", "uint_least64_t",
+        "int_fast8_t", "int_fast16_t", "int_fast32_t", "int_fast64_t",
+        "uint_fast8_t", "uint_fast16_t", "uint_fast32_t", "uint_fast64_t"
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (syntax_token_equals(parser, names[i])) {
+            syntax_parser_next(parser);
+            return 1;
+        }
+    }
+    if (syntax_token_equals(parser, "c")) {
+        SyntaxParser probe = *parser;
+        syntax_parser_next(&probe);
+        if (syntax_accept(&probe, "::") && probe.token.kind == TOKEN_IDENTIFIER) {
+            syntax_parser_next(&probe);
+            *parser = probe;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int syntax_is_known_type(SyntaxParser *parser) {
+    SyntaxParser probe = *parser;
+    int found = syntax_consume_known_type(&probe);
+    if (probe.error && !parser->error) {
+        parser->error = probe.error;
+        parser->error_line = probe.error_line;
+        parser->error_column = probe.error_column;
+    }
+    if (found && syntax_token_equals(parser, "c")) {
+        return probe.token.kind == TOKEN_IDENTIFIER || syntax_token_equals(&probe, "*");
+    }
+    return found;
+}
+
+static int syntax_scan_type_name(SyntaxParser *parser);
+
+static int syntax_consume_type_greater(SyntaxParser *parser) {
+    if (syntax_accept(parser, ">")) return 1;
+    if (!syntax_token_equals(parser, ">>")) return 0;
+    size_t end = parser->token.start + parser->token.length;
+    size_t offset = parser->token.start + 1;
+    size_t line = parser->token.line;
+    size_t column = parser->token.column + 1;
+    while (offset < end && parser->lexer.source[offset] == '\\') {
+        if (parser->lexer.source[offset + 1] == '\n') {
+            offset += 2;
+            line++;
+            column = 1;
+        } else if (parser->lexer.source[offset + 1] == '\r' &&
+                   parser->lexer.source[offset + 2] == '\n') {
+            offset += 3;
+            line++;
+            column = 1;
+        } else {
+            break;
+        }
+    }
+    parser->token.start = offset;
+    parser->token.length = end - offset;
+    parser->token.line = line;
+    parser->token.column = column;
+    return 1;
+}
+
+static int syntax_scan_type_arguments(SyntaxParser *parser) {
+    if (!syntax_accept(parser, "<")) return 1;
+    do {
+        if (!syntax_scan_type_name(parser)) {
+            syntax_parser_error(parser, "expected type argument");
+            return 0;
+        }
+    } while (syntax_accept(parser, ","));
+    if (!syntax_consume_type_greater(parser)) {
+        syntax_parser_error(parser, "expected > after type arguments");
+        return 0;
+    }
+    return 1;
+}
+
+static int syntax_scan_type_name(SyntaxParser *parser) {
+    int found = 0;
+    while (syntax_is_type_qualifier(parser)) syntax_parser_next(parser);
+    if (syntax_token_equals(parser, "struct") || syntax_token_equals(parser, "union") ||
+        syntax_token_equals(parser, "enum")) {
+        syntax_parser_next(parser);
+        if (parser->token.kind != TOKEN_IDENTIFIER) return 0;
+        syntax_parser_next(parser);
+        found = 1;
+    } else if (syntax_consume_known_type(parser)) {
+        if (!syntax_scan_type_arguments(parser)) return 0;
+        found = 1;
+    } else {
+        while (syntax_is_builtin_type(parser)) {
+            syntax_parser_next(parser);
+            found = 1;
+            while (syntax_is_type_qualifier(parser)) syntax_parser_next(parser);
+        }
+    }
+    if (!found) return 0;
+    while (syntax_is_type_qualifier(parser)) syntax_parser_next(parser);
+    while (syntax_accept(parser, "*")) {
+        while (syntax_is_type_qualifier(parser)) syntax_parser_next(parser);
+    }
+    return !parser->error;
+}
+
+static SyntaxExpr *syntax_parse_expr(SyntaxParser *parser, int minimum);
+
+static SyntaxExpr *syntax_parse_argument(SyntaxParser *parser) {
+    SyntaxParser probe = *parser;
+    if (syntax_scan_type_name(&probe) &&
+        (syntax_token_equals(&probe, ",") || syntax_token_equals(&probe, ")"))) {
+        SyntaxExpr *type = syntax_expr_new(parser, EXPR_TYPE, parser->token);
+        if (!type) return null;
+        type->type_end = probe.token.start;
+        type->end = probe.token.start;
+        *parser = probe;
+        return type;
+    }
+    return syntax_parse_expr(parser, 2);
+}
+
+static SyntaxExpr *syntax_parse_initializer(SyntaxParser *parser) {
+    if (!syntax_token_equals(parser, "{")) return syntax_parse_expr(parser, 2);
+    SyntaxToken start = parser->token;
+    syntax_parser_next(parser);
+    SyntaxExpr *list = syntax_expr_new(parser, EXPR_INITIALIZER, start);
+    if (!list) return null;
+    SyntaxExpr **tail = &list->left;
+    while (!parser->error && !syntax_token_equals(parser, "}")) {
+        SyntaxExpr *designators = null;
+        SyntaxExpr **designator_tail = &designators;
+        while (syntax_token_equals(parser, ".") || syntax_token_equals(parser, "[")) {
+            SyntaxToken op = parser->token;
+            int member = syntax_accept(parser, ".");
+            SyntaxExpr *designator = syntax_expr_new(parser, EXPR_DESIGNATOR, op);
+            if (!designator) {
+                syntax_expr_free(designators);
+                syntax_expr_free(list);
+                return null;
+            }
+            if (member) {
+                if (parser->token.kind != TOKEN_IDENTIFIER) {
+                    syntax_parser_error(parser, "expected field designator");
+                    syntax_expr_free(designator);
+                    syntax_expr_free(designators);
+                    syntax_expr_free(list);
+                    return null;
+                }
+                designator->operator_token = parser->token;
+                designator->end = parser->token.start + parser->token.length;
+                syntax_parser_next(parser);
+            } else {
+                syntax_parser_next(parser);
+                designator->left = syntax_parse_expr(parser, 3);
+                designator->end = parser->token.start + parser->token.length;
+                if (!designator->left || !syntax_expect(parser, "]")) {
+                    syntax_expr_free(designator);
+                    syntax_expr_free(designators);
+                    syntax_expr_free(list);
+                    return null;
+                }
+            }
+            *designator_tail = designator;
+            designator_tail = &designator->next;
+        }
+        if (designators && !syntax_expect(parser, "=")) {
+            syntax_expr_free(designators);
+            syntax_expr_free(list);
+            return null;
+        }
+        SyntaxExpr *value = syntax_parse_initializer(parser);
+        if (!value) {
+            syntax_expr_free(designators);
+            syntax_expr_free(list);
+            return null;
+        }
+        if (designators) {
+            SyntaxExpr *entry = syntax_expr_new(parser, EXPR_DESIGNATOR, designators->token);
+            if (!entry) {
+                syntax_expr_free(designators);
+                syntax_expr_free(value);
+                syntax_expr_free(list);
+                return null;
+            }
+            entry->left = designators;
+            entry->right = value;
+            entry->end = value->end;
+            value = entry;
+        }
+        *tail = value;
+        tail = &value->next;
+        if (!syntax_accept(parser, ",")) break;
+    }
+    list->end = parser->token.start + parser->token.length;
+    if (!syntax_expect(parser, "}")) {
+        syntax_expr_free(list);
+        return null;
+    }
+    return list;
+}
+
+static SyntaxExpr *syntax_parse_primary(SyntaxParser *parser) {
+    SyntaxToken opening = parser->token;
+    if (syntax_accept(parser, "(")) {
+        SyntaxExpr *expr = syntax_parse_expr(parser, 1);
+        if (!expr) return null;
+        size_t end = parser->token.start + parser->token.length;
+        if (!syntax_expect(parser, ")")) {
+            syntax_expr_free(expr);
+            return null;
+        }
+        expr->start = opening.start;
+        expr->end = end;
+        return expr;
+    }
+    if (parser->token.kind != TOKEN_IDENTIFIER && parser->token.kind != TOKEN_NUMBER &&
+        parser->token.kind != TOKEN_STRING && parser->token.kind != TOKEN_CHARACTER) {
+        syntax_parser_error(parser, "expected expression");
+        return null;
+    }
+    int is_string = parser->token.kind == TOKEN_STRING;
+    SyntaxExpr *expr = syntax_expr_new(parser, EXPR_ATOM, parser->token);
+    if (!expr) return null;
+    syntax_parser_next(parser);
+    while (is_string && parser->token.kind == TOKEN_STRING) {
+        SyntaxExpr *part = syntax_expr_new(parser, EXPR_ATOM, parser->token);
+        SyntaxExpr *concat = syntax_expr_new(parser, EXPR_CONCAT, parser->token);
+        if (!part || !concat) {
+            syntax_expr_free(part);
+            syntax_expr_free(concat);
+            syntax_expr_free(expr);
+            return null;
+        }
+        concat->left = expr;
+        concat->right = part;
+        concat->start = expr->start;
+        concat->end = part->end;
+        expr = concat;
+        syntax_parser_next(parser);
+    }
+    while (syntax_token_equals(parser, "::")) {
+        SyntaxToken op = parser->token;
+        syntax_parser_next(parser);
+        if (parser->token.kind != TOKEN_IDENTIFIER) {
+            syntax_parser_error(parser, "expected name after ::");
+            syntax_expr_free(expr);
+            return null;
+        }
+        SyntaxExpr *member = syntax_expr_new(parser, EXPR_MEMBER, parser->token);
+        if (!member) {
+            syntax_expr_free(expr);
+            return null;
+        }
+        member->operator_token = op;
+        member->left = expr;
+        member->start = expr->start;
+        expr = member;
+        syntax_parser_next(parser);
+    }
+    return expr;
+}
+
+static SyntaxExpr *syntax_parse_postfix(SyntaxParser *parser, SyntaxExpr *expr) {
+    while (!parser->error) {
+        SyntaxToken op = parser->token;
+        if (syntax_accept(parser, "(")) {
+            SyntaxExpr *call = syntax_expr_new(parser, EXPR_CALL, op);
+            if (!call) {
+                syntax_expr_free(expr);
+                return null;
+            }
+            call->left = expr;
+            call->start = expr->start;
+            SyntaxExpr **tail = &call->right;
+            if (!syntax_token_equals(parser, ")")) {
+                while (1) {
+                    SyntaxExpr *arg = syntax_parse_argument(parser);
+                    if (!arg) {
+                        syntax_expr_free(call);
+                        return null;
+                    }
+                    *tail = arg;
+                    tail = &arg->next;
+                    if (!syntax_accept(parser, ",")) break;
+                }
+            }
+            call->operator_token = parser->token;
+            call->end = parser->token.start + parser->token.length;
+            if (!syntax_expect(parser, ")")) {
+                syntax_expr_free(call);
+                return null;
+            }
+            expr = call;
+        } else if (syntax_accept(parser, "[")) {
+            SyntaxExpr *index = syntax_parse_expr(parser, 1);
+            size_t end = parser->token.start + parser->token.length;
+            if (!index || !syntax_expect(parser, "]")) {
+                syntax_expr_free(index);
+                syntax_expr_free(expr);
+                return null;
+            }
+            SyntaxExpr *subscript = syntax_expr_new(parser, EXPR_INDEX, op);
+            if (!subscript) {
+                syntax_expr_free(index);
+                syntax_expr_free(expr);
+                return null;
+            }
+            subscript->left = expr;
+            subscript->right = index;
+            subscript->start = expr->start;
+            subscript->end = end;
+            expr = subscript;
+        } else if (syntax_accept(parser, ".") || syntax_accept(parser, "->")) {
+            if (parser->token.kind != TOKEN_IDENTIFIER) {
+                syntax_parser_error(parser, "expected member name");
+                syntax_expr_free(expr);
+                return null;
+            }
+            SyntaxExpr *member = syntax_expr_new(parser, EXPR_MEMBER, parser->token);
+            if (!member) {
+                syntax_expr_free(expr);
+                return null;
+            }
+            member->operator_token = op;
+            member->left = expr;
+            member->start = expr->start;
+            expr = member;
+            syntax_parser_next(parser);
+        } else if (syntax_accept(parser, "++") || syntax_accept(parser, "--")) {
+            SyntaxExpr *postfix = syntax_expr_new(parser, EXPR_POSTFIX, op);
+            if (!postfix) {
+                syntax_expr_free(expr);
+                return null;
+            }
+            postfix->left = expr;
+            postfix->start = expr->start;
+            expr = postfix;
+        } else {
+            break;
+        }
+    }
+    if (parser->error) {
+        syntax_expr_free(expr);
+        return null;
+    }
+    return expr;
+}
+
+static SyntaxExpr *syntax_parse_unary(SyntaxParser *parser) {
+    if (syntax_token_equals(parser, "(")) {
+        SyntaxParser probe = *parser;
+        syntax_parser_next(&probe);
+        if (syntax_scan_type_name(&probe) && syntax_token_equals(&probe, ")")) {
+            SyntaxToken type_start = parser->token;
+            size_t type_end = probe.token.start + probe.token.length;
+            syntax_parser_next(&probe);
+            *parser = probe;
+            int compound = syntax_token_equals(parser, "{");
+            SyntaxExpr *operand = compound ? syntax_parse_initializer(parser) : syntax_parse_unary(parser);
+            if (!operand) return null;
+            SyntaxExpr *cast = syntax_expr_new(parser, compound ? EXPR_COMPOUND : EXPR_CAST, type_start);
+            if (!cast) {
+                syntax_expr_free(operand);
+                return null;
+            }
+            cast->type_end = type_end;
+            cast->left = operand;
+            cast->end = operand->end;
+            return compound ? syntax_parse_postfix(parser, cast) : cast;
+        }
+    }
+    if (syntax_token_equals(parser, "++") || syntax_token_equals(parser, "--") ||
+        syntax_token_equals(parser, "&") || syntax_token_equals(parser, "*") ||
+        syntax_token_equals(parser, "+") || syntax_token_equals(parser, "-") ||
+        syntax_token_equals(parser, "~") || syntax_token_equals(parser, "!") ||
+        syntax_token_equals(parser, "sizeof") || syntax_token_equals(parser, "_Alignof")) {
+        SyntaxToken op = parser->token;
+        int accepts_type = syntax_token_equals(parser, "sizeof") || syntax_token_equals(parser, "_Alignof");
+        syntax_parser_next(parser);
+        if (accepts_type && syntax_token_equals(parser, "(")) {
+            SyntaxParser probe = *parser;
+            syntax_parser_next(&probe);
+            if (syntax_scan_type_name(&probe) && syntax_token_equals(&probe, ")")) {
+                size_t type_end = probe.token.start + probe.token.length;
+                syntax_parser_next(&probe);
+                if (!syntax_token_equals(&probe, "{")) {
+                    SyntaxExpr *type = syntax_expr_new(parser, EXPR_TYPE, parser->token);
+                    if (!type) return null;
+                    type->type_end = type_end;
+                    type->end = type_end;
+                    *parser = probe;
+                    SyntaxExpr *expr = syntax_expr_new(parser, EXPR_PREFIX, op);
+                    if (!expr) {
+                        syntax_expr_free(type);
+                        return null;
+                    }
+                    expr->left = type;
+                    expr->end = type->end;
+                    return expr;
+                }
+            }
+        }
+        SyntaxExpr *operand = syntax_parse_unary(parser);
+        if (!operand) return null;
+        SyntaxExpr *expr = syntax_expr_new(parser, EXPR_PREFIX, op);
+        if (!expr) {
+            syntax_expr_free(operand);
+            return null;
+        }
+        expr->left = operand;
+        expr->end = operand->end;
+        return expr;
+    }
+    SyntaxExpr *expr = syntax_parse_primary(parser);
+    if (!expr) return null;
+    return syntax_parse_postfix(parser, expr);
+}
+
+static SyntaxExpr *syntax_parse_expr(SyntaxParser *parser, int minimum) {
+    SyntaxExpr *left = syntax_parse_unary(parser);
+    if (!left) return null;
+    while (!parser->error) {
+        int precedence = syntax_binary_precedence(parser);
+        if (!precedence || precedence < minimum) break;
+        SyntaxToken op = parser->token;
+        int conditional = precedence == 3;
+        syntax_parser_next(parser);
+        SyntaxExpr *right = syntax_parse_expr(parser, conditional ? 1 : precedence + (precedence == 2 ? 0 : 1));
+        if (!right) {
+            syntax_expr_free(left);
+            return null;
+        }
+        SyntaxExpr *third = null;
+        if (conditional) {
+            if (!syntax_expect(parser, ":")) {
+                syntax_expr_free(left);
+                syntax_expr_free(right);
+                return null;
+            }
+            third = syntax_parse_expr(parser, precedence);
+            if (!third) {
+                syntax_expr_free(left);
+                syntax_expr_free(right);
+                return null;
+            }
+        }
+        SyntaxExpr *combined = syntax_expr_new(parser, conditional ? EXPR_CONDITIONAL : EXPR_BINARY, op);
+        if (!combined) {
+            syntax_expr_free(left);
+            syntax_expr_free(right);
+            syntax_expr_free(third);
+            return null;
+        }
+        combined->left = left;
+        combined->right = right;
+        combined->third = third;
+        combined->start = left->start;
+        combined->end = third ? third->end : right->end;
+        left = combined;
+    }
+    return left;
+}
+
+SyntaxExpr *syntax_parse_expression(SyntaxParser *parser) {
+    if (parser->error) return null;
+    SyntaxExpr *expr = syntax_parse_expr(parser, 1);
+    if (expr && parser->token.kind != TOKEN_END) {
+        syntax_parser_error(parser, "unexpected token after expression");
+        syntax_expr_free(expr);
+        return null;
+    }
+    return expr;
+}
+
+struct SyntaxDecl;
+struct SyntaxDeclarator;
+struct SyntaxStmt;
+struct SyntaxEnumItem;
+
+struct SyntaxEnumItem {
+    SyntaxToken token;
+    SyntaxExpr *value;
+    SyntaxEnumItem *next;
+};
+
+struct SyntaxDeclarator {
+    int kind;
+    SyntaxToken token;
+    SyntaxToken receiver;
+    SyntaxDeclarator *inner;
+    SyntaxDecl *parameters;
+    SyntaxExpr *bound;
+    SyntaxExpr *bit_width;
+    SyntaxExpr *initializer;
+    SyntaxDeclarator *next;
+};
+
+struct SyntaxDecl {
+    SyntaxToken token;
+    SyntaxToken type_token;
+    size_t specifier_end;
+    int is_typedef;
+    int is_extern;
+    int is_static;
+    int is_struct_definition;
+    int is_variadic;
+    SyntaxEnumItem *enumerators;
+    SyntaxDecl *members;
+    SyntaxDeclarator *declarators;
+    SyntaxStmt *body;
+    SyntaxDecl *next;
+};
+
+#define DECL_NAME     1
+#define DECL_POINTER  2
+#define DECL_ARRAY    3
+#define DECL_FUNCTION 4
+
+void syntax_decl_free(SyntaxDecl *decl);
+void syntax_stmt_free(SyntaxStmt *stmt);
+
+static void syntax_declarator_free(SyntaxDeclarator *decl) {
+    while (decl) {
+        SyntaxDeclarator *next = decl->next;
+        syntax_declarator_free(decl->inner);
+        syntax_decl_free(decl->parameters);
+        syntax_expr_free(decl->bound);
+        syntax_expr_free(decl->bit_width);
+        syntax_expr_free(decl->initializer);
+        z::free(decl);
+        decl = next;
+    }
+}
+
+void syntax_decl_free(SyntaxDecl *decl) {
+    while (decl) {
+        SyntaxDecl *next = decl->next;
+        SyntaxEnumItem *item = decl->enumerators;
+        while (item) {
+            SyntaxEnumItem *next_item = item->next;
+            syntax_expr_free(item->value);
+            z::free(item);
+            item = next_item;
+        }
+        syntax_decl_free(decl->members);
+        syntax_declarator_free(decl->declarators);
+        syntax_stmt_free(decl->body);
+        z::free(decl);
+        decl = next;
+    }
+}
+
+static SyntaxDeclarator *syntax_declarator_new(SyntaxParser *parser, int kind, SyntaxToken token) {
+    SyntaxDeclarator *decl = (SyntaxDeclarator *)z::calloc(1, sizeof(SyntaxDeclarator));
+    if (!decl) {
+        syntax_parser_error(parser, "out of memory");
+        return null;
+    }
+    decl->kind = kind;
+    decl->token = token;
+    return decl;
+}
+
+static int syntax_is_storage_class(SyntaxParser *parser) {
+    return syntax_token_equals(parser, "typedef") || syntax_token_equals(parser, "extern") ||
+           syntax_token_equals(parser, "static") ||
+           syntax_token_equals(parser, "register") || syntax_token_equals(parser, "inline");
+}
+
+void syntax_lexer_path(SyntaxLexer *lexer, SyntaxToken *path) {
+    if (path->kind != TOKEN_IDENTIFIER) return;
+    while (1) {
+        // a path continues only with `::` (possibly after blanks or comments)
+        const char *q = lexer->source + lexer->offset;
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q != ':' && *q != '/' && *q != '\\' && *q != '\n' && *q != '\r') return;
+        SyntaxLexer probe = *lexer;
+        SyntaxToken token;
+        do {
+            syntax_lexer_next(&probe, &token);
+        } while (token.kind == TOKEN_WHITESPACE || token.kind == TOKEN_COMMENT);
+        if (!syntax_token_matches(lexer->source, &token, "::")) return;
+        do {
+            syntax_lexer_next(&probe, &token);
+        } while (token.kind == TOKEN_WHITESPACE || token.kind == TOKEN_COMMENT);
+        if (token.kind != TOKEN_IDENTIFIER) return;
+        path->length = token.start + token.length - path->start;
+        *lexer = probe;
+    }
+}
+
+size_t syntax_source_line(const char *source, size_t physical) {
+    SyntaxLexer lexer;
+    syntax_lexer_init(&lexer, source);
+    SyntaxToken token;
+    size_t anchor = 1;
+    size_t logical = 1;
+    while (1) {
+        syntax_lexer_next(&lexer, &token);
+        if (!token.kind || token.line >= physical) break;
+        if (!token.directive_id ||
+            (!syntax_token_matches(source, &token, "#") && !syntax_token_matches(source, &token, "%:"))) {
+            continue;
+        }
+        size_t directive = token.directive_id;
+        do {
+            syntax_lexer_next(&lexer, &token);
+        } while ((token.kind == TOKEN_WHITESPACE || token.kind == TOKEN_COMMENT) &&
+                 token.directive_id == directive);
+        if (syntax_token_matches(source, &token, "line")) {
+            do {
+                syntax_lexer_next(&lexer, &token);
+            } while ((token.kind == TOKEN_WHITESPACE || token.kind == TOKEN_COMMENT) &&
+                     token.directive_id == directive);
+        }
+        if (token.kind != TOKEN_NUMBER || token.directive_id != directive || token.line >= physical) continue;
+        size_t value = 0;
+        size_t digit = 0;
+        while (digit < token.length) {
+            char ch = source[token.start + digit];
+            if (ch < '0' || ch > '9') break;
+            size_t next = (size_t)(ch - '0');
+            if (value > ((size_t)-1 - next) / 10) break;
+            value = value * 10 + next;
+            digit++;
+        }
+        if (digit == token.length) {
+            anchor = token.line + 1;
+            logical = value;
+        }
+    }
+    return physical >= anchor ? logical + (physical - anchor) : physical;
+}
+
+static int syntax_is_declaration_start(SyntaxParser *parser) {
+    return syntax_is_storage_class(parser) || syntax_is_type_qualifier(parser) ||
+           syntax_is_builtin_type(parser) || syntax_is_known_type(parser) ||
+           syntax_token_equals(parser, "struct") || syntax_token_equals(parser, "union") ||
+           syntax_token_equals(parser, "enum");
+}
+
+static char *syntax_token_copy(SyntaxParser *parser, SyntaxToken token) {
+    char *text = (char *)z::malloc(token.length + 1);
+    if (!text) {
+        syntax_parser_error(parser, "out of memory");
+        return null;
+    }
+    size_t offset = token.start;
+    size_t end = offset + token.length;
+    size_t used = 0;
+    while (offset < end) {
+        size_t next = syntax_skip_splices(parser->lexer.source, offset);
+        if (next != offset) offset = next;
+        else text[used++] = parser->lexer.source[offset++];
+    }
+    text[used] = '\0';
+    return text;
+}
+
+static SyntaxDecl *syntax_parse_decl(SyntaxParser *parser, int parameter, int member);
+static SyntaxStmt *syntax_parse_stmt(SyntaxParser *parser);
+
+static SyntaxDeclarator *syntax_parse_declarator(SyntaxParser *parser, int abstract_ok) {
+    SyntaxToken start = parser->token;
+    if (syntax_accept(parser, "*")) {
+        SyntaxDeclarator *pointer = syntax_declarator_new(parser, DECL_POINTER, start);
+        if (!pointer) return null;
+        while (syntax_is_type_qualifier(parser)) syntax_parser_next(parser);
+        pointer->inner = syntax_parse_declarator(parser, abstract_ok);
+        if (!pointer->inner) {
+            syntax_declarator_free(pointer);
+            return null;
+        }
+        return pointer;
+    }
+    SyntaxDeclarator *decl = null;
+    if (syntax_accept(parser, "(")) {
+        decl = syntax_parse_declarator(parser, abstract_ok);
+        if (!decl || !syntax_expect(parser, ")")) {
+            syntax_declarator_free(decl);
+            return null;
+        }
+    } else if (parser->token.kind == TOKEN_IDENTIFIER) {
+        decl = syntax_declarator_new(parser, DECL_NAME, parser->token);
+        if (!decl) return null;
+        syntax_parser_next(parser);
+        while (syntax_accept(parser, "::")) {
+            if (parser->token.kind != TOKEN_IDENTIFIER) {
+                syntax_parser_error(parser, "expected name after ::");
+                syntax_declarator_free(decl);
+                return null;
+            }
+            decl->token.length = parser->token.start + parser->token.length - decl->token.start;
+            syntax_parser_next(parser);
+        }
+    } else if (abstract_ok) {
+        decl = syntax_declarator_new(parser, DECL_NAME, parser->token);
+        if (!decl) return null;
+        decl->token.length = 0;
+    } else {
+        syntax_parser_error(parser, "expected declarator");
+        return null;
+    }
+    while (!parser->error) {
+        start = parser->token;
+        if (syntax_accept(parser, "[")) {
+            SyntaxDeclarator *array = syntax_declarator_new(parser, DECL_ARRAY, start);
+            if (!array) {
+                syntax_declarator_free(decl);
+                return null;
+            }
+            array->inner = decl;
+            while (syntax_is_type_qualifier(parser) || syntax_token_equals(parser, "static")) {
+                syntax_parser_next(parser);
+            }
+            if (!syntax_token_equals(parser, "]")) array->bound = syntax_parse_expr(parser, 2);
+            if (parser->error || !syntax_expect(parser, "]")) {
+                syntax_declarator_free(array);
+                return null;
+            }
+            decl = array;
+        } else if (syntax_accept(parser, "(")) {
+            SyntaxDeclarator *function = syntax_declarator_new(parser, DECL_FUNCTION, start);
+            if (!function) {
+                syntax_declarator_free(decl);
+                return null;
+            }
+            function->inner = decl;
+            SyntaxDecl **tail = &function->parameters;
+            if (!syntax_token_equals(parser, ")")) {
+                while (1) {
+                    if (syntax_token_equals(parser, "...")) {
+                        SyntaxToken dots = parser->token;
+                        syntax_parser_next(parser);
+                        SyntaxDecl *variadic = (SyntaxDecl *)z::calloc(1, sizeof(SyntaxDecl));
+                        if (!variadic) {
+                            syntax_parser_error(parser, "out of memory");
+                            syntax_declarator_free(function);
+                            return null;
+                        }
+                        variadic->is_variadic = 1;
+                        variadic->token = dots;
+                        *tail = variadic;
+                        // `...name` declares a typed Z pack instead of C varargs.
+                        if (parser->token.kind == TOKEN_IDENTIFIER) {
+                            variadic->is_variadic = 2;
+                            variadic->type_token = dots;
+                            variadic->declarators = syntax_declarator_new(parser, DECL_NAME, parser->token);
+                            if (!variadic->declarators) {
+                                syntax_declarator_free(function);
+                                return null;
+                            }
+                            syntax_parser_next(parser);
+                        }
+                        break;
+                    }
+                    SyntaxDecl *param = syntax_parse_decl(parser, 1, 0);
+                    if (!param) {
+                        syntax_declarator_free(function);
+                        return null;
+                    }
+                    *tail = param;
+                    tail = &param->next;
+                    if (!syntax_accept(parser, ",")) break;
+                }
+            }
+            if (!syntax_expect(parser, ")")) {
+                syntax_declarator_free(function);
+                return null;
+            }
+            decl = function;
+        } else {
+            break;
+        }
+    }
+    return decl;
+}
+
+SyntaxDeclarator *syntax_declarator_name(SyntaxDeclarator *decl) {
+    while (decl && decl->kind != DECL_NAME) decl = decl->inner;
+    return decl;
+}
+
+SyntaxDeclarator *syntax_declarator_function(SyntaxDeclarator *decl) {
+    while (decl && decl->inner) {
+        if (decl->inner->kind == DECL_NAME) return decl->kind == DECL_FUNCTION ? decl : null;
+        decl = decl->inner;
+    }
+    return null;
+}
+
+static void syntax_find_method_receiver(SyntaxParser *parser, SyntaxDeclarator *decl) {
+    SyntaxDeclarator *function = syntax_declarator_function(decl);
+    if (!function) return;
+    SyntaxDeclarator *name = syntax_declarator_name(decl);
+    SyntaxLexer lexer;
+    syntax_lexer_init(&lexer, parser->lexer.source);
+    lexer.offset = name->token.start;
+    SyntaxToken owner;
+    syntax_lexer_next(&lexer, &owner);
+    if (owner.length == name->token.length || syntax_token_matches(lexer.source, &owner, "c")) return;
+    size_t components = 0;
+    while (lexer.offset < name->token.start + name->token.length) {
+        SyntaxToken token;
+        syntax_lexer_next(&lexer, &token);
+        if (token.kind == TOKEN_END) return;
+        if (syntax_token_matches(lexer.source, &token, "::")) components++;
+    }
+    if (components != 1) return;
+    for (SyntaxDecl *param = function->parameters; param; param = param->next) {
+        SyntaxDeclarator *written = syntax_declarator_name(param->declarators);
+        if (written && syntax_token_matches(lexer.source, &written->token, "self")) return;
+    }
+    function->receiver = owner;
+}
+
+static int syntax_register_parameters(SyntaxParser *parser, SyntaxDeclarator *function) {
+    if (function->receiver.length && !syntax_parser_add_name(parser, "self", 0)) return 0;
+    for (SyntaxDecl *param = function->parameters; param; param = param->next) {
+        SyntaxDeclarator *name = syntax_declarator_name(param->declarators);
+        if (!name || !name->token.length) continue;
+        char *text = syntax_token_copy(parser, name->token);
+        if (!text || !syntax_parser_add_name(parser, text, 0)) {
+            if (text) z::free(text);
+            return 0;
+        }
+        z::free(text);
+    }
+    return 1;
+}
+
+static SyntaxDecl *syntax_parse_decl(SyntaxParser *parser, int parameter, int member) {
+    SyntaxDecl *decl = (SyntaxDecl *)z::calloc(1, sizeof(SyntaxDecl));
+    if (!decl) {
+        syntax_parser_error(parser, "out of memory");
+        return null;
+    }
+    decl->token = parser->token;
+    int found_type = 0;
+    while (syntax_is_storage_class(parser) || syntax_is_type_qualifier(parser)) {
+        if (syntax_token_equals(parser, "typedef")) decl->is_typedef = 1;
+        if (syntax_token_equals(parser, "extern")) decl->is_extern = 1;
+        if (syntax_token_equals(parser, "static")) decl->is_static = 1;
+        syntax_parser_next(parser);
+    }
+    if (syntax_token_equals(parser, "struct") || syntax_token_equals(parser, "union")) {
+        int is_struct = syntax_token_equals(parser, "struct");
+        syntax_parser_next(parser);
+        if (parser->token.kind == TOKEN_IDENTIFIER) {
+            decl->type_token = parser->token;
+            char *name = syntax_token_copy(parser, parser->token);
+            if (!name || !syntax_parser_add_declaration_name(parser, name, 1)) {
+                if (name) z::free(name);
+                syntax_decl_free(decl);
+                return null;
+            }
+            z::free(name);
+            syntax_parser_next(parser);
+        }
+        if (syntax_accept(parser, "{")) {
+            decl->is_struct_definition = is_struct;
+            SyntaxDecl **tail = &decl->members;
+            while (!parser->error && !syntax_token_equals(parser, "}")) {
+                SyntaxDecl *field = syntax_parse_decl(parser, 0, 1);
+                if (!field) {
+                    syntax_decl_free(decl);
+                    return null;
+                }
+                *tail = field;
+                tail = &field->next;
+            }
+            if (!syntax_expect(parser, "}")) {
+                syntax_decl_free(decl);
+                return null;
+            }
+        }
+        found_type = 1;
+    } else if (syntax_accept(parser, "enum")) {
+        int named = parser->token.kind == TOKEN_IDENTIFIER;
+        if (named) {
+            char *name = syntax_token_copy(parser, parser->token);
+            if (!name || !syntax_parser_add_declaration_name(parser, name, 1)) {
+                if (name) z::free(name);
+                syntax_decl_free(decl);
+                return null;
+            }
+            z::free(name);
+            syntax_parser_next(parser);
+        }
+        int body = syntax_accept(parser, "{");
+        if (body) {
+            SyntaxEnumItem **tail = &decl->enumerators;
+            while (!parser->error && !syntax_token_equals(parser, "}")) {
+                if (parser->token.kind != TOKEN_IDENTIFIER) {
+                    syntax_parser_error(parser, "expected enumerator name");
+                    break;
+                }
+                SyntaxEnumItem *item = (SyntaxEnumItem *)z::calloc(1, sizeof(SyntaxEnumItem));
+                if (!item) {
+                    syntax_parser_error(parser, "out of memory");
+                    break;
+                }
+                item->token = parser->token;
+                *tail = item;
+                tail = &item->next;
+                char *name = syntax_token_copy(parser, parser->token);
+                if (!name || !syntax_parser_add_name(parser, name, 0)) {
+                    if (name) z::free(name);
+                    break;
+                }
+                z::free(name);
+                syntax_parser_next(parser);
+                if (syntax_accept(parser, "=")) {
+                    item->value = syntax_parse_expr(parser, 3);
+                    if (!item->value) break;
+                }
+                if (!syntax_accept(parser, ",")) break;
+            }
+            if (!parser->error) syntax_expect(parser, "}");
+        } else if (!named) {
+            syntax_parser_error(parser, "expected enum name or definition");
+        }
+        if (parser->error) {
+            syntax_decl_free(decl);
+            return null;
+        }
+        found_type = 1;
+    } else {
+        SyntaxToken type_token = parser->token;
+        if (syntax_consume_known_type(parser)) {
+            SyntaxLexer lexer;
+            syntax_lexer_init(&lexer, parser->lexer.source);
+            lexer.offset = type_token.start + type_token.length;
+            syntax_lexer_path(&lexer, &type_token);
+            int has_arguments = syntax_token_equals(parser, "<");
+            if (!syntax_scan_type_arguments(parser)) {
+                syntax_decl_free(decl);
+                return null;
+            }
+            if (has_arguments) type_token.length = parser->token.start - type_token.start;
+            decl->type_token = type_token;
+            found_type = 1;
+        } else {
+            while (syntax_is_builtin_type(parser) || syntax_is_type_qualifier(parser)) {
+                if (syntax_is_builtin_type(parser)) found_type = 1;
+                syntax_parser_next(parser);
+            }
+        }
+    }
+    if (!found_type) {
+        syntax_parser_error(parser, "expected declaration type");
+        syntax_decl_free(decl);
+        return null;
+    }
+    while (syntax_is_type_qualifier(parser)) syntax_parser_next(parser);
+    decl->specifier_end = parser->token.start;
+    SyntaxDeclarator **tail = &decl->declarators;
+    if (!syntax_token_equals(parser, ";") && !(parameter && syntax_token_equals(parser, ")"))) {
+        while (1) {
+            SyntaxDeclarator *item = syntax_parse_declarator(parser, parameter || member);
+            if (!item) {
+                syntax_decl_free(decl);
+                return null;
+            }
+            *tail = item;
+            tail = &item->next;
+            if (member && syntax_accept(parser, ":")) {
+                item->bit_width = syntax_parse_expr(parser, 3);
+                if (!item->bit_width) {
+                    syntax_decl_free(decl);
+                    return null;
+                }
+            }
+            if (!member && !parameter) {
+                if (!decl->is_typedef) syntax_find_method_receiver(parser, item);
+                SyntaxDeclarator *name = syntax_declarator_name(item);
+                char *text = name && name->token.length ? syntax_token_copy(parser, name->token) : null;
+                if (!text || !syntax_parser_add_declaration_name(parser, text, decl->is_typedef)) {
+                    if (text) z::free(text);
+                    syntax_decl_free(decl);
+                    return null;
+                }
+                z::free(text);
+            }
+            if (syntax_accept(parser, "=")) {
+                item->initializer = syntax_parse_initializer(parser);
+                if (!item->initializer) {
+                    syntax_decl_free(decl);
+                    return null;
+                }
+            }
+            if (parameter || !syntax_accept(parser, ",")) break;
+        }
+    }
+    if (!parameter && !member && syntax_token_equals(parser, "{")) {
+        SyntaxDeclarator *function = syntax_declarator_function(decl->declarators);
+        if (!function || decl->declarators->next) {
+            syntax_parser_error(parser, "expected function definition");
+            syntax_decl_free(decl);
+            return null;
+        }
+        SyntaxTypeName *mark = parser->types;
+        if (syntax_register_parameters(parser, function)) decl->body = syntax_parse_stmt(parser);
+        syntax_parser_restore_names(parser, mark);
+        if (!decl->body) {
+            syntax_decl_free(decl);
+            return null;
+        }
+    } else if (!parameter && !syntax_expect(parser, ";")) {
+        syntax_decl_free(decl);
+        return null;
+    }
+    return decl;
+}
+
+SyntaxDecl *syntax_parse_declaration(SyntaxParser *parser) {
+    if (parser->error) return null;
+    SyntaxDecl *decl = syntax_parse_decl(parser, 0, 0);
+    if (decl && parser->token.kind != TOKEN_END) {
+        syntax_parser_error(parser, "unexpected token after declaration");
+        syntax_decl_free(decl);
+        return null;
+    }
+    return decl;
+}
+
+struct SyntaxStmt {
+    int kind;
+    SyntaxToken token;
+    SyntaxExpr *first;
+    SyntaxExpr *second;
+    SyntaxExpr *third;
+    SyntaxDecl *declaration;
+    SyntaxStmt *body;
+    SyntaxStmt *otherwise;
+    SyntaxStmt *next;
+};
+
+#define STMT_BLOCK      1
+#define STMT_EXPRESSION 2
+#define STMT_RETURN     3
+#define STMT_IF         4
+#define STMT_WHILE      5
+#define STMT_DO         6
+#define STMT_FOR        7
+#define STMT_SWITCH     8
+#define STMT_CASE       9
+#define STMT_DEFAULT    10
+#define STMT_BREAK      11
+#define STMT_CONTINUE   12
+#define STMT_GOTO       13
+#define STMT_LABEL      14
+#define STMT_DECLARATION 15
+
+static SyntaxStmt *syntax_stmt_new(SyntaxParser *parser, int kind, SyntaxToken token) {
+    SyntaxStmt *stmt = (SyntaxStmt *)z::calloc(1, sizeof(SyntaxStmt));
+    if (!stmt) {
+        syntax_parser_error(parser, "out of memory");
+        return null;
+    }
+    stmt->kind = kind;
+    stmt->token = token;
+    return stmt;
+}
+
+void syntax_stmt_free(SyntaxStmt *stmt) {
+    while (stmt) {
+        SyntaxStmt *next = stmt->next;
+        syntax_expr_free(stmt->first);
+        syntax_expr_free(stmt->second);
+        syntax_expr_free(stmt->third);
+        syntax_decl_free(stmt->declaration);
+        syntax_stmt_free(stmt->body);
+        syntax_stmt_free(stmt->otherwise);
+        z::free(stmt);
+        stmt = next;
+    }
+}
+
+static SyntaxExpr *syntax_parse_parenthesized_expr(SyntaxParser *parser) {
+    if (!syntax_expect(parser, "(")) return null;
+    SyntaxExpr *expr = syntax_parse_expr(parser, 1);
+    if (!expr) return null;
+    if (!syntax_expect(parser, ")")) {
+        syntax_expr_free(expr);
+        return null;
+    }
+    return expr;
+}
+
+static SyntaxStmt *syntax_parse_stmt(SyntaxParser *parser) {
+    SyntaxToken start = parser->token;
+    int kind = 0;
+    if (syntax_accept(parser, "{")) {
+        SyntaxTypeName *mark = parser->types;
+        parser->scope_depth++;
+        SyntaxStmt *block = syntax_stmt_new(parser, STMT_BLOCK, start);
+        if (!block) {
+            parser->scope_depth--;
+            return null;
+        }
+        SyntaxStmt **tail = &block->body;
+        while (!parser->error && parser->token.kind != TOKEN_END && !syntax_token_equals(parser, "}")) {
+            SyntaxStmt *child = syntax_parse_stmt(parser);
+            if (!child) {
+                syntax_stmt_free(block);
+                syntax_parser_restore_names(parser, mark);
+                parser->scope_depth--;
+                return null;
+            }
+            *tail = child;
+            tail = &child->next;
+        }
+        if (!syntax_expect(parser, "}")) {
+            syntax_stmt_free(block);
+            syntax_parser_restore_names(parser, mark);
+            parser->scope_depth--;
+            return null;
+        }
+        syntax_parser_restore_names(parser, mark);
+        parser->scope_depth--;
+        return block;
+    }
+    if (syntax_is_declaration_start(parser)) {
+        SyntaxStmt *stmt = syntax_stmt_new(parser, STMT_DECLARATION, start);
+        if (!stmt) return null;
+        stmt->declaration = syntax_parse_decl(parser, 0, 0);
+        if (!stmt->declaration) {
+            syntax_stmt_free(stmt);
+            return null;
+        }
+        return stmt;
+    }
+    if (syntax_accept(parser, "if")) kind = STMT_IF;
+    else if (syntax_accept(parser, "while")) kind = STMT_WHILE;
+    else if (syntax_accept(parser, "switch")) kind = STMT_SWITCH;
+    if (kind) {
+        SyntaxStmt *stmt = syntax_stmt_new(parser, kind, start);
+        if (!stmt) return null;
+        stmt->first = syntax_parse_parenthesized_expr(parser);
+        if (stmt->first) stmt->body = syntax_parse_stmt(parser);
+        if (stmt->body && kind == STMT_IF && syntax_accept(parser, "else")) {
+            stmt->otherwise = syntax_parse_stmt(parser);
+            if (!stmt->otherwise) {
+                syntax_stmt_free(stmt);
+                return null;
+            }
+        }
+        if (!stmt->first || !stmt->body) {
+            syntax_stmt_free(stmt);
+            return null;
+        }
+        return stmt;
+    }
+    if (syntax_accept(parser, "do")) {
+        SyntaxStmt *stmt = syntax_stmt_new(parser, STMT_DO, start);
+        if (!stmt) return null;
+        stmt->body = syntax_parse_stmt(parser);
+        if (stmt->body && syntax_expect(parser, "while")) {
+            stmt->first = syntax_parse_parenthesized_expr(parser);
+        }
+        if (!stmt->body || !stmt->first || !syntax_expect(parser, ";")) {
+            syntax_stmt_free(stmt);
+            return null;
+        }
+        return stmt;
+    }
+    if (syntax_accept(parser, "for")) {
+        SyntaxTypeName *mark = parser->types;
+        parser->scope_depth++;
+        SyntaxStmt *stmt = syntax_stmt_new(parser, STMT_FOR, start);
+        if (!stmt) {
+            parser->scope_depth--;
+            return null;
+        }
+        if (!syntax_expect(parser, "(")) {
+            syntax_stmt_free(stmt);
+            parser->scope_depth--;
+            return null;
+        }
+        if (syntax_is_declaration_start(parser)) {
+            stmt->declaration = syntax_parse_decl(parser, 0, 0);
+        } else {
+            if (!syntax_token_equals(parser, ";")) stmt->first = syntax_parse_expr(parser, 1);
+            if (!parser->error) syntax_expect(parser, ";");
+        }
+        if (!parser->error) {
+            if (!syntax_token_equals(parser, ";")) stmt->second = syntax_parse_expr(parser, 1);
+        }
+        if (!parser->error && syntax_expect(parser, ";")) {
+            if (!syntax_token_equals(parser, ")")) stmt->third = syntax_parse_expr(parser, 1);
+        }
+        if (!parser->error && syntax_expect(parser, ")")) stmt->body = syntax_parse_stmt(parser);
+        if (parser->error || !stmt->body) {
+            syntax_stmt_free(stmt);
+            syntax_parser_restore_names(parser, mark);
+            parser->scope_depth--;
+            return null;
+        }
+        syntax_parser_restore_names(parser, mark);
+        parser->scope_depth--;
+        return stmt;
+    }
+    if (syntax_accept(parser, "return")) {
+        SyntaxStmt *stmt = syntax_stmt_new(parser, STMT_RETURN, start);
+        if (!stmt) return null;
+        if (!syntax_token_equals(parser, ";")) stmt->first = syntax_parse_expr(parser, 1);
+        if (parser->error || !syntax_expect(parser, ";")) {
+            syntax_stmt_free(stmt);
+            return null;
+        }
+        return stmt;
+    }
+    if (syntax_accept(parser, "break")) kind = STMT_BREAK;
+    else if (syntax_accept(parser, "continue")) kind = STMT_CONTINUE;
+    if (kind) {
+        SyntaxStmt *stmt = syntax_stmt_new(parser, kind, start);
+        if (!stmt) return null;
+        if (!syntax_expect(parser, ";")) {
+            syntax_stmt_free(stmt);
+            return null;
+        }
+        return stmt;
+    }
+    if (syntax_accept(parser, "goto")) {
+        if (parser->token.kind != TOKEN_IDENTIFIER) {
+            syntax_parser_error(parser, "expected label after goto");
+            return null;
+        }
+        SyntaxStmt *stmt = syntax_stmt_new(parser, STMT_GOTO, parser->token);
+        if (!stmt) return null;
+        syntax_parser_next(parser);
+        if (!syntax_expect(parser, ";")) {
+            syntax_stmt_free(stmt);
+            return null;
+        }
+        return stmt;
+    }
+    if (syntax_accept(parser, "case")) kind = STMT_CASE;
+    else if (syntax_accept(parser, "default")) kind = STMT_DEFAULT;
+    if (kind) {
+        SyntaxStmt *stmt = syntax_stmt_new(parser, kind, start);
+        if (!stmt) return null;
+        if (kind == STMT_CASE) stmt->first = syntax_parse_expr(parser, 3);
+        if ((!stmt->first && kind == STMT_CASE) || !syntax_expect(parser, ":")) {
+            syntax_stmt_free(stmt);
+            return null;
+        }
+        stmt->body = syntax_parse_stmt(parser);
+        if (!stmt->body) {
+            syntax_stmt_free(stmt);
+            return null;
+        }
+        return stmt;
+    }
+    if (parser->token.kind == TOKEN_IDENTIFIER) {
+        SyntaxParser probe = *parser;
+        syntax_parser_next(&probe);
+        if (syntax_token_equals(&probe, ":")) {
+            SyntaxStmt *stmt = syntax_stmt_new(parser, STMT_LABEL, start);
+            if (!stmt) return null;
+            syntax_parser_next(&probe);
+            *parser = probe;
+            stmt->body = syntax_parse_stmt(parser);
+            if (!stmt->body) {
+                syntax_stmt_free(stmt);
+                return null;
+            }
+            return stmt;
+        }
+    }
+    SyntaxStmt *stmt = syntax_stmt_new(parser, STMT_EXPRESSION, start);
+    if (!stmt) return null;
+    if (!syntax_token_equals(parser, ";")) stmt->first = syntax_parse_expr(parser, 1);
+    if (parser->error || !syntax_expect(parser, ";")) {
+        syntax_stmt_free(stmt);
+        return null;
+    }
+    return stmt;
+}
+
+SyntaxStmt *syntax_parse_statement(SyntaxParser *parser) {
+    if (parser->error) return null;
+    SyntaxStmt *stmt = syntax_parse_stmt(parser);
+    if (stmt && parser->token.kind != TOKEN_END) {
+        syntax_parser_error(parser, "unexpected token after statement");
+        syntax_stmt_free(stmt);
+        return null;
+    }
+    return stmt;
+}
+
+struct SyntaxExternal {
+    int kind;
+    SyntaxToken token;
+    SyntaxToken name;
+    SyntaxToken alias;
+    size_t end;
+    int exported;
+    SyntaxDecl *declaration;
+};
+
+#define EXTERNAL_NAMESPACE   1
+#define EXTERNAL_IMPORT      2
+#define EXTERNAL_CDEP        3
+#define EXTERNAL_USING       4
+#define EXTERNAL_DIRECTIVE   5
+#define EXTERNAL_DECLARATION 6
+
+void syntax_external_free(SyntaxExternal *external) {
+    if (!external) return;
+    syntax_decl_free(external->declaration);
+    z::free(external);
+}
+
+char *syntax_path_dup(const char *source, const SyntaxToken *path) {
+    char *result = (char *)z::malloc(path->length + 1);
+    if (!result) return null;
+    SyntaxLexer lexer;
+    syntax_lexer_init(&lexer, source);
+    lexer.offset = path->start;
+    size_t end = path->start + path->length;
+    size_t used = 0;
+    while (lexer.offset < end) {
+        SyntaxToken token;
+        syntax_lexer_next(&lexer, &token);
+        if (token.kind == TOKEN_END || token.kind == TOKEN_INVALID) {
+            z::free(result);
+            return null;
+        }
+        if (token.kind == TOKEN_WHITESPACE || token.kind == TOKEN_COMMENT) continue;
+        size_t offset = token.start;
+        size_t token_end = token.start + token.length;
+        while (offset < token_end) {
+            size_t next = syntax_skip_splices(source, offset);
+            if (next != offset) offset = next;
+            else result[used++] = source[offset++];
+        }
+    }
+    result[used] = '\0';
+    return result;
+}
+
+static int syntax_parse_path(SyntaxParser *parser, SyntaxToken *path, int allow_root) {
+    *path = parser->token;
+    if (allow_root && syntax_accept(parser, "::")) return 1;
+    if (parser->token.kind != TOKEN_IDENTIFIER) {
+        syntax_parser_error(parser, "expected qualified name");
+        return 0;
+    }
+    syntax_parser_next(parser);
+    while (syntax_accept(parser, "::")) {
+        if (parser->token.kind != TOKEN_IDENTIFIER) {
+            syntax_parser_error(parser, "expected name after ::");
+            return 0;
+        }
+        path->length = parser->token.start + parser->token.length - path->start;
+        syntax_parser_next(parser);
+    }
+    return 1;
+}
+
+SyntaxExternal *syntax_parse_external(SyntaxParser *parser) {
+    if (parser->error) return null;
+    if (parser->token.kind == TOKEN_END) return null;
+    SyntaxExternal *external = (SyntaxExternal *)z::calloc(1, sizeof(SyntaxExternal));
+    if (!external) {
+        syntax_parser_error(parser, "out of memory");
+        return null;
+    }
+    external->token = parser->token;
+    if (parser->token.directive_id &&
+        (syntax_token_equals(parser, "#") || syntax_token_equals(parser, "%:"))) {
+        external->kind = EXTERNAL_DIRECTIVE;
+        size_t directive_id = parser->token.directive_id;
+        syntax_parser_next(parser);
+        if (parser->token.directive_id == directive_id) external->name = parser->token;
+        while (!parser->error && parser->token.kind != TOKEN_END &&
+               parser->token.directive_id == directive_id) {
+            syntax_parser_next(parser);
+        }
+        external->end = parser->token.start;
+    } else if (syntax_accept(parser, "ns")) {
+        external->kind = EXTERNAL_NAMESPACE;
+        if (!syntax_parse_path(parser, &external->name, 1)) {
+            syntax_external_free(external);
+            return null;
+        }
+        char *name = syntax_path_dup(parser->lexer.source, &external->name);
+        if (!name) {
+            syntax_parser_error(parser, "could not copy namespace");
+            syntax_external_free(external);
+            return null;
+        }
+        if (string::cmp(name, "::") == 0) name[0] = '\0';
+        if (parser->namespace_name) z::free(parser->namespace_name);
+        parser->namespace_name = name;
+    } else if (syntax_accept(parser, "import")) {
+        external->kind = EXTERNAL_IMPORT;
+        if (!syntax_parse_path(parser, &external->name, 0) ||
+            (syntax_accept(parser, "as") && !syntax_parse_path(parser, &external->alias, 1))) {
+            syntax_external_free(external);
+            return null;
+        }
+    } else if (syntax_token_equals(parser, "cdep") || syntax_token_equals(parser, "export")) {
+        external->kind = EXTERNAL_CDEP;
+        external->exported = syntax_accept(parser, "export");
+        if (!syntax_expect(parser, "cdep") || parser->token.kind != TOKEN_STRING) {
+            syntax_parser_error(parser, "expected cdep header string");
+            syntax_external_free(external);
+            return null;
+        }
+        external->name = parser->token;
+        syntax_parser_next(parser);
+    } else if (syntax_accept(parser, "using")) {
+        external->kind = EXTERNAL_USING;
+        if (!syntax_expect(parser, "namespace") || !syntax_parse_path(parser, &external->name, 0)) {
+            syntax_external_free(external);
+            return null;
+        }
+    } else {
+        external->kind = EXTERNAL_DECLARATION;
+        external->declaration = syntax_parse_decl(parser, 0, 0);
+        if (!external->declaration) {
+            syntax_external_free(external);
+            return null;
+        }
+    }
+    if (external->kind != EXTERNAL_DIRECTIVE && external->kind != EXTERNAL_DECLARATION) {
+        external->end = parser->token.start + parser->token.length;
+        if (!syntax_expect(parser, ";")) {
+            syntax_external_free(external);
+            return null;
+        }
+    } else if (external->kind == EXTERNAL_DECLARATION) {
+        external->end = parser->token.start;
+    }
+    if (parser->error) {
+        syntax_external_free(external);
+        return null;
+    }
+    return external;
+}
+
+struct SyntaxModuleScanner {
+    SyntaxParser parser;
+    size_t depth;
+    int boundary;
+};
+
+void syntax_module_init(SyntaxModuleScanner *scanner, const char *source) {
+    syntax_parser_init(&scanner->parser, source);
+    scanner->depth = 0;
+    scanner->boundary = 1;
+}
+
+void syntax_module_drop(SyntaxModuleScanner *scanner) {
+    syntax_parser_drop(&scanner->parser);
+}
+
+// Characters syntax_skip_body must look at; it runs through the rest.
+static unsigned char syntax_skip_special[256];
+
+// With the parser on a `{`, skips raw characters to its matching `}` and makes
+// that the current token. Module scanning only needs the top level, and this
+// avoids lexing every function body. Returns 0, changing nothing, on anything
+// the lexer must see (backslashes, directives, unterminated literals).
+static int syntax_skip_body(SyntaxParser *parser) {
+    if (!syntax_skip_special[0]) {
+        const char *special = "\\\n \t\r\v\f#%/\"'`{}";
+        for (size_t k = 0; special[k]; k++) syntax_skip_special[(unsigned char)special[k]] = 1;
+        syntax_skip_special[0] = 1;
+    }
+    SyntaxLexer *lexer = &parser->lexer;
+    const char *s = lexer->source;
+    const unsigned char *u = (const unsigned char *)s;
+    size_t i = lexer->offset;
+    size_t line = lexer->line;
+    // Columns count characters from the line start: index of column 1.
+    long line_base = (long)i - (long)lexer->column + 1;
+    size_t depth = 1;
+    int bol = 0;
+    while (1) {
+        if (!syntax_skip_special[u[i]]) {
+            i++;
+            while (!syntax_skip_special[u[i]]) i++;
+            bol = 0;
+        }
+        char ch = s[i];
+        if (!ch || ch == '\\') return 0;
+        if (ch == '\n') {
+            line++;
+            i++;
+            line_base = (long)i;
+            bol = 1;
+            continue;
+        }
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\v' || ch == '\f') {
+            i++;
+            continue;
+        }
+        if (bol && (ch == '#' || (ch == '%' && s[i + 1] == ':'))) return 0;
+        bol = 0;
+        if (ch == '/' && s[i + 1] == '/') {
+            while (s[i] && s[i] != '\n') {
+                if (s[i] == '\\') return 0;
+                i++;
+            }
+            continue;
+        }
+        if (ch == '/' && s[i + 1] == '*') {
+            i += 2;
+            while (s[i] && !(s[i] == '*' && s[i + 1] == '/')) {
+                if (s[i] == '\\') return 0;
+                if (s[i] == '\n') {
+                    line++;
+                    line_base = (long)i + 1;
+                }
+                i++;
+            }
+            if (!s[i]) return 0;
+            i += 2;
+            continue;
+        }
+        if (ch == '"' || ch == '\'' || ch == '`') {
+            i++;
+            while (s[i] != ch) {
+                if (!s[i] || s[i] == '\n') return 0;
+                if (s[i] == '\\') {
+                    if (ch == '`' || s[i + 1] == '\n' || s[i + 1] == '\r' || !s[i + 1]) return 0;
+                    i++;
+                }
+                i++;
+            }
+            i++;
+            continue;
+        }
+        if (ch == '{') {
+            depth++;
+        } else if (ch == '}' && --depth == 0) {
+            size_t column = (size_t)((long)i - line_base + 1);
+            SyntaxToken *t = &parser->token;
+            t->kind = TOKEN_PUNCTUATOR;
+            t->start = i;
+            t->length = 1;
+            t->line = line;
+            t->column = column;
+            t->directive_id = 0;
+            lexer->offset = i + 1;
+            lexer->line = line;
+            lexer->column = column + 1;
+            lexer->beginning_of_line = 0;
+            lexer->directive = 0;
+            lexer->header_expected = 0;
+            return 1;
+        }
+        i++;
+    }
+    return 0;
+}
+
+SyntaxExternal *syntax_module_next(SyntaxModuleScanner *scanner) {
+    SyntaxParser *parser = &scanner->parser;
+    while (!parser->error && parser->token.kind != TOKEN_END) {
+        if (parser->token.directive_id) {
+            size_t directive_id = parser->token.directive_id;
+            do {
+                syntax_parser_next(parser);
+            } while (!parser->error && parser->token.kind != TOKEN_END &&
+                     parser->token.directive_id == directive_id);
+            continue;
+        }
+        if (!scanner->depth && scanner->boundary &&
+            (syntax_token_equals(parser, "ns") || syntax_token_equals(parser, "import") ||
+             syntax_token_equals(parser, "cdep") || syntax_token_equals(parser, "export") ||
+             syntax_token_equals(parser, "using"))) {
+            SyntaxExternal *external = syntax_parse_external(parser);
+            scanner->boundary = 1;
+            return external;
+        }
+        if (syntax_token_equals(parser, "{")) {
+            scanner->depth++;
+            scanner->boundary = 0;
+            if (syntax_skip_body(parser)) continue;
+        } else if (syntax_token_equals(parser, "}")) {
+            if (scanner->depth) scanner->depth--;
+            if (!scanner->depth) scanner->boundary = 1;
+        } else if (!scanner->depth && syntax_token_equals(parser, ";")) {
+            scanner->boundary = 1;
+        } else if (!scanner->depth) {
+            scanner->boundary = 0;
+        }
+        syntax_parser_next(parser);
+    }
+    return null;
+}
+

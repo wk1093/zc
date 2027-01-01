@@ -1,0 +1,3427 @@
+ns zc::front::parse;
+
+// Parser of the typed front end. Input is the prepared Z text produced by
+// translate's preparation pass (generics instantiated, exported macros
+// expanded, comments stripped, includes hoisted); output is a Unit of Decl /
+// Stmt / Expr / TypeName nodes. C's typedef ambiguity is resolved with a set
+// of known type spellings (FNameSet) that the driver fills with imported and
+// header types; the parser adds local typedefs and struct tags itself.
+
+cdep "stdio.h";
+cdep "stdarg.h";
+cdep "stdlib.h";
+cdep "string.h";
+cdep "errno.h";
+
+import z;
+import z::string;
+import zc::mangle as ::;
+import zc::syntax as ::;
+import zc::front::ast as ::;
+
+using namespace z;
+using namespace zc;
+
+// syntax.z token kinds (its macros are file-local)
+#define TOKEN_END         0
+#define TOKEN_WHITESPACE  1
+#define TOKEN_COMMENT     2
+#define TOKEN_IDENTIFIER  3
+#define TOKEN_NUMBER      4
+#define TOKEN_STRING      5
+#define TOKEN_CHARACTER   6
+#define TOKEN_PUNCTUATOR  7
+#define TOKEN_INVALID     8
+#define TOKEN_HEADER      9
+#define TOKEN_OTHER       10
+
+// ---- Name sets ----
+
+struct FNameSet {
+    FArena *a;
+    char **slots;
+    size_t cap;
+    size_t count;
+    FNameSet *gens;      // names of generic templates (`Box`, `geo::Box`, `max`), followed by `<args>`
+};
+
+static unsigned long long fn_hash(const char *s, size_t n) {
+    unsigned long long h = 1469598103934665603ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (unsigned char)s[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+FNameSet *nameset_new(FArena *a) {
+    FNameSet *s = (FNameSet *)fa_alloc(a, sizeof(FNameSet));
+    s->a = a;
+    s->cap = 256;
+    s->slots = (char **)fa_alloc(a, s->cap * sizeof(char *));
+    return s;
+}
+
+static size_t nameset_slot(FNameSet *s, const char *name, size_t n) {
+    size_t slot = (size_t)(fn_hash(name, n) & (s->cap - 1));
+    while (s->slots[slot]) {
+        if (c::strncmp(s->slots[slot], name, n) == 0 && s->slots[slot][n] == '\0') return slot;
+        slot = (slot + 1) & (s->cap - 1);
+    }
+    return slot;
+}
+
+int nameset_has_n(FNameSet *s, const char *name, size_t n) {
+    if (!s) return 0;
+    return s->slots[nameset_slot(s, name, n)] != null;
+}
+
+int nameset_has(FNameSet *s, const char *name) {
+    return nameset_has_n(s, name, c::strlen(name));
+}
+
+void nameset_add(FNameSet *s, const char *name) {
+    size_t n = c::strlen(name);
+    if (nameset_has_n(s, name, n)) return;
+    if ((s->count + 1) * 2 > s->cap) {
+        char **old = s->slots;
+        size_t oldcap = s->cap;
+        s->cap *= 2;
+        s->slots = (char **)fa_alloc(s->a, s->cap * sizeof(char *));
+        for (size_t i = 0; i < oldcap; i++) {
+            if (old[i]) s->slots[nameset_slot(s, old[i], c::strlen(old[i]))] = old[i];
+        }
+    }
+    s->slots[nameset_slot(s, name, n)] = fa_strn(s->a, name, n);
+    s->count++;
+}
+
+void nameset_add_natives(FNameSet *s) {
+    const char *names[] = {
+        "bool", "str", "size_t", "ssize_t", "ptrdiff_t", "wchar_t", "max_align_t", "off_t",
+        "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+        "intptr_t", "uintptr_t", "intmax_t", "uintmax_t",
+        "int_least8_t", "int_least16_t", "int_least32_t", "int_least64_t",
+        "uint_least8_t", "uint_least16_t", "uint_least32_t", "uint_least64_t",
+        "int_fast8_t", "int_fast16_t", "int_fast32_t", "int_fast64_t",
+        "uint_fast8_t", "uint_fast16_t", "uint_fast32_t", "uint_fast64_t"
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) nameset_add(s, names[i]);
+}
+
+// Adds `name` qualified by every suffix of `parts` (`X`, `c::X`, `b::c::X`, ...).
+void nameset_add_qualified(FNameSet *s, char **parts, size_t nparts, const char *name) {
+    nameset_add(s, name);
+    for (size_t k = nparts; k > 0; k--) {
+        mangle::StrBuf b; b.init();
+        for (size_t i = k - 1; i < nparts; i++) { b.push(parts[i]); b.push("::"); }
+        b.push(name);
+        nameset_add(s, b.as_str());
+        b.drop();
+    }
+}
+
+// ---- Tokens ----
+
+struct FTok {
+    int kind;
+    int start;
+    int len;
+    int line;
+    int col;
+    const char *file;
+};
+
+struct FParser {
+    FArena *a;
+    const char *src;
+    FTok *toks;
+    int ntok;
+    int pos;
+    char *error;
+    Loc err_loc;
+    FNameSet *types;     // spellings that name types
+    FNameSet *tags;      // struct tags usable without `struct`
+    char **shadow;       // ordinary identifiers hiding type names
+    int nshadow;
+    int capshadow;
+    char **mparams;      // macro parameters (parse_macro_body)
+    int *mparam_is_type;
+    int nmparams;
+    int in_c_macro;
+    Unit *unit;
+    int anon_count;
+    char **ns_parts;     // module namespace, for qualified spellings of own types
+    size_t n_ns_parts;
+    PList aliases;       // char *: `import path as alias` pairs (alias, path)
+    int assume_type;     // token index + 1 of an unknown name parsed as a type (0 = none)
+    FNameSet *locals;    // extra type names: parameters of the generic block being expanded
+    int expand;          // parse the body of the first top-level generic block (instantiation)
+    int in_iface;        // inside an `interface` body: `Self` is a type
+    int at_top;          // parsing a file-scope declaration (not inside a function or generic block)
+    PList pending;       // Decl *: generated by a data `enum class`, placed before the current declaration
+};
+
+static void p_oom() {
+    c::fprintf(c::stderr, "zc: out of memory\n");
+    c::abort();
+}
+
+static int is_space(char ch) {
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\v' || ch == '\f';
+}
+
+// Splits `src` into significant tokens. Line directives (`#line N "f"`,
+// `# N "f"`) remap the following lines; other directives are skipped.
+// `t.0.1` lexes as `t` followed by the number `.0.1`. Directly after a name,
+// `)` or `]`, such a number is split into `.` and index tokens (tuple
+// elements). Returns the number of `.` in token i when it splits, else 0.
+static int tuple_index_dots(FParser *p, const char *src, int i) {
+    FTok *t = &p->toks[i];
+    if (i == 0 || t->kind != TK_NUM || src[t->start] != '.') return 0;
+    FTok *prev = &p->toks[i - 1];
+    int after_value = prev->kind == TK_IDENT ||
+                      (prev->kind == TK_PUNCT && prev->len == 1 && (src[prev->start] == ')' || src[prev->start] == ']'));
+    if (!after_value || prev->start + prev->len != t->start) return 0;
+    int dots = 0;
+    for (int k = 0; k < t->len; k++) {
+        char ch = src[t->start + k];
+        if (ch == '.') {
+            if (k + 1 >= t->len || src[t->start + k + 1] < '0' || src[t->start + k + 1] > '9') return 0;
+            dots++;
+        } else if (ch < '0' || ch > '9') return 0;
+    }
+    return dots;
+}
+
+static void split_tuple_indices(FParser *p, const char *src, int *cap) {
+    int extra = 0;
+    for (int i = 1; i < p->ntok; i++) extra += 2 * tuple_index_dots(p, src, i);
+    if (!extra) return;
+    int ncap = p->ntok + extra + 2;
+    FTok *out = (FTok *)c::malloc((size_t)ncap * sizeof(FTok));
+    if (!out) p_oom();
+    int n = 0;
+    for (int i = 0; i < p->ntok; i++) {
+        FTok t = p->toks[i];
+        if (!tuple_index_dots(p, src, i)) {
+            out[n++] = t;
+            continue;
+        }
+        int k = 0;
+        while (k < t.len) {
+            FTok dot = t;
+            dot.kind = TK_PUNCT;
+            dot.start = t.start + k;
+            dot.col = t.col + k;
+            dot.len = 1;
+            out[n++] = dot;
+            k++;
+            int s0 = k;
+            while (k < t.len && src[t.start + k] != '.') k++;
+            FTok num = t;
+            num.start = t.start + s0;
+            num.col = t.col + s0;
+            num.len = k - s0;
+            out[n++] = num;
+        }
+    }
+    c::free(p->toks);
+    p->toks = out;
+    p->ntok = n;
+    *cap = ncap;
+}
+
+static int tokenize(FParser *p, const char *src, const char *file, int line_base) {
+    SyntaxLexer lx;
+    syntax_lexer_init(&lx, src);
+    int cap = 1024;
+    p->toks = (FTok *)c::malloc((size_t)cap * sizeof(FTok));
+    if (!p->toks) p_oom();
+    p->ntok = 0;
+    const char *cur_file = file;
+    long delta = (long)line_base - 1;   // logical = physical + delta
+    SyntaxToken t;
+    while (1) {
+        syntax_lexer_next(&lx, &t);
+        if (t.kind == TOKEN_END) break;
+        if (t.kind == TOKEN_WHITESPACE || t.kind == TOKEN_COMMENT) continue;
+        if (t.directive_id && src[t.start] == '#' ) {
+            // Collect the whole directive line.
+            size_t dline = t.line;
+            SyntaxToken parts[8];
+            int np = 0;
+            SyntaxLexer save = lx;
+            while (1) {
+                save = lx;
+                SyntaxToken u;
+                syntax_lexer_next(&lx, &u);
+                if (u.kind == TOKEN_END) break;
+                if (u.kind == TOKEN_WHITESPACE) {
+                    int nl = 0;
+                    for (size_t i = u.start; i < u.start + u.length; i++) {
+                        if (src[i] == '\n' && !(i > 0 && src[i - 1] == '\\')) nl = 1;
+                    }
+                    if (nl) break;
+                    continue;
+                }
+                if (u.kind == TOKEN_COMMENT) continue;
+                if (np < 8) parts[np++] = u;
+            }
+            lx = save;
+            int k = 0;
+            if (np > 0 && parts[0].kind == TOKEN_IDENTIFIER && parts[0].length == 4 &&
+                c::strncmp(src + parts[0].start, "line", 4) == 0) k = 1;
+            if (np > k && parts[k].kind == TOKEN_NUMBER) {
+                long n = c::strtol(src + parts[k].start, null, 10);
+                // the line after the directive is line n
+                delta = n - (long)(dline + 1);
+                if (np > k + 1 && parts[k + 1].kind == TOKEN_STRING) {
+                    cur_file = fa_strn(p->a, src + parts[k + 1].start + 1, parts[k + 1].length - 2);
+                } else if (k == 1 && np == 2) {
+                    cur_file = file;
+                }
+            }
+            continue;
+        }
+        if (p->ntok + 2 >= cap) {
+            cap *= 2;
+            FTok *grown = (FTok *)c::realloc(p->toks, (size_t)cap * sizeof(FTok));
+            if (!grown) p_oom();
+            p->toks = grown;
+        }
+        FTok *o = &p->toks[p->ntok++];
+        switch (t.kind) {
+        case TOKEN_IDENTIFIER: o->kind = TK_IDENT; break;
+        case TOKEN_NUMBER: o->kind = TK_NUM; break;
+        case TOKEN_STRING: o->kind = TK_STR; break;
+        case TOKEN_CHARACTER: o->kind = TK_CHAR; break;
+        case TOKEN_PUNCTUATOR: o->kind = TK_PUNCT; break;
+        default:
+            o->kind = TK_PUNCT;
+            break;
+        }
+        o->start = (int)t.start;
+        o->len = (int)t.length;
+        o->line = (int)((long)t.line + delta);
+        o->col = (int)t.column;
+        o->file = cur_file;
+        if (t.kind == TOKEN_INVALID || t.kind == TOKEN_OTHER) {
+            if (!p->error) {
+                p->error = fa_fmt(p->a, "stray `%.*s` in program", (int)t.length, src + t.start);
+                p->err_loc.file = cur_file;
+                p->err_loc.line = o->line;
+                p->err_loc.col = o->col;
+            }
+        }
+    }
+    split_tuple_indices(p, src, &cap);
+    FTok *e = &p->toks[p->ntok];
+    c::memset(e, 0, sizeof(FTok));
+    e->kind = TK_EOF;
+    e->start = (int)c::strlen(src);
+    e->file = cur_file;
+    if (p->ntok) {
+        e->line = p->toks[p->ntok - 1].line;
+        e->col = p->toks[p->ntok - 1].col + p->toks[p->ntok - 1].len;
+    } else {
+        e->line = line_base;
+        e->col = 1;
+    }
+    return 1;
+}
+
+static FTok *cur(FParser *p) {
+    return &p->toks[p->pos];
+}
+
+static FTok *peek_at(FParser *p, int k) {
+    int i = p->pos + k;
+    if (i >= p->ntok) i = p->ntok;
+    return &p->toks[i];
+}
+
+static Loc tok_loc(FTok *t) {
+    Loc l;
+    l.file = t->file;
+    l.line = t->line;
+    l.col = t->col;
+    return l;
+}
+
+static Loc here(FParser *p) {
+    return tok_loc(cur(p));
+}
+
+static int tok_is(FParser *p, FTok *t, const char *s) {
+    if (t->kind == TK_EOF || t->kind == TK_STR || t->kind == TK_CHAR || t->len <= 0) return 0;
+    const char *at = p->src + t->start;
+    if (at[0] != s[0]) return 0;
+    size_t n = (size_t)t->len;
+    for (size_t i = 1; i < n; i++) {
+        if (at[i] != s[i]) return 0;   // also stops at the end of `s`
+    }
+    return s[n] == 0;
+}
+
+static int is(FParser *p, const char *s) {
+    return tok_is(p, cur(p), s);
+}
+
+static int is_at(FParser *p, int k, const char *s) {
+    return tok_is(p, peek_at(p, k), s);
+}
+
+static char *tok_text(FParser *p, FTok *t) {
+    return fa_strn(p->a, p->src + t->start, (size_t)t->len);
+}
+
+static void advance(FParser *p) {
+    if (p->pos < p->ntok) p->pos++;
+}
+
+static void error_at(FParser *p, FTok *t, const char *fmt, ...) {
+    if (p->error) return;
+    char msg[512];
+    c::va_list ap;
+    c::va_start(ap, fmt);
+    c::vsnprintf(msg, sizeof(msg), fmt, ap);
+    c::va_end(ap);
+    p->error = fa_str(p->a, msg);
+    p->err_loc = tok_loc(t);
+    p->pos = p->ntok;   // stop parsing
+}
+
+static void error_at_loc(FParser *p, Loc loc, const char *msg) {
+    if (p->error) return;
+    p->error = fa_str(p->a, msg);
+    p->err_loc = loc;
+    p->pos = p->ntok;
+}
+
+static char *describe(FParser *p, FTok *t) {
+    if (t->kind == TK_EOF) return "end of file";
+    return fa_fmt(p->a, "`%.*s`", t->len, p->src + t->start);
+}
+
+static int accept(FParser *p, const char *s) {
+    if (is(p, s)) {
+        advance(p);
+        return 1;
+    }
+    return 0;
+}
+
+static void expect(FParser *p, const char *s) {
+    if (accept(p, s)) return;
+    error_at(p, cur(p), "expected `%s`, found %s", s, describe(p, cur(p)));
+}
+
+// `>` closing a template argument list; splits `>>` and `>=`.
+static void expect_close_angle(FParser *p) {
+    FTok *t = cur(p);
+    if (t->kind == TK_PUNCT && t->len >= 2 && p->src[t->start] == '>') {
+        t->start++;
+        t->len--;
+        t->col++;
+        return;
+    }
+    expect(p, ">");
+}
+
+static int is_ident(FParser *p) {
+    return cur(p)->kind == TK_IDENT;
+}
+
+// ---- Keywords and type-name oracle ----
+
+static const char *kw_list[] = {
+    "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum",
+    "extern", "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return",
+    "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void",
+    "volatile", "while", "_Bool", "_Complex", "_Noreturn", "_Thread_local", "_Alignas", "_Alignof",
+    "_Static_assert", "_Atomic", "__inline", "__inline__", "__restrict", "__restrict__", "__thread",
+    "__attribute__", "__attribute", "__extension__", "__asm__", "__asm", "__volatile__", "__const",
+    "__signed__", "__typeof__", "typeof", "__int128", "__alignof__", "alignof", "static_assert",
+    "__builtin_va_list", "__builtin_va_arg", "__builtin_offsetof", "_Float128", "__float128",
+    null
+};
+
+// kw_list by a hash of the text; 0 is an empty slot, otherwise index + 1.
+static unsigned char kw_table[256];
+
+static unsigned int kw_hash(const char *s, size_t n) {
+    return ((unsigned int)(unsigned char)s[0] * 31u + (unsigned int)(unsigned char)s[n - 1] * 7u + (unsigned int)n * 131u) & 255u;
+}
+
+static int is_keyword_text(const char *s, size_t n) {
+    if (!n || n > 20) return 0;
+    if (!kw_table[kw_hash("auto", 4)]) {
+        for (int i = 0; kw_list[i]; i++) {
+            unsigned int h = kw_hash(kw_list[i], c::strlen(kw_list[i]));
+            while (kw_table[h]) h = (h + 1) & 255u;
+            kw_table[h] = (unsigned char)(i + 1);
+        }
+    }
+    for (unsigned int h = kw_hash(s, n); kw_table[h]; h = (h + 1) & 255u) {
+        const char *k = kw_list[kw_table[h] - 1];
+        size_t i = 0;
+        while (i < n && k[i] == s[i]) i++;
+        if (i == n && k[n] == 0) return 1;
+    }
+    return 0;
+}
+
+static int tok_is_builtin_type_kw(FParser *p, FTok *t) {
+    static const char *names[] = {
+        "void", "char", "short", "int", "long", "float", "double", "signed", "unsigned", "_Bool",
+        "bool", "_Complex", "__int128", "__signed__", "__builtin_va_list", "_Float128", "__float128", null
+    };
+    if (t->kind != TK_IDENT) return 0;
+    for (int i = 0; names[i]; i++) {
+        if (tok_is(p, t, names[i])) return 1;
+    }
+    return 0;
+}
+
+static int tok_is_qual_kw(FParser *p, FTok *t) {
+    static const char *names[] = {
+        "const", "volatile", "restrict", "__restrict", "__restrict__", "__const", "__volatile__",
+        "_Atomic", null
+    };
+    if (t->kind != TK_IDENT) return 0;
+    for (int i = 0; names[i]; i++) {
+        if (tok_is(p, t, names[i])) return 1;
+    }
+    return 0;
+}
+
+static int tok_is_storage_kw(FParser *p, FTok *t) {
+    static const char *names[] = {
+        "static", "extern", "typedef", "inline", "__inline", "__inline__", "_Noreturn", "_Thread_local",
+        "__thread", "register", "auto", "__extension__", "_Alignas", null
+    };
+    if (t->kind != TK_IDENT) return 0;
+    for (int i = 0; names[i]; i++) {
+        if (tok_is(p, t, names[i])) return 1;
+    }
+    return 0;
+}
+
+// Length (in tokens) of a qualified name starting at offset k: a, a::b, ::a.
+static int path_len_at(FParser *p, int k) {
+    int n = 0;
+    if (is_at(p, k, "::") && peek_at(p, k + 1)->kind == TK_IDENT) n = 1;
+    if (peek_at(p, k + n)->kind != TK_IDENT) return 0;
+    n++;
+    while (is_at(p, k + n, "::") && peek_at(p, k + n + 1)->kind == TK_IDENT) n += 2;
+    return n;
+}
+
+static char *path_text_at(FParser *p, int k, int n) {
+    FTok *first = peek_at(p, k);
+    FTok *last = peek_at(p, k + n - 1);
+    // Tokens of a path may be separated by whitespace; rebuild without it.
+    StrBuf b; b.init();
+    for (int i = 0; i < n; i++) {
+        FTok *t = peek_at(p, k + i);
+        for (int j = 0; j < t->len; j++) b.push_char(p->src[t->start + j]);
+    }
+    char *out = fa_str(p->a, b.as_str());
+    b.drop();
+    return out;
+}
+
+static int mparam_index(FParser *p, const char *name);
+
+static int is_shadowed(FParser *p, const char *name) {
+    for (int i = p->nshadow - 1; i >= 0; i--) {
+        if (c::strcmp(p->shadow[i], name) == 0) return 1;
+    }
+    return 0;
+}
+
+static void push_shadow(FParser *p, char *name) {
+    if (p->nshadow == p->capshadow) {
+        int cap = p->capshadow ? p->capshadow * 2 : 16;
+        char **items = (char **)fa_alloc(p->a, (size_t)cap * sizeof(char *));
+        if (p->nshadow) c::memcpy(items, p->shadow, (size_t)p->nshadow * sizeof(char *));
+        p->shadow = items;
+        p->capshadow = cap;
+    }
+    p->shadow[p->nshadow++] = name;
+}
+
+static int mparam_index(FParser *p, const char *name) {
+    for (int i = 0; i < p->nmparams; i++) {
+        if (c::strcmp(p->mparams[i], name) == 0) return i;
+    }
+    return -1;
+}
+
+int parser_name_is_type(FParser *p, const char *name) {
+    int mi = mparam_index(p, name);
+    if (mi >= 0) return p->mparam_is_type[mi];
+    if (is_shadowed(p, name)) return 0;
+    if (p->locals && nameset_has(p->locals, name)) return 1;
+    if (p->in_iface && c::strcmp(name, "Self") == 0) return 1;
+    if (nameset_has(p->types, name)) return 1;
+    if (nameset_has(p->tags, name)) return 1;
+    // `alias::Name` for `import path as alias;`
+    for (int i = 0; i + 1 < p->aliases.n; i += 2) {
+        const char *al = (const char *)p->aliases.v[i];
+        size_t n = c::strlen(al);
+        if (c::strncmp(name, al, n) == 0 && name[n] == ':' && name[n + 1] == ':') {
+            char *full = fa_fmt(p->a, "%s%s", (const char *)p->aliases.v[i + 1], name + n);
+            if (nameset_has(p->types, full)) return 1;
+        }
+    }
+    return 0;
+}
+
+// Whether `name` names a generic template (so `<` after it opens type arguments).
+static int parser_name_is_generic(FParser *p, const char *name) {
+    FNameSet *g = p->types ? p->types->gens : null;
+    if (!g || is_shadowed(p, name)) return 0;
+    if (nameset_has(g, name)) return 1;
+    for (int i = 0; i + 1 < p->aliases.n; i += 2) {
+        const char *al = (const char *)p->aliases.v[i];
+        size_t n = c::strlen(al);
+        if (c::strncmp(name, al, n) == 0 && name[n] == ':' && name[n + 1] == ':') {
+            char *full = fa_fmt(p->a, "%s%s", (const char *)p->aliases.v[i + 1], name + n);
+            if (nameset_has(g, full)) return 1;
+        }
+    }
+    return 0;
+}
+
+static int path_is_type_at(FParser *p, int k) {
+    int n = path_len_at(p, k);
+    if (!n) return 0;
+    FTok *t = peek_at(p, k);
+    if (n == 1 && is_keyword_text(p->src + t->start, (size_t)t->len)) return 0;
+    if (n == 1 && p->assume_type == p->pos + k + 1) return 1;
+    return parser_name_is_type(p, path_text_at(p, k, n));
+}
+
+static int starts_type_at(FParser *p, int k);
+
+// Whether `(` at offset k opens a tuple type `(T, U, ...)`: a type followed
+// by a comma at the top level of the parentheses.
+static int tuple_type_at(FParser *p, int k) {
+    if (!is_at(p, k, "(") || !starts_type_at(p, k + 1)) return 0;
+    int depth = 0;
+    for (int i = k;; i++) {
+        FTok *t = peek_at(p, i);
+        if (t->kind == TK_EOF) return 0;
+        if (t->kind != TK_PUNCT || t->len != 1) continue;
+        char ch = p->src[t->start];
+        if (ch == '(' || ch == '[' || ch == '{') depth++;
+        else if (ch == ')' || ch == ']' || ch == '}') {
+            if (--depth == 0) return 0;
+        } else if (ch == ',' && depth == 1) return 1;
+        else if (ch == ';') return 0;
+    }
+    return 0;
+}
+
+// Whether the tokens at offset k begin a type name (declaration specifiers).
+// Whether the path at k is `Name<Args>::member`: a function of a generic
+// struct (an expression), not a type.
+static int generic_member_at(FParser *p, int k) {
+    int n = path_len_at(p, k);
+    if (!n || !is_at(p, k + n, "<")) return 0;
+    int depth = 0;
+    for (int i = k + n; i < k + n + 256; i++) {
+        FTok *t = peek_at(p, i);
+        if (t->kind == TK_EOF) return 0;
+        if (tok_is(p, t, "<")) depth++;
+        else if (tok_is(p, t, ">")) depth--;
+        else if (tok_is(p, t, ">>")) depth -= 2;
+        else if (tok_is(p, t, ";") || tok_is(p, t, "{") || tok_is(p, t, "}")) return 0;
+        if (depth <= 0) return depth == 0 && is_at(p, i + 1, "::") && peek_at(p, i + 2)->kind == TK_IDENT;
+    }
+    return 0;
+}
+
+// The offset of the bracket closing the one at offset k, or -1.
+static int close_at(FParser *p, int k) {
+    int depth = 0;
+    for (int i = k;; i++) {
+        FTok *t = peek_at(p, i);
+        if (t->kind == TK_EOF) return -1;
+        if (t->kind != TK_PUNCT || t->len != 1) continue;
+        char ch = p->src[t->start];
+        if (ch == '(' || ch == '[' || ch == '{') depth++;
+        else if ((ch == ')' || ch == ']' || ch == '}') && --depth == 0) return i;
+    }
+    return -1;
+}
+
+static int fn_word_at(FParser *p, int k) {
+    FTok *t = peek_at(p, k);
+    return t->kind == TK_IDENT && tok_is(p, t, "fn") && !is_shadowed(p, "fn") && mparam_index(p, "fn") < 0;
+}
+
+// The offset of the token holding the `>` that closes the `<` at offset k
+// (a `>>` may close it together with an enclosing list), or -1.
+static int angle_close_at(FParser *p, int k) {
+    int angle = 0, paren = 0;
+    for (int i = k;; i++) {
+        FTok *t = peek_at(p, i);
+        if (t->kind == TK_EOF || tok_is(p, t, ";") || tok_is(p, t, "{") || tok_is(p, t, "}")) return -1;
+        if (tok_is(p, t, "(") || tok_is(p, t, "[")) paren++;
+        else if (tok_is(p, t, ")") || tok_is(p, t, "]")) {
+            if (--paren < 0) return -1;
+        } else if (tok_is(p, t, "<")) angle++;
+        else if (tok_is(p, t, ">")) {
+            if (--angle == 0) return i;
+        } else if (tok_is(p, t, ">>")) {
+            angle -= 2;
+            if (angle <= 0) return angle == 0 ? -1 : i;
+        }
+    }
+    return -1;
+}
+
+// Whether a closure literal `fn<R>[caps](params) { ... }` starts at offset k;
+// `<R>` and `[caps]` are optional.
+static int closure_at(FParser *p, int k) {
+    if (!fn_word_at(p, k)) return 0;
+    int i = k + 1;
+    if (is_at(p, i, "<")) {
+        i = angle_close_at(p, i);
+        if (i < 0 || !is_at(p, i, ">")) return 0;
+        i++;
+    }
+    if (is_at(p, i, "[")) {
+        i = close_at(p, i);
+        if (i < 0) return 0;
+        i++;
+    }
+    if (!is_at(p, i, "(")) return 0;
+    int e = close_at(p, i);
+    if (e < 0) return 0;
+    if (is_at(p, e + 1, "{")) return 1;
+    if (!is_at(p, e + 1, "->")) return 0;
+    // `fn(...) -> R {` is the old spelling; parse_closure reports it.
+    for (int j = e + 2;; j++) {
+        FTok *t = peek_at(p, j);
+        if (tok_is(p, t, "{")) return 1;
+        if (t->kind == TK_EOF || tok_is(p, t, ";") || tok_is(p, t, ",") || tok_is(p, t, ")") || tok_is(p, t, "=")) return 0;
+    }
+    return 0;
+}
+
+// Whether a function value type `fn<R(A, ...)>` starts at offset k.
+static int fn_type_at(FParser *p, int k) {
+    if (fn_word_at(p, k) && is_at(p, k + 1, "(")) {
+        // The old spelling `fn(A) -> R x` / `fn(A) x`; parse_fn_type reports it.
+        int e = close_at(p, k + 1);
+        if (e < 0 || closure_at(p, k)) return 0;
+        return is_at(p, e + 1, "->") || peek_at(p, e + 1)->kind == TK_IDENT;
+    }
+    if (!fn_word_at(p, k) || !is_at(p, k + 1, "<")) return 0;
+    int e = angle_close_at(p, k + 1);
+    if (e < 0 || !is_at(p, e - 1, ")")) return 0;
+    return !closure_at(p, k);
+}
+
+static int starts_type_at(FParser *p, int k) {
+    FTok *t = peek_at(p, k);
+    if (fn_type_at(p, k)) return 1;
+    if (tok_is(p, t, "(")) return tuple_type_at(p, k);
+    if (t->kind != TK_IDENT && !tok_is(p, t, "::")) return 0;
+    if (tok_is_builtin_type_kw(p, t) || tok_is_qual_kw(p, t)) return 1;
+    if (tok_is(p, t, "struct") || tok_is(p, t, "union") || tok_is(p, t, "enum")) return 1;
+    if (tok_is(p, t, "typeof") || tok_is(p, t, "__typeof__") || tok_is(p, t, "__typeof")) return 1;
+    if ((tok_is(p, t, "result") || tok_is(p, t, "option")) && is_at(p, k + 1, "<")) return 1;
+    return path_is_type_at(p, k) && !generic_member_at(p, k);
+}
+
+// `implicit` is a declaration modifier only when a type (or another
+// specifier) follows it, so it stays usable as an identifier.
+static int implicit_at(FParser *p, int k) {
+    FTok *t = peek_at(p, k);
+    if (t->kind != TK_IDENT || !tok_is(p, t, "implicit")) return 0;
+    return tok_is_storage_kw(p, peek_at(p, k + 1)) || starts_type_at(p, k + 1);
+}
+
+static int starts_decl(FParser *p) {
+    if (tok_is_storage_kw(p, cur(p))) return 1;
+    if (implicit_at(p, 0)) return 1;
+    if (is(p, "__attribute__") || is(p, "__attribute")) return 1;
+    if (is(p, "_Static_assert") || is(p, "static_assert")) return 1;
+    return starts_type_at(p, 0);
+}
+
+// ---- Forward declarations ----
+
+static Expr *parse_expr(FParser *p);
+static Expr *parse_assign(FParser *p);
+static Expr *parse_cond(FParser *p);
+static Expr *parse_cast(FParser *p);
+static Expr *parse_unary(FParser *p);
+static Expr *parse_initializer(FParser *p);
+static Stmt *parse_stmt(FParser *p);
+static Stmt *parse_block(FParser *p);
+static TypeName *parse_specifiers(FParser *p, int *storage, Decl *attrs);
+static TypeName *parse_declarator(FParser *p, TypeName *base, char **name, Loc *nloc, Decl *attrs);
+static TypeName *parse_suffixes_in(FParser *p, TypeName *base, int params);
+static TypeName *parse_type_name(FParser *p);
+
+// `<T, U>` after the name of a generic template; `path` is the template.
+static TypeName *parse_generic_args(FParser *p, char *path, Loc loc) {
+    TypeName *g = tn_new(p->a, TN_GENERIC, loc);
+    g->name = path;
+    advance(p);
+    while (!p->error) {
+        Decl *pd = dc_new(p->a, D_PARAM, here(p));
+        if (!starts_type_at(p, 0)) {
+            error_at(p, cur(p), "expected a type argument for `%s`, found %s", path, describe(p, cur(p)));
+            return g;
+        }
+        pd->tn = parse_type_name(p);
+        pl_push(p->a, &g->params, pd);
+        if (!accept(p, ",")) break;
+    }
+    expect_close_angle(p);
+    return g;
+}
+
+// ---- Attributes ----
+
+static void skip_balanced(FParser *p) {
+    // at an opening bracket
+    int depth = 0;
+    do {
+        if (is(p, "(") || is(p, "[") || is(p, "{")) depth++;
+        else if (is(p, ")") || is(p, "]") || is(p, "}")) depth--;
+        if (cur(p)->kind == TK_EOF) {
+            error_at(p, cur(p), "unbalanced brackets");
+            return;
+        }
+        advance(p);
+    } while (depth > 0);
+}
+
+static void parse_attribute_list(FParser *p, Decl *attrs) {
+    // __attribute__ (( a, b(x), ... ))
+    advance(p);
+    expect(p, "(");
+    expect(p, "(");
+    while (!p->error && !is(p, ")")) {
+        if (is_ident(p)) {
+            FTok *name = cur(p);
+            advance(p);
+            char *n = tok_text(p, name);
+            int has_args = is(p, "(");
+            if (attrs) {
+                if (!c::strcmp(n, "packed") || !c::strcmp(n, "__packed__")) attrs->attr_packed = 1;
+                else if (!c::strcmp(n, "unused") || !c::strcmp(n, "__unused__")) attrs->attr_unused = 1;
+                else if (!c::strcmp(n, "weak") || !c::strcmp(n, "__weak__")) attrs->attr_weak = 1;
+                else if (!c::strcmp(n, "noreturn") || !c::strcmp(n, "__noreturn__")) attrs->attr_noreturn = 1;
+                else if ((!c::strcmp(n, "aligned") || !c::strcmp(n, "__aligned__"))) {
+                    if (has_args && peek_at(p, 1)->kind == TK_NUM && is_at(p, 2, ")")) {
+                        attrs->attr_aligned = c::strtoll(p->src + peek_at(p, 1)->start, null, 0);
+                    } else if (!has_args) {
+                        attrs->attr_aligned = 16;
+                    }
+                }
+            }
+            if (has_args) skip_balanced(p);
+        } else {
+            advance(p);
+        }
+        if (!accept(p, ",")) break;
+    }
+    expect(p, ")");
+    expect(p, ")");
+}
+
+static void skip_attributes(FParser *p, Decl *attrs) {
+    while (!p->error) {
+        if (is(p, "__attribute__") || is(p, "__attribute")) {
+            parse_attribute_list(p, attrs);
+        } else if (is(p, "__asm__") || is(p, "__asm") || is(p, "asm")) {
+            advance(p);
+            if (accept(p, "(")) {
+                if (cur(p)->kind == TK_STR && attrs) {
+                    FTok *s = cur(p);
+                    attrs->asm_label = fa_strn(p->a, p->src + s->start + 1, (size_t)s->len - 2);
+                }
+                while (!p->error && !is(p, ")")) advance(p);
+                expect(p, ")");
+            }
+        } else if (is(p, "__extension__")) {
+            advance(p);
+        } else {
+            break;
+        }
+    }
+}
+
+// ---- Literals ----
+
+static int hexval(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+// Decodes one (possibly escaped) character at s[*i]; returns its code.
+static unsigned long decode_char(const char *s, int *i, int end, int *utf8) {
+    *utf8 = 0;
+    unsigned char ch = (unsigned char)s[*i];
+    if (ch != '\\') {
+        (*i)++;
+        return ch;
+    }
+    (*i)++;
+    if (*i >= end) return '\\';
+    char e = s[*i];
+    (*i)++;
+    switch (e) {
+    case 'n': return '\n';
+    case 't': return '\t';
+    case 'r': return '\r';
+    case 'a': return 7;
+    case 'b': return 8;
+    case 'f': return 12;
+    case 'v': return 11;
+    case 'e': return 27;
+    case '\\': return '\\';
+    case '\'': return '\'';
+    case '"': return '"';
+    case '?': return '?';
+    case 'x': {
+        unsigned long v = 0;
+        while (*i < end && hexval(s[*i]) >= 0) {
+            v = v * 16 + (unsigned long)hexval(s[*i]);
+            (*i)++;
+        }
+        return v;
+    }
+    case 'u':
+    case 'U': {
+        int digits = e == 'u' ? 4 : 8;
+        unsigned long v = 0;
+        for (int k = 0; k < digits && *i < end && hexval(s[*i]) >= 0; k++) {
+            v = v * 16 + (unsigned long)hexval(s[*i]);
+            (*i)++;
+        }
+        *utf8 = 1;
+        return v;
+    }
+    }
+    if (e >= '0' && e <= '7') {
+        unsigned long v = (unsigned long)(e - '0');
+        for (int k = 0; k < 2 && *i < end && s[*i] >= '0' && s[*i] <= '7'; k++) {
+            v = v * 8 + (unsigned long)(s[*i] - '0');
+            (*i)++;
+        }
+        return v;
+    }
+    return (unsigned char)e;
+}
+
+static void push_utf8(StrBuf *b, unsigned long cp) {
+    if (cp < 0x80) {
+        b.push_char((char)cp);
+    } else if (cp < 0x800) {
+        b.push_char((char)(0xC0 | (cp >> 6)));
+        b.push_char((char)(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        b.push_char((char)(0xE0 | (cp >> 12)));
+        b.push_char((char)(0x80 | ((cp >> 6) & 0x3F)));
+        b.push_char((char)(0x80 | (cp & 0x3F)));
+    } else {
+        b.push_char((char)(0xF0 | (cp >> 18)));
+        b.push_char((char)(0x80 | ((cp >> 12) & 0x3F)));
+        b.push_char((char)(0x80 | ((cp >> 6) & 0x3F)));
+        b.push_char((char)(0x80 | (cp & 0x3F)));
+    }
+}
+
+static int literal_width(const char *s, int *prefix) {
+    if (s[0] == 'L') { *prefix = 1; return 4; }
+    if (s[0] == 'u' && s[1] == '8') { *prefix = 2; return 1; }
+    if (s[0] == 'u') { *prefix = 1; return 2; }
+    if (s[0] == 'U') { *prefix = 1; return 4; }
+    *prefix = 0;
+    return 1;
+}
+
+// Decodes a string literal token into code units appended to `units`.
+static void decode_string(FParser *p, FTok *t, StrBuf *bytes, int width, long long *count) {
+    const char *s = p->src + t->start;
+    int prefix;
+    literal_width(s, &prefix);
+    int i = prefix + 1;
+    int end = t->len - 1;
+    while (i < end) {
+        int utf8;
+        int was_escape = s[i] == '\\';
+        unsigned long v = decode_char(s, &i, end, &utf8);
+        if (width == 1) {
+            if (utf8) {
+                StrBuf tmp; tmp.init();
+                push_utf8(&tmp, v);
+                for (size_t k = 0; k < tmp.len; k++) {
+                    bytes.push_char(tmp.as_str()[k]);
+                    (*count)++;
+                }
+                tmp.drop();
+            } else {
+                bytes.push_char((char)v);
+                (*count)++;
+            }
+        } else {
+            // Decode UTF-8 sequences of the source into code points.
+            if (!was_escape && v >= 0x80) {
+                int extra = v >= 0xF0 ? 3 : v >= 0xE0 ? 2 : v >= 0xC0 ? 1 : 0;
+                v &= extra == 3 ? 0x07 : extra == 2 ? 0x0F : extra == 1 ? 0x1F : 0x7F;
+                for (int k = 0; k < extra && i < end; k++) {
+                    v = (v << 6) | ((unsigned char)s[i] & 0x3F);
+                    i++;
+                }
+            }
+            if (width == 2 && v >= 0x10000) {
+                unsigned long u = v - 0x10000;
+                unsigned long hi = 0xD800 + (u >> 10), lo = 0xDC00 + (u & 0x3FF);
+                bytes.push_char((char)(hi & 0xFF)); bytes.push_char((char)(hi >> 8));
+                bytes.push_char((char)(lo & 0xFF)); bytes.push_char((char)(lo >> 8));
+                *count += 2;
+                continue;
+            }
+            for (int k = 0; k < width; k++) bytes.push_char((char)((v >> (8 * k)) & 0xFF));
+            (*count)++;
+        }
+    }
+}
+
+static Expr *parse_string(FParser *p) {
+    Loc loc = here(p);
+    int width = 1;
+    // width is decided by the first prefixed piece
+    for (int k = 0; peek_at(p, k)->kind == TK_STR; k++) {
+        int prefix;
+        int w = literal_width(p->src + peek_at(p, k)->start, &prefix);
+        if (prefix && !(p->src[peek_at(p, k)->start] == 'u' && p->src[peek_at(p, k)->start + 1] == '8')) {
+            width = w;
+            break;
+        }
+    }
+    for (int k = 0; peek_at(p, k)->kind == TK_STR; k++) {
+        if (p->src[peek_at(p, k)->start] == '`') {
+            error_at(p, peek_at(p, k), "backtick-quoted raw strings are only allowed as struct field tags");
+            return ex_new(p->a, E_STRING, loc);
+        }
+    }
+    StrBuf bytes; bytes.init();
+    long long count = 0;
+    while (cur(p)->kind == TK_STR) {
+        decode_string(p, cur(p), &bytes, width, &count);
+        advance(p);
+    }
+    Expr *e = ex_new(p->a, E_STRING, loc);
+    e->str = (char *)fa_alloc(p->a, bytes.len + 8);
+    if (bytes.len) c::memcpy(e->str, bytes.as_str(), bytes.len);
+    e->slen = count;
+    e->char_width = width;
+    bytes.drop();
+    return e;
+}
+
+static Expr *parse_char(FParser *p) {
+    FTok *t = cur(p);
+    Expr *e = ex_new(p->a, E_INT, tok_loc(t));
+    const char *s = p->src + t->start;
+    int prefix;
+    int width = literal_width(s, &prefix);
+    int i = prefix + 1;
+    int end = t->len - 1;
+    long long v = 0;
+    int n = 0;
+    while (i < end) {
+        int utf8;
+        int was_escape = s[i] == '\\';
+        unsigned long ch = decode_char(s, &i, end, &utf8);
+        if (width > 1 && !was_escape && ch >= 0x80) {
+            int extra = ch >= 0xF0 ? 3 : ch >= 0xE0 ? 2 : ch >= 0xC0 ? 1 : 0;
+            ch &= extra == 3 ? 0x07 : extra == 2 ? 0x0F : extra == 1 ? 0x1F : 0x7F;
+            for (int k = 0; k < extra && i < end; k++) {
+                ch = (ch << 6) | ((unsigned char)s[i] & 0x3F);
+                i++;
+            }
+        }
+        if (width == 1) v = (v << 8) | (long long)(ch & 0xFF);
+        else v = (long long)ch;
+        n++;
+    }
+    e->ival = v;
+    e->char_width = width;
+    e->op = n == 1 ? 1 : 0;      // single-character literal
+    e->lit_longs = -1;            // marks a character literal
+    advance(p);
+    return e;
+}
+
+static Expr *parse_number(FParser *p) {
+    FTok *t = cur(p);
+    Expr *e = ex_new(p->a, E_INT, tok_loc(t));
+    char *text = tok_text(p, t);
+    // strip digit separators
+    int is_hex = text[0] == '0' && (text[1] == 'x' || text[1] == 'X');
+    int is_bin = text[0] == '0' && (text[1] == 'b' || text[1] == 'B');
+    int is_float = 0;
+    for (char *q = text; *q; q++) {
+        if (*q == '.') is_float = 1;
+        if (!is_hex && (*q == 'e' || *q == 'E')) is_float = 1;
+        if (is_hex && (*q == 'p' || *q == 'P')) is_float = 1;
+    }
+    if (is_float) {
+        e->kind = E_FLOAT;
+        char *endp = null;
+        e->fval = c::strtod(text, &endp);
+        int fsuf = 0;
+        for (char *q = endp; q && *q; q++) {
+            if (*q == 'f' || *q == 'F') fsuf = 1;
+            else if (*q == 'l' || *q == 'L') fsuf = 2;
+        }
+        e->lit_float = fsuf;
+        advance(p);
+        return e;
+    }
+    unsigned long long v = 0;
+    char *q = text;
+    int radix = 10;
+    if (is_hex) { radix = 16; q += 2; }
+    else if (is_bin) { radix = 2; q += 2; }
+    else if (text[0] == '0' && text[1]) { radix = 8; q += 1; }
+    int overflow = 0;
+    while (*q) {
+        int d = hexval(*q);
+        if (*q == '\'') { q++; continue; }
+        if (d < 0 || d >= radix) break;
+        unsigned long long nv = v * (unsigned long long)radix + (unsigned long long)d;
+        if (nv / (unsigned long long)radix != v && radix != 0) overflow = 1;
+        v = nv;
+        q++;
+    }
+    int uns = 0, longs = 0;
+    for (; *q; q++) {
+        if (*q == 'u' || *q == 'U') uns = 1;
+        else if (*q == 'l' || *q == 'L') longs++;
+        else {
+            error_at(p, t, "invalid suffix `%s` on integer constant", q);
+            return e;
+        }
+    }
+    if (overflow) error_at(p, t, "integer constant is too large");
+    e->ival = (long long)v;
+    e->lit_unsigned = uns;
+    e->lit_longs = longs;
+    e->op = radix;
+    advance(p);
+    return e;
+}
+
+// ---- Expressions ----
+
+static char *parse_path(FParser *p) {
+    int n = path_len_at(p, 0);
+    if (!n) {
+        error_at(p, cur(p), "expected identifier, found %s", describe(p, cur(p)));
+        return fa_str(p->a, "?");
+    }
+    char *s = path_text_at(p, 0, n);
+    p->pos += n;
+    return s;
+}
+
+static Expr *parse_call_args(FParser *p, Expr *call) {
+    expect(p, "(");
+    while (!p->error && !is(p, ")")) {
+        Expr *arg;
+        int first = p->pos;
+        // A type as an argument (macros such as va_arg take one).
+        if (starts_type_at(p, 0) && !is(p, "(")) {
+            int save = p->pos;
+            TypeName *tn = parse_type_name(p);
+            if (!p->error && (is(p, ",") || is(p, ")"))) {
+                arg = ex_new(p->a, E_TYPE, tn->loc);
+                arg->tn = tn;
+            } else {
+                if (p->error) return call;
+                p->pos = save;
+                arg = parse_assign(p);
+            }
+        } else if (is(p, "{")) {
+            arg = parse_initializer(p);
+        } else {
+            arg = parse_assign(p);
+        }
+        if (arg && !p->error && p->pos > first) {
+            FTok *ft = &p->toks[first];
+            FTok *lt = &p->toks[p->pos - 1];
+            if (ft->file == lt->file) {
+                arg->stext = p->src + ft->start;
+                arg->stext_len = lt->start + lt->len - ft->start;
+            }
+        }
+        pl_push(p->a, &call->args, arg);
+        if (!accept(p, ",")) break;
+    }
+    expect(p, ")");
+    return call;
+}
+
+// Designator chain of __builtin_offsetof: a.b[3].c
+static Expr *parse_offsetof(FParser *p, Loc loc) {
+    expect(p, "(");
+    Expr *e = ex_new(p->a, E_BUILTIN, loc);
+    e->op = BI_OFFSETOF;
+    e->tn = parse_type_name(p);
+    expect(p, ",");
+    Desig *head = null;
+    Desig *tail = null;
+    int first = 1;
+    while (!p->error) {
+        Desig *d = (Desig *)fa_alloc(p->a, sizeof(Desig));
+        d->loc = here(p);
+        if (first || accept(p, ".")) {
+            if (!is_ident(p)) {
+                error_at(p, cur(p), "expected member name, found %s", describe(p, cur(p)));
+                break;
+            }
+            d->field = tok_text(p, cur(p));
+            advance(p);
+        } else if (accept(p, "[")) {
+            d->is_index = 1;
+            d->index = parse_expr(p);
+            expect(p, "]");
+        } else {
+            break;
+        }
+        first = 0;
+        if (tail) tail->next = d;
+        else head = d;
+        tail = d;
+    }
+    expect(p, ")");
+    e->extra = head;
+    return e;
+}
+
+static void parse_params(FParser *p, TypeName *fn);
+static TypeName *parse_fn_ret(FParser *p);
+static void note_declared_name(FParser *p, char *name, int storage);
+static TypeName *wrap_ptr(FParser *p, TypeName *base, int quals, Loc loc);
+static int parse_quals(FParser *p);
+
+// `fn<R>[x, &y](params) { body }`; `<R>` and the capture list are optional.
+static Expr *parse_closure(FParser *p) {
+    Expr *e = ex_new(p->a, E_CLOSURE, here(p));
+    advance(p);
+    TypeName *ret = null;
+    if (accept(p, "<")) {
+        ret = parse_fn_ret(p);
+        expect_close_angle(p);
+    }
+    if (accept(p, "[")) {
+        while (!p->error && !is(p, "]")) {
+            Loc cl = here(p);
+            int byref = accept(p, "&");
+            if (!is_ident(p)) {
+                error_at(p, cur(p), "expected a captured name, found %s", describe(p, cur(p)));
+                return e;
+            }
+            Expr *n = ex_new(p->a, E_NAME, here(p));
+            n->name = tok_text(p, cur(p));
+            advance(p);
+            if (byref) {
+                Expr *u = ex_new(p->a, E_UNARY, cl);
+                u->op = OP_ADDR;
+                u->a = n;
+                n = u;
+            }
+            pl_push(p->a, &e->args, n);
+            if (!accept(p, ",")) break;
+        }
+        expect(p, "]");
+    }
+    TypeName *ft = tn_new(p->a, TN_FUNC, here(p));
+    expect(p, "(");
+    int shadow_mark = p->nshadow;
+    parse_params(p, ft);
+    if (ft->variadic || ft->pack) error_at(p, cur(p), "a closure cannot be variadic");
+    if (is(p, "->")) {
+        error_at(p, cur(p), "a closure's return type goes in angle brackets: `fn<R>(params) { ... }`");
+        return e;
+    }
+    ft->base = ret;
+    e->tn = ft;
+    for (int i = 0; i < ft->params.n; i++) {
+        Decl *d = (Decl *)ft->params.v[i];
+        note_declared_name(p, d->name, 0);
+    }
+    if (!is(p, "{")) {
+        error_at(p, cur(p), "expected the closure body `{`, found %s", describe(p, cur(p)));
+        return e;
+    }
+    int start = p->pos;
+    e->body = parse_block(p);
+    p->nshadow = shadow_mark;
+    int idents = 0;
+    for (int i = start; i < p->pos; i++) {
+        if (p->toks[i].kind == TK_IDENT) idents++;
+    }
+    e->ival = idents;
+    return e;
+}
+
+// `@embed("path")` (the file's bytes, `const unsigned char[N]`) and
+// `@embed_str("path")` (its text, a string literal). A relative path is
+// resolved against the directory of the file containing the call.
+static Expr *parse_embed(FParser *p) {
+    FTok *at = cur(p);
+    Loc loc = tok_loc(at);
+    advance(p);
+    FTok *name = cur(p);
+    int bytes = tok_is(p, name, "embed");
+    if (name->kind != TK_IDENT || name->start != at->start + 1 || (!bytes && !tok_is(p, name, "embed_str"))) {
+        error_at(p, at, "unknown builtin `@%.*s`; expected `@embed` or `@embed_str`",
+                 name->kind == TK_IDENT ? name->len : 0, p->src + name->start);
+        return null;
+    }
+    advance(p);
+    expect(p, "(");
+    if (p->error) return null;
+    FTok *arg = cur(p);
+    if (arg->kind != TK_STR) {
+        error_at(p, arg, "`@%s` takes a string literal path", bytes ? "embed" : "embed_str");
+        return null;
+    }
+    Expr *path = parse_string(p);
+    if (!p->error) expect(p, ")");
+    if (p->error) return null;
+    if (path->char_width != 1 || !path->slen) {
+        error_at_loc(p, path->loc, "the path of an embedded file must be a non-empty plain string literal");
+        return null;
+    }
+    const char *rel = path->str;
+    char *full = (char *)rel;
+    const char *file = loc.file;
+    const char *slash = file ? c::strrchr(file, '/') : null;
+    if (rel[0] != '/' && slash) full = fa_fmt(p->a, "%.*s/%s", (int)(slash - file), file, rel);
+    c::FILE *f = c::fopen(full, "rb");
+    long n = -1;
+    if (f && c::fseek(f, 0, c::SEEK_END) == 0) n = c::ftell(f);
+    if (n < 0 || c::fseek(f, 0, c::SEEK_SET) != 0) {
+        if (f) c::fclose(f);
+        error_at_loc(p, path->loc, fa_fmt(p->a, "cannot read embedded file `%s`: %s", full, c::strerror(c::errno)));
+        return null;
+    }
+    Expr *e = ex_new(p->a, E_STRING, loc);
+    e->str = (char *)fa_alloc(p->a, (size_t)n + 8);
+    size_t got = n ? c::fread(e->str, 1, (size_t)n, f) : 0;
+    c::fclose(f);
+    if (got != (size_t)n) {
+        error_at_loc(p, path->loc, fa_fmt(p->a, "cannot read embedded file `%s`", full));
+        return null;
+    }
+    if (!bytes && c::memchr(e->str, 0, (size_t)n)) {
+        error_at_loc(p, path->loc, fa_fmt(p->a, "`%s` contains a NUL byte; use `@embed` for binary data", full));
+        return null;
+    }
+    e->slen = n;
+    e->char_width = 1;
+    e->op = bytes ? STR_BYTES : 0;
+    char *abs = c::realpath(full, null);
+    if (!p->a->embeds) p->a->embeds = fa_alloc(p->a, sizeof(PList));
+    PList *seen = (PList *)p->a->embeds;
+    const char *key = abs ? abs : full;
+    int dup = 0;
+    for (int i = 0; i < seen->n && !dup; i++) dup = c::strcmp((char *)seen->v[i], key) == 0;
+    if (!dup) pl_push(p->a, seen, fa_str(p->a, key));
+    if (abs) c::free(abs);
+    return e;
+}
+
+static Expr *parse_primary(FParser *p) {
+    FTok *t = cur(p);
+    Loc loc = tok_loc(t);
+    if (is(p, "@")) return parse_embed(p);
+    if (t->kind == TK_NUM) return parse_number(p);
+    if (t->kind == TK_CHAR) return parse_char(p);
+    if (t->kind == TK_STR) return parse_string(p);
+    if (closure_at(p, 0)) return parse_closure(p);
+    if (is(p, "(")) {
+        if (is_at(p, 1, "{")) {
+            advance(p);
+            Expr *e = ex_new(p->a, E_STMTEXPR, loc);
+            e->body = parse_block(p);
+            expect(p, ")");
+            return e;
+        }
+        advance(p);
+        Expr *e = parse_expr(p);
+        expect(p, ")");
+        e->paren = 1;
+        return e;
+    }
+    if (t->kind == TK_IDENT || is(p, "::")) {
+        if (is(p, "__builtin_va_arg")) {
+            advance(p);
+            expect(p, "(");
+            Expr *e = ex_new(p->a, E_BUILTIN, loc);
+            e->op = BI_VA_ARG;
+            e->a = parse_assign(p);
+            expect(p, ",");
+            e->tn = parse_type_name(p);
+            expect(p, ")");
+            return e;
+        }
+        if (is(p, "__builtin_offsetof") || is(p, "offsetof")) {
+            if (is(p, "offsetof") && !is_at(p, 1, "(")) {
+                // plain identifier
+            } else {
+                advance(p);
+                return parse_offsetof(p, loc);
+            }
+        }
+        if (is(p, "_Generic")) {
+            error_at(p, t, "`_Generic` is not supported; use overloaded functions or generics instead");
+            return ex_new(p->a, E_INT, loc);
+        }
+        // c::(expr): a parenthesized expression evaluated in C context.
+        if (is(p, "c") && is_at(p, 1, "::") && is_at(p, 2, "(")) {
+            p->pos += 2;
+            return parse_primary(p);
+        }
+        int mi = t->kind == TK_IDENT ? mparam_index(p, tok_text(p, t)) : -1;
+        Expr *e = ex_new(p->a, E_NAME, loc);
+        if (mi >= 0) {
+            e->name = tok_text(p, t);
+            advance(p);
+            return e;
+        }
+        if (t->kind == TK_IDENT && is_keyword_text(p->src + t->start, (size_t)t->len) &&
+            !tok_is(p, t, "__builtin_va_list")) {
+            error_at(p, t, "expected expression, found %s", describe(p, t));
+            return e;
+        }
+        e->name = parse_path(p);
+        if (is(p, "<") && parser_name_is_generic(p, e->name) && starts_type_at(p, 1)) {
+            e->tn = parse_generic_args(p, e->name, loc);
+            if (e->tn && is(p, "::") && peek_at(p, 1)->kind == TK_IDENT) {
+                // `Type<Args>::name`
+                advance(p);
+                e->otn = e->tn;
+                e->tn = null;
+                e->loc = here(p);
+                e->name = tok_text(p, cur(p));
+                advance(p);
+            }
+        }
+        return e;
+    }
+    error_at(p, t, "expected expression, found %s", describe(p, t));
+    return ex_new(p->a, E_INT, loc);
+}
+
+// Records the source extent of `e`: from token `start` (or from `from`'s
+// start) through the last consumed token. Keeps an extent already set.
+static Expr *span_tok(FParser *p, Expr *e, int start) {
+    if (!e || e->sl || p->error || start < 0 || start >= p->pos || p->pos > p->ntok) return e;
+    FTok *s = &p->toks[start];
+    FTok *t = &p->toks[p->pos - 1];
+    if (s->file != t->file) return e;
+    e->sl = s->line;
+    e->sc = s->col;
+    e->el = t->line;
+    e->ec = t->col + t->len;
+    return e;
+}
+
+static Expr *span_from(FParser *p, Expr *e, Expr *from) {
+    if (!e || !from || !from->sl || p->error || p->pos < 1 || p->pos > p->ntok) return e;
+    FTok *t = &p->toks[p->pos - 1];
+    e->sl = from->sl;
+    e->sc = from->sc;
+    e->el = t->line;
+    e->ec = t->col + t->len;
+    return e;
+}
+
+static Expr *parse_postfix_ops(FParser *p, Expr *e) {
+    while (!p->error) {
+        Loc loc = here(p);
+        if (is(p, "[")) {
+            FTok *open = cur(p);
+            advance(p);
+            Expr *x = ex_new(p->a, E_INDEX, loc);
+            x->a = e;
+            if (!is(p, ":")) x->b = parse_expr(p);
+            if (is(p, ":")) {
+                // `a[lo:hi]`, either bound optional
+                advance(p);
+                x->kind = E_SLICE;
+                if (!is(p, "]")) x->c = parse_expr(p);
+            }
+            expect(p, "]");
+            e = span_from(p, x, e);
+        } else if (is(p, "(")) {
+            Expr *x = ex_new(p->a, E_CALL, e->loc);
+            x->a = e;
+            parse_call_args(p, x);
+            e = span_from(p, x, e);
+        } else if (is(p, ".") || is(p, "->")) {
+            int arrow = is(p, "->");
+            advance(p);
+            Expr *x = ex_new(p->a, E_MEMBER, loc);
+            x->a = e;
+            x->arrow = arrow;
+            if (!arrow && cur(p)->kind == TK_NUM) {
+                // tuple element `t.0`
+                FTok *nt = cur(p);
+                int digits = nt->len > 0;
+                for (int k = 0; k < nt->len; k++) {
+                    char ch = p->src[nt->start + k];
+                    if (ch < '0' || ch > '9') digits = 0;
+                }
+                if (!digits) {
+                    error_at(p, nt, "expected member name or tuple index, found %s", describe(p, nt));
+                    return x;
+                }
+                x->name = tok_text(p, nt);
+                x->loc = here(p);
+                advance(p);
+                e = span_from(p, x, e);
+                continue;
+            }
+            if (!is_ident(p)) {
+                error_at(p, cur(p), "expected member name, found %s", describe(p, cur(p)));
+                return x;
+            }
+            x->name = tok_text(p, cur(p));
+            x->loc = here(p);
+            advance(p);
+            if (is(p, "<") && parser_name_is_generic(p, x->name) && starts_type_at(p, 1)) {
+                x->tn = parse_generic_args(p, x->name, x->loc);
+            }
+            e = span_from(p, x, e);
+        } else if (is(p, "++") || is(p, "--")) {
+            Expr *x = ex_new(p->a, is(p, "++") ? E_POSTINC : E_POSTDEC, loc);
+            advance(p);
+            x->a = e;
+            e = span_from(p, x, e);
+        } else {
+            break;
+        }
+    }
+    return e;
+}
+
+static Expr *parse_unary_inner(FParser *p) {
+    FTok *t = cur(p);
+    Loc loc = tok_loc(t);
+    if (is(p, "++") || is(p, "--")) {
+        Expr *e = ex_new(p->a, is(p, "++") ? E_PREINC : E_PREDEC, loc);
+        advance(p);
+        e->a = parse_unary(p);
+        return e;
+    }
+    if (t->kind == TK_PUNCT && t->len == 1 && c::strchr("&*+-~!", p->src[t->start])) {
+        char ch = p->src[t->start];
+        advance(p);
+        Expr *e = ex_new(p->a, E_UNARY, loc);
+        e->op = ch == '&' ? OP_ADDR : ch == '*' ? OP_DEREF : ch == '+' ? OP_POS : ch == '-' ? OP_NEG :
+                ch == '~' ? OP_BITNOT : OP_NOT;
+        e->a = parse_cast(p);
+        return e;
+    }
+    if (is(p, "&&")) {
+        advance(p);
+        Expr *e = ex_new(p->a, E_LABELADDR, loc);
+        if (!is_ident(p)) {
+            error_at(p, cur(p), "expected label name after `&&`, found %s", describe(p, cur(p)));
+            return e;
+        }
+        e->name = tok_text(p, cur(p));
+        advance(p);
+        return e;
+    }
+    if (is(p, "__extension__")) {
+        advance(p);
+        return parse_cast(p);
+    }
+    if (is(p, "sizeof") || is(p, "_Alignof") || is(p, "__alignof__") || is(p, "alignof") ||
+        is(p, "__alignof")) {
+        int is_size = is(p, "sizeof");
+        advance(p);
+        if (is(p, "(") && starts_type_at(p, 1)) {
+            advance(p);
+            TypeName *tn = parse_type_name(p);
+            expect(p, ")");
+            if (is_size && is(p, "{")) {
+                // sizeof (T){...}: a compound literal operand
+                Expr *lit = ex_new(p->a, E_COMPOUND, loc);
+                lit->tn = tn;
+                lit->a = parse_initializer(p);
+                Expr *e = ex_new(p->a, E_SIZEOF_E, loc);
+                e->a = parse_postfix_ops(p, lit);
+                return e;
+            }
+            Expr *e = ex_new(p->a, is_size ? E_SIZEOF_T : E_ALIGNOF_T, loc);
+            e->tn = tn;
+            return e;
+        }
+        Expr *e = ex_new(p->a, is_size ? E_SIZEOF_E : E_ALIGNOF_T, loc);
+        e->a = parse_unary(p);
+        if (!is_size) e->op = 1;   // alignof applied to an expression
+        return e;
+    }
+    int start = p->pos;
+    return parse_postfix_ops(p, span_tok(p, parse_primary(p), start));
+}
+
+static Expr *parse_unary(FParser *p) {
+    int start = p->pos;
+    return span_tok(p, parse_unary_inner(p), start);
+}
+
+static Expr *parse_cast_inner(FParser *p);
+
+static Expr *parse_cast(FParser *p) {
+    int start = p->pos;
+    return span_tok(p, parse_cast_inner(p), start);
+}
+
+static Expr *parse_cast_inner(FParser *p) {
+    if (is(p, "(") && starts_type_at(p, 1)) {
+        Loc loc = here(p);
+        advance(p);
+        TypeName *tn = parse_type_name(p);
+        expect(p, ")");
+        if (is(p, "{")) {
+            Expr *e = ex_new(p->a, E_COMPOUND, loc);
+            e->tn = tn;
+            e->a = parse_initializer(p);
+            return parse_postfix_ops(p, e);
+        }
+        Expr *e = ex_new(p->a, E_CAST, loc);
+        e->tn = tn;
+        e->a = parse_cast(p);
+        return e;
+    }
+    return parse_unary(p);
+}
+
+static int binop_prec(FParser *p, int *op) {
+    FTok *t = cur(p);
+    if (t->kind != TK_PUNCT) return 0;
+    const char *s = p->src + t->start;
+    int n = t->len;
+    if (n == 1) {
+        switch (s[0]) {
+        case '*': *op = OP_MUL; return 10;
+        case '/': *op = OP_DIV; return 10;
+        case '%': *op = OP_MOD; return 10;
+        case '+': *op = OP_ADD; return 9;
+        case '-': *op = OP_SUB; return 9;
+        case '<': *op = OP_LT; return 7;
+        case '>': *op = OP_GT; return 7;
+        case '&': *op = OP_AND; return 5;
+        case '^': *op = OP_XOR; return 4;
+        case '|': *op = OP_OR; return 3;
+        }
+        return 0;
+    }
+    if (n == 2) {
+        if (s[0] == '<' && s[1] == '<') { *op = OP_SHL; return 8; }
+        if (s[0] == '>' && s[1] == '>') { *op = OP_SHR; return 8; }
+        if (s[0] == '<' && s[1] == '=') { *op = OP_LE; return 7; }
+        if (s[0] == '>' && s[1] == '=') { *op = OP_GE; return 7; }
+        if (s[0] == '=' && s[1] == '=') { *op = OP_EQ; return 6; }
+        if (s[0] == '!' && s[1] == '=') { *op = OP_NE; return 6; }
+        if (s[0] == '&' && s[1] == '&') { *op = -1; return 2; }
+        if (s[0] == '|' && s[1] == '|') { *op = -2; return 1; }
+    }
+    return 0;
+}
+
+static Expr *parse_binary(FParser *p, int min_prec) {
+    Expr *lhs = parse_cast(p);
+    while (!p->error) {
+        int op = 0;
+        int prec = binop_prec(p, &op);
+        if (!prec || prec < min_prec) break;
+        Loc loc = here(p);
+        advance(p);
+        Expr *rhs = parse_binary(p, prec + 1);
+        Expr *e;
+        if (op == -1) e = ex_new(p->a, E_LOGAND, loc);
+        else if (op == -2) e = ex_new(p->a, E_LOGOR, loc);
+        else {
+            e = ex_new(p->a, E_BINARY, loc);
+            e->op = op;
+        }
+        e->a = lhs;
+        e->b = rhs;
+        lhs = span_from(p, e, lhs);
+    }
+    return lhs;
+}
+
+static Expr *parse_cond(FParser *p) {
+    Expr *c0 = parse_binary(p, 1);
+    if (is(p, "?")) {
+        Loc loc = here(p);
+        advance(p);
+        Expr *e = ex_new(p->a, E_COND, loc);
+        e->a = c0;
+        if (is(p, ":")) e->b = null;   // GNU a ?: b
+        else e->b = parse_expr(p);
+        expect(p, ":");
+        e->c = parse_cond(p);
+        return span_from(p, e, c0);
+    }
+    return c0;
+}
+
+static int assign_op(FParser *p, int *op) {
+    FTok *t = cur(p);
+    if (t->kind != TK_PUNCT) return 0;
+    const char *s = p->src + t->start;
+    int n = t->len;
+    if (n == 1 && s[0] == '=') { *op = 0; return 1; }
+    if (n == 2 && s[1] == '=') {
+        switch (s[0]) {
+        case '+': *op = OP_ADD; return 1;
+        case '-': *op = OP_SUB; return 1;
+        case '*': *op = OP_MUL; return 1;
+        case '/': *op = OP_DIV; return 1;
+        case '%': *op = OP_MOD; return 1;
+        case '&': *op = OP_AND; return 1;
+        case '|': *op = OP_OR; return 1;
+        case '^': *op = OP_XOR; return 1;
+        }
+    }
+    if (n == 3 && s[2] == '=') {
+        if (s[0] == '<' && s[1] == '<') { *op = OP_SHL; return 1; }
+        if (s[0] == '>' && s[1] == '>') { *op = OP_SHR; return 1; }
+    }
+    return 0;
+}
+
+static Expr *parse_assign(FParser *p) {
+    Expr *lhs = parse_cond(p);
+    int op;
+    if (assign_op(p, &op)) {
+        Loc loc = here(p);
+        advance(p);
+        Expr *e = ex_new(p->a, E_ASSIGN, loc);
+        e->op = op;
+        e->a = lhs;
+        e->b = is(p, "{") ? parse_initializer(p) : parse_assign(p);
+        return span_from(p, e, lhs);
+    }
+    return lhs;
+}
+
+static Expr *parse_expr(FParser *p) {
+    Expr *e = parse_assign(p);
+    while (!p->error && is(p, ",")) {
+        Loc loc = here(p);
+        advance(p);
+        Expr *x = ex_new(p->a, E_COMMA, loc);
+        x->a = e;
+        x->b = parse_assign(p);
+        e = span_from(p, x, e);
+    }
+    return e;
+}
+
+// { [designator =] value, ... }
+static Expr *parse_initializer(FParser *p) {
+    if (!is(p, "{")) return parse_assign(p);
+    Expr *e = ex_new(p->a, E_INIT, here(p));
+    advance(p);
+    while (!p->error && !is(p, "}")) {
+        InitItem *item = (InitItem *)fa_alloc(p->a, sizeof(InitItem));
+        Desig *tail = null;
+        while (is(p, ".") || is(p, "[")) {
+            Desig *d = (Desig *)fa_alloc(p->a, sizeof(Desig));
+            d->loc = here(p);
+            if (accept(p, ".")) {
+                if (!is_ident(p)) {
+                    error_at(p, cur(p), "expected field name, found %s", describe(p, cur(p)));
+                    return e;
+                }
+                d->field = tok_text(p, cur(p));
+                advance(p);
+            } else {
+                advance(p);
+                d->is_index = 1;
+                d->index = parse_cond(p);
+                if (accept(p, "...")) d->hi = parse_cond(p);
+                expect(p, "]");
+            }
+            if (tail) tail->next = d;
+            else item->desig = d;
+            tail = d;
+        }
+        if (!item->desig && is_ident(p) && is_at(p, 1, ":") && !is_at(p, 1, "::")) {
+            // GNU `field: value`
+            Desig *d = (Desig *)fa_alloc(p->a, sizeof(Desig));
+            d->loc = here(p);
+            d->field = tok_text(p, cur(p));
+            item->desig = d;
+            p->pos += 2;
+        } else if (item->desig) {
+            expect(p, "=");
+        }
+        item->value = parse_initializer(p);
+        pl_push(p->a, &e->items, item);
+        if (!accept(p, ",")) break;
+    }
+    expect(p, "}");
+    return e;
+}
+
+// ---- Types and declarators ----
+
+static Decl *parse_record_body(FParser *p, Decl *rec);
+static void parse_enum_body(FParser *p, Decl *en);
+static char *span_text(FParser *p, int from, int to);
+static TypeName *desugar_data_enum(FParser *p, TypeName *tn, Decl *d, Loc loc, int explicit_class, char *base_text);
+static TypeName *parse_tagged(FParser *p) {
+    FTok *kw = cur(p);
+    Loc loc = tok_loc(kw);
+    int kind = tok_is(p, kw, "struct") ? TN_STRUCT : tok_is(p, kw, "union") ? TN_UNION : TN_ENUM;
+    advance(p);
+    Decl *attrs = dc_new(p->a, D_RECORD, loc);
+    skip_attributes(p, attrs);
+    TypeName *tn = tn_new(p->a, kind, loc);
+    int explicit_class = 0;
+    if (kind == TN_ENUM && !p->in_c_macro) {
+        explicit_class = accept(p, "class");
+        tn->is_class = 1;
+    }
+    if (is_ident(p) || is(p, "::")) {
+        tn->name = parse_path(p);
+        if (kind == TN_STRUCT || tn->is_class) nameset_add_qualified(p->tags, p->ns_parts, p->n_ns_parts, tn->name);
+    } else if (tn->is_class) {
+        error_at(p, cur(p), "expected a name for the enum, found %s", describe(p, cur(p)));
+    }
+    char *base_text = null;
+    if (kind == TN_ENUM && accept(p, ":")) {
+        // C23 fixed underlying type
+        int from = p->pos;
+        TypeName *under = parse_type_name(p);
+        tn->base = under;
+        base_text = span_text(p, from, p->pos);
+    }
+    if (is(p, "{")) {
+        Decl *d = attrs;
+        d->kind = kind == TN_ENUM ? D_ENUM : D_RECORD;
+        d->is_union = kind == TN_UNION;
+        d->name = tn->name;
+        d->has_body = 1;
+        d->tn = tn;
+        if (kind == TN_ENUM) parse_enum_body(p, d);
+        else parse_record_body(p, d);
+        skip_attributes(p, d);
+        tn->def = d;
+        if (kind == TN_ENUM && !p->error) {
+            for (int i = 0; i < d->members.n; i++) {
+                if (((Decl *)d->members.v[i])->has_body) return desugar_data_enum(p, tn, d, loc, explicit_class, base_text);
+            }
+        }
+    } else if (!tn->name) {
+        error_at(p, cur(p), "expected a tag name or `{` after `%s`", kind == TN_STRUCT ? "struct" :
+                 kind == TN_UNION ? "union" : "enum");
+    }
+    return tn;
+}
+
+// `[:]` at the current position.
+static int is_slice_suffix(FParser *p) {
+    return is(p, "[") && is_at(p, 1, ":") && is_at(p, 2, "]");
+}
+
+// Declaration specifiers. Storage classes are returned in *storage.
+// `(T, U, ...)` at the current `(`.
+static TypeName *parse_tuple_type(FParser *p) {
+    FTok *open = cur(p);
+    TypeName *tn = tn_new(p->a, TN_TUPLE, tok_loc(open));
+    advance(p);
+    while (!p->error && !is(p, ")")) {
+        Decl *d = dc_new(p->a, D_PARAM, here(p));
+        d->tn = parse_type_name(p);
+        pl_push(p->a, &tn->params, d);
+        if (!accept(p, ",")) break;
+    }
+    expect(p, ")");
+    return tn;
+}
+
+static void parse_params(FParser *p, TypeName *fn);
+
+// The return type in `fn<R(...)>` / `fn<R>(...)`: specifiers and any `*`s.
+static TypeName *parse_fn_ret(FParser *p) {
+    int storage = 0;
+    TypeName *t = parse_specifiers(p, &storage, null);
+    while (!p->error && is(p, "*")) {
+        Loc loc = here(p);
+        advance(p);
+        int q = parse_quals(p);
+        t = wrap_ptr(p, t, q, loc);
+    }
+    return t;
+}
+
+// `fn<R(A, ...)>`; parameter names are allowed and ignored.
+static TypeName *parse_fn_type(FParser *p) {
+    TypeName *t = tn_new(p->a, TN_FNTYPE, here(p));
+    advance(p);
+    if (is(p, "(")) {
+        error_at(p, cur(p), "a `fn` type is written `fn<R(A, ...)>`, e.g. `fn<int(int)>` or `fn<void()>`");
+        return t;
+    }
+    expect(p, "<");
+    t->base = parse_fn_ret(p);
+    if (p->error) return t;
+    expect(p, "(");
+    parse_params(p, t);
+    if (t->variadic || t->pack) error_at(p, cur(p), "a `fn` type cannot be variadic");
+    expect_close_angle(p);
+    return t;
+}
+
+static TypeName *parse_specifiers(FParser *p, int *storage, Decl *attrs) {
+    Loc loc = here(p);
+    TypeName *named = null;
+    int spec = 0, longs = 0, quals = 0, have = 0;
+    FTok *auto_tok = null;
+    *storage = 0;
+    while (!p->error) {
+        FTok *t = cur(p);
+        if (!have && !named && tok_is(p, t, "(") && tuple_type_at(p, 0)) {
+            named = parse_tuple_type(p);
+            continue;
+        }
+        if (!have && !named && fn_type_at(p, 0)) {
+            named = parse_fn_type(p);
+            continue;
+        }
+        if (t->kind != TK_IDENT && !tok_is(p, t, "::")) break;
+        if (tok_is(p, t, "static")) { *storage |= SC_STATIC; advance(p); continue; }
+        if (!have && !named && implicit_at(p, 0)) { *storage |= SC_IMPLICIT; advance(p); continue; }
+        if (tok_is(p, t, "extern")) { *storage |= SC_EXTERN; advance(p); continue; }
+        if (tok_is(p, t, "typedef")) { *storage |= SC_TYPEDEF; advance(p); continue; }
+        if (tok_is(p, t, "inline") || tok_is(p, t, "__inline") || tok_is(p, t, "__inline__")) {
+            *storage |= SC_INLINE; advance(p); continue;
+        }
+        if (tok_is(p, t, "_Noreturn")) { *storage |= SC_NORETURN; advance(p); continue; }
+        if (tok_is(p, t, "_Thread_local") || tok_is(p, t, "__thread")) { *storage |= SC_THREAD; advance(p); continue; }
+        if (tok_is(p, t, "register") || tok_is(p, t, "auto") || tok_is(p, t, "__extension__")) {
+            if (tok_is(p, t, "register")) *storage |= SC_REGISTER;
+            if (tok_is(p, t, "auto")) auto_tok = t;
+            advance(p);
+            continue;
+        }
+        if (tok_is(p, t, "_Alignas")) {
+            advance(p);
+            expect(p, "(");
+            if (starts_type_at(p, 0)) {
+                TypeName *at = parse_type_name(p);
+                if (attrs) attrs->extra = at;
+            } else {
+                Expr *ae = parse_cond(p);
+                if (attrs && ae->kind == E_INT) attrs->attr_aligned = ae->ival;
+            }
+            expect(p, ")");
+            continue;
+        }
+        if (tok_is(p, t, "__attribute__") || tok_is(p, t, "__attribute")) {
+            parse_attribute_list(p, attrs);
+            continue;
+        }
+        if (tok_is(p, t, "const") || tok_is(p, t, "__const")) { quals |= Q_CONST; advance(p); continue; }
+        if (tok_is(p, t, "volatile") || tok_is(p, t, "__volatile__")) { quals |= Q_VOLATILE; advance(p); continue; }
+        if (tok_is(p, t, "restrict") || tok_is(p, t, "__restrict") || tok_is(p, t, "__restrict__")) {
+            quals |= Q_RESTRICT; advance(p); continue;
+        }
+        if (tok_is(p, t, "_Atomic")) {
+            error_at(p, t, "`_Atomic` types are not supported");
+            break;
+        }
+        if (tok_is(p, t, "void")) { spec |= TS_VOID; have = 1; advance(p); continue; }
+        if (tok_is(p, t, "char")) { spec |= TS_CHAR; have = 1; advance(p); continue; }
+        if (tok_is(p, t, "short")) { spec |= TS_SHORT; have = 1; advance(p); continue; }
+        if (tok_is(p, t, "int")) { spec |= TS_INT; have = 1; advance(p); continue; }
+        if (tok_is(p, t, "long")) { longs++; spec |= TS_LONG; have = 1; advance(p); continue; }
+        if (tok_is(p, t, "float")) { spec |= TS_FLOAT; have = 1; advance(p); continue; }
+        if (tok_is(p, t, "double")) { spec |= TS_DOUBLE; have = 1; advance(p); continue; }
+        if (tok_is(p, t, "signed") || tok_is(p, t, "__signed__")) { spec |= TS_SIGNED; have = 1; advance(p); continue; }
+        if (tok_is(p, t, "unsigned")) { spec |= TS_UNSIGNED; have = 1; advance(p); continue; }
+        if (tok_is(p, t, "_Bool")) { spec |= TS_BOOL; have = 1; advance(p); continue; }
+        if (tok_is(p, t, "_Complex")) {
+            error_at(p, t, "complex types are not supported");
+            break;
+        }
+        if (tok_is(p, t, "__int128")) { spec |= TS_INT128; have = 1; advance(p); continue; }
+        if (tok_is(p, t, "_Float128") || tok_is(p, t, "__float128")) {
+            error_at(p, t, "`%.*s` is not supported", t->len, p->src + t->start);
+            break;
+        }
+        if (tok_is(p, t, "__builtin_va_list")) { spec |= TS_VALIST; have = 1; advance(p); continue; }
+        if (have || named) break;
+        if (tok_is(p, t, "struct") || tok_is(p, t, "union") || tok_is(p, t, "enum")) {
+            named = parse_tagged(p);
+            continue;
+        }
+        if (tok_is(p, t, "typeof") || tok_is(p, t, "__typeof__") || tok_is(p, t, "__typeof")) {
+            Loc tl = tok_loc(t);
+            advance(p);
+            expect(p, "(");
+            named = tn_new(p->a, TN_TYPEOF, tl);
+            if (starts_type_at(p, 0)) named->base = parse_type_name(p);
+            else named->expr = parse_expr(p);
+            expect(p, ")");
+            continue;
+        }
+        if ((tok_is(p, t, "result") || tok_is(p, t, "option")) && is_at(p, 1, "<")) {
+            Loc tl = tok_loc(t);
+            int k = tok_is(p, t, "result") ? TN_RESULT : TN_OPTION;
+            advance(p);
+            advance(p);
+            named = tn_new(p->a, k, tl);
+            named->base = parse_type_name(p);
+            expect_close_angle(p);
+            continue;
+        }
+        if (path_is_type_at(p, 0)) {
+            Loc tl = tok_loc(t);
+            named = tn_new(p->a, TN_NAMED, tl);
+            named->name = parse_path(p);
+            if (is(p, "<") && parser_name_is_generic(p, named->name)) named = parse_generic_args(p, named->name, tl);
+            continue;
+        }
+        break;
+    }
+    TypeName *tn;
+    if (named) {
+        if (have) {
+            error_at(p, cur(p), "conflicting type specifiers");
+        }
+        tn = named;
+    } else if (!have && auto_tok) {
+        tn = tn_new(p->a, TN_AUTO, tok_loc(auto_tok));
+    } else {
+        if (!have) {
+            if (*storage || quals) {
+                // `static x;`, `const x;`: implicit int is not allowed in Z
+                error_at(p, cur(p), "expected a type, found %s", describe(p, cur(p)));
+            } else {
+                error_at(p, cur(p), "expected a type, found %s", describe(p, cur(p)));
+            }
+        }
+        tn = tn_new(p->a, TN_BUILTIN, loc);
+        tn->spec = spec;
+        tn->longs = longs;
+    }
+    tn->quals |= quals;
+    // `T[:]`, `T[N]` and `T[]` spelled in the specifiers: slice types can be
+    // written where no declarator follows (return types, casts, `sizeof`), and
+    // `T[N] x` declares the same array as `T x[N]` (`T[2][3] x` is `T x[2][3]`,
+    // and every declarator of `T[N] a, b` is an array).
+    if (!p->error && is(p, "[")) tn = parse_suffixes_in(p, tn, 0);
+    return tn;
+}
+
+static TypeName *wrap_ptr(FParser *p, TypeName *base, int quals, Loc loc) {
+    TypeName *t = tn_new(p->a, TN_PTR, loc);
+    t->base = base;
+    t->quals = quals;
+    return t;
+}
+
+static int parse_quals(FParser *p) {
+    int q = 0;
+    while (!p->error) {
+        if (is(p, "const") || is(p, "__const")) q |= Q_CONST;
+        else if (is(p, "volatile") || is(p, "__volatile__")) q |= Q_VOLATILE;
+        else if (is(p, "restrict") || is(p, "__restrict") || is(p, "__restrict__")) q |= Q_RESTRICT;
+        else if (is(p, "__attribute__") || is(p, "__attribute")) {
+            parse_attribute_list(p, null);
+            continue;
+        } else if (is(p, "_Nonnull") || is(p, "_Nullable") || is(p, "__extension__")) {
+        } else break;
+        advance(p);
+    }
+    return q;
+}
+
+// Parses a parameter list after '(' has been consumed. Fills fn.
+static void parse_params(FParser *p, TypeName *fn) {
+    if (is(p, ")")) {
+        advance(p);
+        return;
+    }
+    if (is(p, "void") && is_at(p, 1, ")")) {
+        p->pos += 2;
+        return;
+    }
+    while (!p->error) {
+        if (is(p, "...")) {
+            Loc dl = here(p);
+            advance(p);
+            if (is_ident(p)) {
+                Decl *d = dc_new(p->a, D_PARAM, dl);
+                d->name = tok_text(p, cur(p));
+                d->pack = 1;
+                advance(p);
+                pl_push(p->a, &fn->params, d);
+                fn->pack = 1;
+            } else {
+                fn->variadic = 1;
+            }
+            break;
+        }
+        Decl *d = dc_new(p->a, D_PARAM, here(p));
+        int storage = 0;
+        TypeName *base = parse_specifiers(p, &storage, d);
+        char *name = null;
+        Loc nl = here(p);
+        d->tn = parse_declarator(p, base, &name, &nl, d);
+        d->name = name;
+        d->storage = storage;
+        if (name) d->loc = nl;
+        pl_push(p->a, &fn->params, d);
+        if (!accept(p, ",")) break;
+    }
+    expect(p, ")");
+}
+
+// Array and function suffixes, applied right to left on `base`.
+// Array, slice and (with `params`) parameter-list suffixes, outermost first.
+static TypeName *parse_suffixes_in(FParser *p, TypeName *base, int params) {
+    TypeName *chain[64];
+    int n = 0;
+    while (!p->error && (is(p, "[") || (params && is(p, "(")))) {
+        Loc loc = here(p);
+        TypeName *t;
+        if (is_slice_suffix(p)) {
+            advance(p);
+            advance(p);
+            advance(p);
+            t = tn_new(p->a, TN_SLICE, loc);
+        } else if (accept(p, "[")) {
+            t = tn_new(p->a, TN_ARRAY, loc);
+            t->quals = parse_quals(p);
+            accept(p, "static");
+            t->quals |= parse_quals(p);
+            if (is(p, "*") && is_at(p, 1, "]")) advance(p);
+            else if (!is(p, "]")) t->bound = parse_assign(p);
+            expect(p, "]");
+        } else {
+            advance(p);
+            t = tn_new(p->a, TN_FUNC, loc);
+            parse_params(p, t);
+        }
+        if (n < 64) chain[n++] = t;
+    }
+    for (int i = n - 1; i >= 0; i--) {
+        chain[i]->base = base;
+        base = chain[i];
+    }
+    return base;
+}
+
+static TypeName *parse_suffixes(FParser *p, TypeName *base) {
+    return parse_suffixes_in(p, base, 1);
+}
+
+// Whether '(' at the current position starts a nested declarator rather than
+// a parameter list.
+static int paren_is_declarator(FParser *p) {
+    FTok *t = peek_at(p, 1);
+    if (tok_is(p, t, "*") || tok_is(p, t, "^") || tok_is(p, t, "(") || tok_is(p, t, "[")) return 1;
+    if (tok_is(p, t, "__attribute__") || tok_is(p, t, "__attribute")) return 1;
+    if (t->kind == TK_IDENT && !starts_type_at(p, 1) && !tok_is(p, t, "void")) return 1;
+    return 0;
+}
+
+// `operator+` (or `ns::operator+`) as a declarator name becomes `__op_add`.
+static void parse_operator_name(FParser *p, char **name) {
+    char *n = *name;
+    size_t len = c::strlen(n);
+    if (len < 8 || c::strcmp(n + len - 8, "operator") != 0 || (len > 8 && n[len - 9] != ':')) return;
+    FTok *t = cur(p);
+    if (t->kind != TK_PUNCT) return;
+    char *spell = tok_text(p, t);
+    int nt = 1;
+    if (c::strcmp(spell, "[") == 0 && is_at(p, 1, "]")) {
+        spell = "[]";
+        nt = 2;
+    }
+    char *id = op_ident(p->a, spell);
+    if (!id) {
+        if (is_at(p, nt, "(")) error_at(p, t, "`%s` cannot be overloaded", spell);
+        return;
+    }
+    if (!is_at(p, nt, "(")) return;
+    p->pos += nt;
+    *name = fa_fmt(p->a, "%.*s%s", (int)(len - 8), n, id);
+}
+
+static TypeName *parse_declarator(FParser *p, TypeName *base, char **name, Loc *nloc, Decl *attrs) {
+    skip_attributes(p, attrs);
+    while (is(p, "*")) {
+        Loc loc = here(p);
+        advance(p);
+        int q = parse_quals(p);
+        base = wrap_ptr(p, base, q, loc);
+    }
+    skip_attributes(p, attrs);
+    if (is(p, "(") && paren_is_declarator(p)) {
+        advance(p);
+        TypeName *hole = tn_new(p->a, TN_HOLE, here(p));
+        TypeName *inner = parse_declarator(p, hole, name, nloc, attrs);
+        expect(p, ")");
+        TypeName *outer = parse_suffixes(p, base);
+        *hole = *outer;
+        return inner;
+    }
+    if (is_ident(p) || is(p, "::")) {
+        FTok *t = cur(p);
+        if (!(t->kind == TK_IDENT && is_keyword_text(p->src + t->start, (size_t)t->len))) {
+            *nloc = here(p);
+            *name = parse_path(p);
+            parse_operator_name(p, name);
+        }
+    }
+    TypeName *out = parse_suffixes(p, base);
+    skip_attributes(p, attrs);
+    return out;
+}
+
+static TypeName *parse_type_name(FParser *p) {
+    int storage = 0;
+    TypeName *base = parse_specifiers(p, &storage, null);
+    char *name = null;
+    Loc nl = here(p);
+    TypeName *t = parse_declarator(p, base, &name, &nl, null);
+    if (name && !p->error) error_at(p, cur(p), "unexpected name `%s` in type", name);
+    return t;
+}
+
+// Members of a struct/union body; `rec` gets D_FIELD members.
+static Decl *parse_record_body(FParser *p, Decl *rec) {
+    expect(p, "{");
+    while (!p->error && !is(p, "}")) {
+        if (accept(p, ";")) continue;
+        if (is(p, "_Static_assert") || is(p, "static_assert")) {
+            Decl *sa = dc_new(p->a, D_STATIC_ASSERT, here(p));
+            advance(p);
+            expect(p, "(");
+            sa->init = parse_cond(p);
+            if (accept(p, ",")) {
+                if (cur(p)->kind == TK_STR) {
+                    Expr *msg = parse_string(p);
+                    sa->path = msg->str;
+                }
+            }
+            expect(p, ")");
+            expect(p, ";");
+            pl_push(p->a, &rec->members, sa);
+            continue;
+        }
+        Decl *proto = dc_new(p->a, D_FIELD, here(p));
+        int storage = 0;
+        TypeName *base = parse_specifiers(p, &storage, proto);
+        if (is(p, ";")) {
+            // anonymous struct/union member
+            advance(p);
+            Decl *f = dc_new(p->a, D_FIELD, proto->loc);
+            f->tn = base;
+            f->attr_aligned = proto->attr_aligned;
+            pl_push(p->a, &rec->members, f);
+            continue;
+        }
+        while (!p->error) {
+            Decl *f = dc_new(p->a, D_FIELD, here(p));
+            f->attr_aligned = proto->attr_aligned;
+            f->attr_packed = proto->attr_packed;
+            char *name = null;
+            Loc nl = here(p);
+            TypeName *t = base;
+            if (!is(p, ":")) t = parse_declarator(p, base, &name, &nl, f);
+            f->tn = t;
+            f->name = name;
+            if (name) f->loc = nl;
+            if (accept(p, ":")) f->bits = parse_cond(p);
+            if (cur(p)->kind == TK_STR && p->src[cur(p)->start] == '`') {
+                FTok *tt = cur(p);
+                f->ftag = fa_strn(p->a, p->src + tt->start + 1, (size_t)(tt->len - 2));
+                advance(p);
+            }
+            skip_attributes(p, f);
+            pl_push(p->a, &rec->members, f);
+            if (!accept(p, ",")) break;
+        }
+        expect(p, ";");
+    }
+    expect(p, "}");
+    return rec;
+}
+
+// Source text of tokens [from, to).
+static char *span_text(FParser *p, int from, int to) {
+    if (to <= from) return fa_str(p->a, "");
+    FTok *a = &p->toks[from];
+    FTok *b = &p->toks[to - 1];
+    return fa_strn(p->a, p->src + a->start, (size_t)(b->start + b->len - a->start));
+}
+
+// `Variant(T a, U b)`: payload fields as D_FIELD members of `v` whose ->path
+// is the field declaration text. Unnamed payloads are named `_0`, `_1`, ...
+static void parse_variant_payload(FParser *p, Decl *v) {
+    expect(p, "(");
+    v->has_body = 1;
+    if (is(p, "void") && is_at(p, 1, ")")) advance(p);
+    int k = 0;
+    while (!p->error && !is(p, ")")) {
+        int from = p->pos;
+        Decl *pd = dc_new(p->a, D_FIELD, here(p));
+        int storage = 0;
+        TypeName *base = parse_specifiers(p, &storage, pd);
+        char *name = null;
+        Loc nl = here(p);
+        parse_declarator(p, base, &name, &nl, pd);
+        if (p->error) return;
+        if (storage) {
+            error_at_loc(p, pd->loc, "a variant field cannot have a storage class");
+            return;
+        }
+        char *text = span_text(p, from, p->pos);
+        if (!name) {
+            name = fa_fmt(p->a, "_%d", k);
+            text = fa_fmt(p->a, "typeof(%s) %s", text, name);
+        } else {
+            pd->loc = nl;
+            for (int i = 0; i < v->members.n; i++) {
+                if (c::strcmp(((Decl *)v->members.v[i])->name, name) == 0) {
+                    error_at_loc(p, nl, fa_fmt(p->a, "duplicate field `%s` in variant `%s`", name, v->name));
+                    return;
+                }
+            }
+        }
+        pd->name = name;
+        pd->path = text;
+        pl_push(p->a, &v->members, pd);
+        k++;
+        if (!accept(p, ",")) break;
+    }
+    expect(p, ")");
+}
+
+static void parse_enum_body(FParser *p, Decl *en) {
+    expect(p, "{");
+    while (!p->error && !is(p, "}")) {
+        if (!is_ident(p)) {
+            error_at(p, cur(p), "expected enumerator name, found %s", describe(p, cur(p)));
+            return;
+        }
+        Decl *c0 = dc_new(p->a, D_FIELD, here(p));
+        c0->name = tok_text(p, cur(p));
+        advance(p);
+        skip_attributes(p, null);
+        if (is(p, "(") && !p->in_c_macro) parse_variant_payload(p, c0);
+        if (accept(p, "=")) {
+            int from = p->pos;
+            c0->init = parse_cond(p);
+            c0->alias = span_text(p, from, p->pos);
+        }
+        pl_push(p->a, &en->members, c0);
+        if (!accept(p, ",")) break;
+    }
+    expect(p, "}");
+}
+
+// `enum class Name : base { A(T x, U y), B, ... }` with data becomes
+//   enum class __Name_tag : base { A, B, ... };
+//   struct __Name__A { T x; U y; };   // one per variant with data
+//   union __Name_data { __Name__A A; ... };
+//   struct Name { __Name_tag __tag; union __Name_data __data; };
+//   static Name Name::A(T x, U y) { ... }   // one constructor per variant
+// parsed from generated source and queued in p->pending. Returns the
+// (forward) struct type name.
+static void parse_declaration(FParser *p, PList *out, int top);
+
+static TypeName *desugar_data_enum(FParser *p, TypeName *tn, Decl *d, Loc loc, int explicit_class, char *base_text) {
+    if (!explicit_class) {
+        error_at_loc(p, loc, fa_fmt(p->a, "variants with data need `enum class %s`; a plain `enum` only has named constants",
+                                     tn->name ? tn->name : "Name"));
+        return tn;
+    }
+    if (!p->at_top) {
+        error_at_loc(p, loc, "an `enum class` with data must be declared at file scope");
+        return tn;
+    }
+    if (c::strstr(tn->name, "::")) {
+        error_at_loc(p, loc, fa_fmt(p->a, "an `enum class` with data must be declared with a plain name, not `%s`", tn->name));
+        return tn;
+    }
+    const char *n = tn->name;
+    StrBuf b; b.init();
+    b.push("enum class __"); b.push(n); b.push("_tag");
+    if (base_text) { b.push(" : "); b.push(base_text); }
+    b.push(" {");
+    for (int i = 0; i < d->members.n; i++) {
+        Decl *v = (Decl *)d->members.v[i];
+        b.push(i ? ", " : " ");
+        b.push(v->name);
+        if (v->alias) { b.push(" = "); b.push(v->alias); }
+    }
+    b.push(" }; ");
+    // Payload records are named so they can be exported through .sym files.
+    int any = 0;
+    for (int i = 0; i < d->members.n; i++) {
+        Decl *v = (Decl *)d->members.v[i];
+        if (!v->members.n) continue;
+        any = 1;
+        b.push("struct __"); b.push(n); b.push("__"); b.push(v->name); b.push(" { ");
+        for (int k = 0; k < v->members.n; k++) {
+            b.push(((Decl *)v->members.v[k])->path);
+            b.push("; ");
+        }
+        b.push("}; ");
+    }
+    if (any) {
+        b.push("union __"); b.push(n); b.push("_data { ");
+        for (int i = 0; i < d->members.n; i++) {
+            Decl *v = (Decl *)d->members.v[i];
+            if (!v->members.n) continue;
+            b.push("__"); b.push(n); b.push("__"); b.push(v->name); b.push(" "); b.push(v->name); b.push("; ");
+        }
+        b.push("}; ");
+    }
+    b.push("struct "); b.push(n); b.push(" { __"); b.push(n); b.push("_tag __tag; ");
+    if (any) { b.push("union __"); b.push(n); b.push("_data __data; "); }
+    b.push("}; ");
+    for (int i = 0; i < d->members.n; i++) {
+        Decl *v = (Decl *)d->members.v[i];
+        b.push("static "); b.push(n); b.push(" "); b.push(n); b.push("::"); b.push(v->name); b.push("(");
+        for (int k = 0; k < v->members.n; k++) {
+            if (k) b.push(", ");
+            b.push(((Decl *)v->members.v[k])->path);
+        }
+        b.push(") { "); b.push(n); b.push(" __v = {}; __v.__tag = __"); b.push(n); b.push("_tag::"); b.push(v->name); b.push("; ");
+        for (int k = 0; k < v->members.n; k++) {
+            char *f = ((Decl *)v->members.v[k])->name;
+            b.push("__v.__data."); b.push(v->name); b.push("."); b.push(f); b.push(" = "); b.push(f); b.push("; ");
+        }
+        b.push("return __v; } ");
+    }
+    char *text = fa_str(p->a, b.as_str());
+    b.drop();
+
+    const char *save_src = p->src;
+    FTok *save_toks = p->toks;
+    int save_ntok = p->ntok;
+    int save_pos = p->pos;
+    p->src = text;
+    p->pos = 0;
+    tokenize(p, text, loc.file, loc.line);
+    PList gen;
+    c::memset(&gen, 0, sizeof(PList));
+    while (!p->error && cur(p)->kind != TK_EOF) parse_declaration(p, &gen, 1);
+    c::free(p->toks);
+    p->src = save_src;
+    p->toks = save_toks;
+    p->ntok = save_ntok;
+    p->pos = save_pos;
+    for (int i = 0; i < gen.n; i++) pl_push(p->a, &p->pending, gen.v[i]);
+
+    TypeName *st = tn_new(p->a, TN_STRUCT, tn->loc);
+    st->name = tn->name;
+    st->quals = tn->quals;
+    return st;
+}
+
+// ---- Statements ----
+
+static void parse_declaration(FParser *p, PList *out, int top);
+
+static Stmt *parse_block(FParser *p) {
+    Stmt *s = st_new(p->a, S_BLOCK, here(p));
+    expect(p, "{");
+    int shadow_mark = p->nshadow;
+    int at_top = p->at_top;
+    p->at_top = 0;
+    while (!p->error && !is(p, "}")) {
+        if (cur(p)->kind == TK_EOF) {
+            error_at(p, cur(p), "expected `}` before end of file");
+            break;
+        }
+        pl_push(p->a, &s->items, parse_stmt(p));
+    }
+    expect(p, "}");
+    p->at_top = at_top;
+    p->nshadow = shadow_mark;
+    return s;
+}
+
+static Stmt *parse_decl_stmt(FParser *p) {
+    Stmt *s = st_new(p->a, S_DECL, here(p));
+    parse_declaration(p, &s->decls, 0);
+    return s;
+}
+
+// Inside `for (`: whether the header is `decl in expr` (an `in` before the
+// first top-level `;`) or `auto (i, x) : enumerate(expr)`.
+static int for_header_has_in(FParser *p) {
+    if (p->pos + 1 < p->ntok && tok_is(p, &p->toks[p->pos], "auto") && tok_is(p, &p->toks[p->pos + 1], "(")) {
+        int d = 0;
+        for (int i = p->pos + 1; i < p->ntok; i++) {
+            FTok *t = &p->toks[i];
+            if (t->kind == TK_EOF) break;
+            if (t->kind != TK_PUNCT) continue;
+            if (tok_is(p, t, "(")) d++;
+            else if (tok_is(p, t, ")") && --d == 0) {
+                if (i + 1 < p->ntok && tok_is(p, &p->toks[i + 1], ":")) return 1;
+                break;
+            }
+        }
+    }
+    int depth = 0;
+    for (int i = p->pos; i < p->ntok; i++) {
+        FTok *t = &p->toks[i];
+        if (t->kind == TK_EOF) return 0;
+        if (t->kind == TK_PUNCT) {
+            if (tok_is(p, t, "(") || tok_is(p, t, "[") || tok_is(p, t, "{")) depth++;
+            else if (tok_is(p, t, ")") || tok_is(p, t, "]") || tok_is(p, t, "}")) {
+                if (--depth < 0) return 0;
+            } else if (depth == 0 && tok_is(p, t, ";")) return 0;
+        } else if (depth == 0 && t->kind == TK_IDENT && tok_is(p, t, "in") && i > p->pos) return 1;
+    }
+    return 0;
+}
+
+static void note_declared_name(FParser *p, char *name, int storage);
+
+// `T x in seq)` or `auto (i, x) : enumerate(seq))`; turns `s` into S_FOREACH.
+// `cval` marks a pattern, `cval_hi` the `:` separator (checked against `enumerate`).
+static void parse_foreach_header(FParser *p, Stmt *s) {
+    s->kind = S_FOREACH;
+    Stmt *ds = st_new(p->a, S_DECL, here(p));
+    s->init = ds;
+    Decl *proto = dc_new(p->a, D_VAR, here(p));
+    int storage = 0;
+    TypeName *base = parse_specifiers(p, &storage, proto);
+    if (p->error) return;
+    if (storage & ~SC_REGISTER) {
+        error_at(p, cur(p), "a `for`-`in` variable cannot have a storage class");
+        return;
+    }
+    if (base->kind == TN_AUTO && is(p, "(")) {
+        // `auto (i, x)` / `auto (i, *x)`: `*` binds the element's address.
+        advance(p);
+        s->cval = 1;
+        while (!p->error) {
+            Loc nl = here(p);
+            int addr = accept(p, "*");
+            if (!is_ident(p)) {
+                error_at(p, cur(p), "expected a name in the `for` pattern, found %s", describe(p, cur(p)));
+                return;
+            }
+            Decl *d = dc_new(p->a, D_VAR, nl);
+            d->name = tok_text(p, cur(p));
+            d->loc = here(p);
+            advance(p);
+            TypeName *at = tn_new(p->a, TN_AUTO, base->loc);
+            at->quals = base->quals;
+            if (addr) {
+                TypeName *pt = tn_new(p->a, TN_PTR, nl);
+                pt->base = at;
+                at = pt;
+            }
+            d->tn = at;
+            pl_push(p->a, &ds->decls, d);
+            if (c::strcmp(d->name, "_") != 0) note_declared_name(p, d->name, 0);
+            if (!accept(p, ",")) break;
+        }
+        expect(p, ")");
+    } else {
+        Decl *d = dc_new(p->a, D_VAR, here(p));
+        char *name = null;
+        Loc nl = here(p);
+        TypeName *tn = parse_declarator(p, base, &name, &nl, d);
+        if (p->error) return;
+        if (!name) {
+            error_at(p, cur(p), "expected a variable name before `in`, found %s", describe(p, cur(p)));
+            return;
+        }
+        d->name = name;
+        d->loc = nl;
+        d->tn = tn;
+        pl_push(p->a, &ds->decls, d);
+        note_declared_name(p, name, 0);
+    }
+    if (p->error) return;
+    if (s->cval && is(p, ":")) {
+        s->cval_hi = 1;
+    } else if (!is(p, "in")) {
+        error_at(p, cur(p), "expected `in` after the `for` variable, found %s", describe(p, cur(p)));
+        return;
+    }
+    advance(p);
+    s->e = parse_expr(p);
+    expect(p, ")");
+}
+
+static Stmt *parse_stmt(FParser *p) {
+    FTok *t = cur(p);
+    Loc loc = tok_loc(t);
+    if (is(p, "{")) return parse_block(p);
+    if (accept(p, ";")) return st_new(p->a, S_EMPTY, loc);
+    if (t->kind == TK_IDENT) {
+        if (tok_is(p, t, "if")) {
+            advance(p);
+            Stmt *s = st_new(p->a, S_IF, loc);
+            expect(p, "(");
+            s->cond = parse_expr(p);
+            expect(p, ")");
+            s->body = parse_stmt(p);
+            if (accept(p, "else")) s->els = parse_stmt(p);
+            return s;
+        }
+        if (tok_is(p, t, "while")) {
+            advance(p);
+            Stmt *s = st_new(p->a, S_WHILE, loc);
+            expect(p, "(");
+            s->cond = parse_expr(p);
+            expect(p, ")");
+            s->body = parse_stmt(p);
+            return s;
+        }
+        if (tok_is(p, t, "do")) {
+            advance(p);
+            Stmt *s = st_new(p->a, S_DO, loc);
+            s->body = parse_stmt(p);
+            expect(p, "while");
+            expect(p, "(");
+            s->cond = parse_expr(p);
+            expect(p, ")");
+            expect(p, ";");
+            return s;
+        }
+        if (tok_is(p, t, "for")) {
+            advance(p);
+            Stmt *s = st_new(p->a, S_FOR, loc);
+            int shadow_mark = p->nshadow;
+            expect(p, "(");
+            if (for_header_has_in(p) && starts_decl(p)) {
+                parse_foreach_header(p, s);
+                s->body = parse_stmt(p);
+                p->nshadow = shadow_mark;
+                return s;
+            }
+            if (!accept(p, ";")) {
+                if (starts_decl(p)) {
+                    s->init = parse_decl_stmt(p);
+                } else {
+                    Stmt *e = st_new(p->a, S_EXPR, here(p));
+                    e->e = parse_expr(p);
+                    expect(p, ";");
+                    s->init = e;
+                }
+            }
+            if (!is(p, ";")) s->cond = parse_expr(p);
+            expect(p, ";");
+            if (!is(p, ")")) s->step = parse_expr(p);
+            expect(p, ")");
+            s->body = parse_stmt(p);
+            p->nshadow = shadow_mark;
+            return s;
+        }
+        if (tok_is(p, t, "switch")) {
+            advance(p);
+            Stmt *s = st_new(p->a, S_SWITCH, loc);
+            expect(p, "(");
+            s->cond = parse_expr(p);
+            expect(p, ")");
+            s->body = parse_stmt(p);
+            return s;
+        }
+        if (tok_is(p, t, "case")) {
+            advance(p);
+            Stmt *s = st_new(p->a, S_CASE, loc);
+            s->e = parse_cond(p);
+            if (accept(p, "...")) s->hi = parse_cond(p);
+            expect(p, ":");
+            if (is(p, "}")) s->body = st_new(p->a, S_EMPTY, here(p));
+            else s->body = parse_stmt(p);
+            return s;
+        }
+        if (tok_is(p, t, "default") && is_at(p, 1, ":")) {
+            p->pos += 2;
+            Stmt *s = st_new(p->a, S_DEFAULT, loc);
+            if (is(p, "}")) s->body = st_new(p->a, S_EMPTY, here(p));
+            else s->body = parse_stmt(p);
+            return s;
+        }
+        if (tok_is(p, t, "defer") && !path_is_type_at(p, 0) &&
+            (peek_at(p, 1)->kind == TK_IDENT || is_at(p, 1, "{") || is_at(p, 1, "::"))) {
+            advance(p);
+            Stmt *s = st_new(p->a, S_DEFER, loc);
+            s->body = parse_stmt(p);
+            return s;
+        }
+        if (tok_is(p, t, "break")) {
+            advance(p);
+            expect(p, ";");
+            return st_new(p->a, S_BREAK, loc);
+        }
+        if (tok_is(p, t, "continue")) {
+            advance(p);
+            expect(p, ";");
+            return st_new(p->a, S_CONTINUE, loc);
+        }
+        if (tok_is(p, t, "return")) {
+            advance(p);
+            Stmt *s = st_new(p->a, S_RETURN, loc);
+            if (!is(p, ";")) s->e = is(p, "{") ? parse_initializer(p) : parse_expr(p);
+            expect(p, ";");
+            return s;
+        }
+        if (tok_is(p, t, "goto")) {
+            advance(p);
+            Stmt *s = st_new(p->a, S_GOTO, loc);
+            if (is(p, "*")) {
+                advance(p);
+                s->e = parse_expr(p);
+                expect(p, ";");
+                return s;
+            }
+            if (!is_ident(p)) {
+                error_at(p, cur(p), "expected label name, found %s", describe(p, cur(p)));
+                return s;
+            }
+            s->label = tok_text(p, cur(p));
+            advance(p);
+            expect(p, ";");
+            return s;
+        }
+        if (is_at(p, 1, ":") && !is_keyword_text(p->src + t->start, (size_t)t->len)) {
+            Stmt *s = st_new(p->a, S_LABEL, loc);
+            s->label = tok_text(p, t);
+            p->pos += 2;
+            skip_attributes(p, null);
+            if (is(p, "}")) s->body = st_new(p->a, S_EMPTY, here(p));
+            else s->body = parse_stmt(p);
+            return s;
+        }
+        if (tok_is(p, t, "__asm__") || tok_is(p, t, "asm") || tok_is(p, t, "__asm")) {
+            error_at(p, t, "inline assembly is not supported");
+            return st_new(p->a, S_EMPTY, loc);
+        }
+    }
+    if (starts_decl(p)) return parse_decl_stmt(p);
+    // `Name x;` where Name is not a known type: parse a declaration and let the
+    // checker report the unknown type (with a suggestion).
+    FTok *t0 = cur(p);
+    FTok *t1 = peek_at(p, 1);
+    FTok *t2 = peek_at(p, 2);
+    if (t0->kind == TK_IDENT && t1->kind == TK_IDENT && !is_keyword_text(p->src + t0->start, (size_t)t0->len) &&
+        !is_keyword_text(p->src + t1->start, (size_t)t1->len) &&
+        (tok_is(p, t2, ";") || tok_is(p, t2, "=") || tok_is(p, t2, ",") || tok_is(p, t2, "["))) {
+        p->assume_type = p->pos + 1;
+        Stmt *d = parse_decl_stmt(p);
+        p->assume_type = 0;
+        return d;
+    }
+    Stmt *s = st_new(p->a, S_EXPR, loc);
+    s->e = parse_expr(p);
+    expect(p, ";");
+    return s;
+}
+
+// ---- Declarations ----
+
+static int tn_is_function(TypeName *t) {
+    return t && t->kind == TN_FUNC;
+}
+
+static void note_declared_name(FParser *p, char *name, int storage) {
+    if (!name) return;
+    if (storage & SC_TYPEDEF) {
+        nameset_add_qualified(p->types, p->ns_parts, p->n_ns_parts, name);
+        return;
+    }
+    if (nameset_has(p->types, name) || nameset_has(p->tags, name) || c::strcmp(name, "fn") == 0) push_shadow(p, name);
+}
+
+// `auto (a, b, _) = e;` declares a hidden temporary holding `e` followed by
+// `auto a = tmp.0; auto b = tmp.1;`. `_` skips an element.
+static void parse_destructure(FParser *p, PList *out, int top, TypeName *base, int storage) {
+    Loc ploc = here(p);
+    if (top) {
+        error_at(p, cur(p), "destructuring declarations are only allowed inside functions");
+        return;
+    }
+    advance(p);
+    Decl *hid = dc_new(p->a, D_VAR, ploc);
+    hid->name = fa_fmt(p->a, "__zc_tuple%d", p->pos);
+    hid->tn = base;
+    hid->storage = storage;
+    PList elems;
+    c::memset(&elems, 0, sizeof(PList));
+    int n = 0;
+    while (!p->error) {
+        if (!is_ident(p)) {
+            error_at(p, cur(p), "expected a name in the destructuring pattern, found %s", describe(p, cur(p)));
+            return;
+        }
+        FTok *nt = cur(p);
+        char *nm = tok_text(p, nt);
+        Loc nl = tok_loc(nt);
+        advance(p);
+        if (c::strcmp(nm, "_") != 0) {
+            Decl *d = dc_new(p->a, D_VAR, nl);
+            d->name = nm;
+            TypeName *at = tn_new(p->a, TN_AUTO, base->loc);
+            at->quals = base->quals;
+            d->tn = at;
+            d->storage = storage;
+            Expr *ref = ex_new(p->a, E_NAME, nl);
+            ref->name = hid->name;
+            Expr *m = ex_new(p->a, E_MEMBER, nl);
+            m->a = ref;
+            m->name = fa_fmt(p->a, "%d", n);
+            d->init = m;
+            pl_push(p->a, &elems, d);
+            note_declared_name(p, nm, 0);
+        }
+        n++;
+        if (!accept(p, ",")) break;
+    }
+    expect(p, ")");
+    if (p->error) return;
+    if (!is(p, "=")) {
+        error_at(p, cur(p), "expected `=` after the destructuring pattern, found %s", describe(p, cur(p)));
+        return;
+    }
+    advance(p);
+    hid->init = parse_assign(p);
+    hid->destructure = n;
+    expect(p, ";");
+    pl_push(p->a, out, hid);
+    for (int i = 0; i < elems.n; i++) pl_push(p->a, out, elems.v[i]);
+}
+
+static void parse_declaration(FParser *p, PList *out, int top) {
+    Loc loc = here(p);
+    FTok *first_tok = cur(p);
+    if (is(p, "_Static_assert") || is(p, "static_assert")) {
+        Decl *sa = dc_new(p->a, D_STATIC_ASSERT, loc);
+        advance(p);
+        expect(p, "(");
+        sa->init = parse_cond(p);
+        if (accept(p, ",") && cur(p)->kind == TK_STR) sa->path = parse_string(p)->str;
+        expect(p, ")");
+        expect(p, ";");
+        pl_push(p->a, out, sa);
+        return;
+    }
+    Decl *proto = dc_new(p->a, D_VAR, loc);
+    int storage = 0;
+    TypeName *base = parse_specifiers(p, &storage, proto);
+    if (p->error) return;
+    if (base->kind == TN_AUTO && is(p, "(")) {
+        parse_destructure(p, out, top, base, storage);
+        return;
+    }
+    // Tag declaration or definition with no declarators.
+    if (is(p, ";")) {
+        advance(p);
+        if ((base->kind == TN_STRUCT || base->kind == TN_UNION || base->kind == TN_ENUM)) {
+            Decl *d = base->def;
+            if (!d) {
+                d = dc_new(p->a, base->kind == TN_ENUM ? D_ENUM : D_RECORD, base->loc);
+                d->name = base->name;
+                d->is_union = base->kind == TN_UNION;
+                d->tn = base;
+            }
+            pl_push(p->a, out, d);
+        }
+        return;
+    }
+    if (base->def) pl_push(p->a, out, base->def);
+    while (!p->error) {
+        Decl *d = dc_new(p->a, D_VAR, here(p));
+        d->attr_aligned = proto->attr_aligned;
+        d->attr_unused = proto->attr_unused;
+        d->attr_weak = proto->attr_weak;
+        d->attr_noreturn = proto->attr_noreturn;
+        d->extra = proto->extra;
+        char *name = null;
+        Loc nl = here(p);
+        TypeName *t = parse_declarator(p, base, &name, &nl, d);
+        if (p->error) return;
+        if (!name) {
+            error_at(p, cur(p), "expected a declarator name, found %s", describe(p, cur(p)));
+            return;
+        }
+        d->name = name;
+        d->loc = nl;
+        d->tn = t;
+        d->storage = storage;
+        if (storage & SC_TYPEDEF) d->kind = D_TYPEDEF;
+        else if (tn_is_function(t)) d->kind = D_FUNC;
+        if (d->kind == D_FUNC && (storage & SC_STATIC) && c::strstr(name, "::") && c::strncmp(name, "c::", 3) != 0) {
+            // `static` on `Type::name` declares an associated function: no `self`, still exported.
+            d->assoc = 1;
+            d->storage &= ~SC_STATIC;
+            storage = d->storage;
+        }
+        note_declared_name(p, name, storage);
+        if (d->kind == D_FUNC && is(p, "{")) {
+            if (!top) {
+                error_at(p, cur(p), "function definitions are not allowed here");
+                return;
+            }
+            int shadow_mark = p->nshadow;
+            for (int i = 0; i < t->params.n; i++) {
+                Decl *pd = (Decl *)t->params.v[i];
+                note_declared_name(p, pd->name, 0);
+            }
+            d->body = parse_block(p);
+            d->has_body = 1;
+            if (p->pos > 0) {
+                FTok *last = &p->toks[p->pos - 1];
+                d->src_start = first_tok->start;
+                d->src_end = last->start + last->len;
+                d->src_line = first_tok->line;
+            }
+            p->nshadow = shadow_mark;
+            pl_push(p->a, out, d);
+            return;
+        }
+        if (accept(p, "=")) {
+            d->init = parse_initializer(p);
+        }
+        pl_push(p->a, out, d);
+        if (!accept(p, ",")) break;
+    }
+    expect(p, ";");
+}
+
+// `a::b::c`
+static char *parse_module_path(FParser *p) {
+    if (is(p, "::")) {
+        advance(p);
+        return fa_str(p->a, "::");
+    }
+    return parse_path(p);
+}
+
+// Token index just past the generic block whose `generic` keyword is token
+// `i`. Records the struct/union names it declares in `types` and `gens`, and
+// its function names (and, in nested blocks, method names) in `gens`.
+static int scan_generic(FParser *p, int i, FNameSet *types, FNameSet *gens, int nested) {
+    int k = i + 1;
+    int ad = 0;
+    for (; k < p->ntok; k++) {
+        FTok *t = &p->toks[k];
+        if (tok_is(p, t, "<")) ad++;
+        else if (tok_is(p, t, ">")) {
+            if (--ad == 0) { k++; break; }
+        } else if (tok_is(p, t, ">>")) {
+            ad -= 2;
+            if (ad <= 0) { k++; break; }
+        } else if (tok_is(p, t, "{") || tok_is(p, t, ";")) break;
+    }
+    if (k >= p->ntok) return k;
+    int braced = tok_is(p, &p->toks[k], "{");
+    if (braced) k++;
+    int depth = 0;
+    int paren = 0;
+    for (; k < p->ntok; k++) {
+        FTok *t = &p->toks[k];
+        if (t->kind == TK_PUNCT && t->len == 1) {
+            char ch = p->src[t->start];
+            if (ch == '{') depth++;
+            else if (ch == '}') {
+                if (depth == 0) return braced ? k + 1 : k;
+                depth--;
+                if (!braced && depth == 0 && !(k + 1 < p->ntok && tok_is(p, &p->toks[k + 1], ";"))) return k + 1;
+            } else if (ch == '(') paren++;
+            else if (ch == ')') paren--;
+            else if (ch == ';' && depth == 0 && paren == 0 && !braced) return k + 1;
+            continue;
+        }
+        if (depth || paren || t->kind != TK_IDENT) continue;
+        if (tok_is(p, t, "generic") && k + 1 < p->ntok && tok_is(p, &p->toks[k + 1], "<")) {
+            k = scan_generic(p, k, types, gens, 1) - 1;
+            continue;
+        }
+        if ((tok_is(p, t, "struct") || tok_is(p, t, "union")) && k + 1 < p->ntok && p->toks[k + 1].kind == TK_IDENT) {
+            char *name = tok_text(p, &p->toks[k + 1]);
+            if (types) nameset_add_qualified(types, p->ns_parts, p->n_ns_parts, name);
+            if (gens) nameset_add_qualified(gens, p->ns_parts, p->n_ns_parts, name);
+            k++;
+            continue;
+        }
+        if (gens && k + 1 < p->ntok && tok_is(p, &p->toks[k + 1], "(") && !is_keyword_text(p->src + t->start, (size_t)t->len)) {
+            int is_method = k >= 1 && tok_is(p, &p->toks[k - 1], "::");
+            if (!is_method) nameset_add_qualified(gens, p->ns_parts, p->n_ns_parts, tok_text(p, t));
+            else if (nested) nameset_add(gens, tok_text(p, t));
+        }
+    }
+    return k;
+}
+
+// Skips the body of an unexpanded generic block: `{ ... }` or one declaration.
+static void skip_generic_body(FParser *p) {
+    int depth = 0;
+    if (is(p, "{")) {
+        while (!p->error) {
+            if (cur(p)->kind == TK_EOF) {
+                error_at(p, cur(p), "expected `}` to close the `generic` block");
+                return;
+            }
+            if (is(p, "{")) depth++;
+            else if (is(p, "}") && --depth == 0) {
+                advance(p);
+                return;
+            }
+            advance(p);
+        }
+        return;
+    }
+    while (!p->error) {
+        if (cur(p)->kind == TK_EOF) {
+            error_at(p, cur(p), "expected a declaration after the `generic` parameters");
+            return;
+        }
+        if (is(p, "{")) depth++;
+        else if (is(p, "}")) {
+            depth--;
+            advance(p);
+            if (depth == 0 && !is(p, ";")) return;
+            continue;
+        } else if (is(p, ";") && depth == 0) {
+            advance(p);
+            return;
+        }
+        advance(p);
+    }
+}
+
+// `generic<T, U: constraint> { declarations }` or `generic<T> declaration`.
+// The body is parsed only when instantiating (p->expand); otherwise it is
+// skipped and kept as source text.
+static void parse_generic_block(FParser *p, PList *out) {
+    FTok *first = cur(p);
+    Loc loc = here(p);
+    advance(p);
+    advance(p);
+    Decl *g = dc_new(p->a, D_GENERIC, loc);
+    while (!p->error) {
+        if (!is_ident(p)) {
+            error_at(p, cur(p), "expected a type parameter name, found %s", describe(p, cur(p)));
+            return;
+        }
+        Decl *pd = dc_new(p->a, D_PARAM, here(p));
+        pd->name = tok_text(p, cur(p));
+        advance(p);
+        if (accept(p, ":")) {
+            char *cs = parse_path(p);
+            while (!p->error && accept(p, "+")) cs = fa_fmt(p->a, "%s+%s", cs, parse_path(p));
+            pd->path = cs;
+        }
+        for (int i = 0; i < g->members.n; i++) {
+            if (c::strcmp(((Decl *)g->members.v[i])->name, pd->name) == 0) {
+                error_at_loc(p, pd->loc, "duplicate type parameter");
+                return;
+            }
+        }
+        pl_push(p->a, &g->members, pd);
+        if (!accept(p, ",")) break;
+    }
+    expect_close_angle(p);
+    if (p->error) return;
+    int expand = p->expand;
+    p->expand = 0;
+    if (!expand) {
+        int from = p->pos;
+        skip_generic_body(p);
+        // Names of the methods it defines (`Owner::name(`), for importers' parsers.
+        mangle::StrBuf b; b.init();
+        for (int k = from; k + 3 < p->pos; k++) {
+            if (!tok_is(p, &p->toks[k + 1], "::") || !tok_is(p, &p->toks[k + 3], "(")) continue;
+            if (b.len) b.push(",");
+            b.push(tok_text(p, &p->toks[k + 2]));
+        }
+        g->path = fa_str(p->a, b.as_str());
+        b.drop();
+    } else {
+        if (!p->locals) p->locals = nameset_new(p->a);
+        for (int i = 0; i < g->members.n; i++) nameset_add(p->locals, ((Decl *)g->members.v[i])->name);
+        if (accept(p, "{")) {
+            while (!p->error && !is(p, "}")) {
+                if (cur(p)->kind == TK_EOF) {
+                    error_at(p, cur(p), "expected `}` to close the `generic` block");
+                    return;
+                }
+                if (accept(p, ";")) continue;
+                if (is(p, "generic") && is_at(p, 1, "<")) parse_generic_block(p, &g->inner);
+                else parse_declaration(p, &g->inner, 1);
+            }
+            expect(p, "}");
+        } else if (is(p, "generic") && is_at(p, 1, "<")) {
+            parse_generic_block(p, &g->inner);
+        } else {
+            parse_declaration(p, &g->inner, 1);
+        }
+    }
+    if (p->error) return;
+    FTok *last = &p->toks[p->pos - 1];
+    g->src_start = first->start;
+    g->src_end = last->start + last->len;
+    g->src_line = first->line;
+    g->src_col = first->col;
+    pl_push(p->a, out, g);
+}
+
+// `interface Name { prototypes }`: methods a constrained type must have;
+// `Self` is the type being checked.
+static void parse_interface(FParser *p, PList *out) {
+    FTok *first = cur(p);
+    advance(p);
+    Decl *d = dc_new(p->a, D_INTERFACE, here(p));
+    d->name = tok_text(p, cur(p));
+    advance(p);
+    expect(p, "{");
+    p->in_iface = 1;
+    while (!p->error && !is(p, "}")) {
+        if (cur(p)->kind == TK_EOF) {
+            error_at(p, cur(p), "expected `}` to close the `interface`");
+            break;
+        }
+        if (accept(p, ";")) continue;
+        int before = d->inner.n;
+        FTok *mt = cur(p);
+        parse_declaration(p, &d->inner, 1);
+        for (int i = before; i < d->inner.n && !p->error; i++) {
+            Decl *m = (Decl *)d->inner.v[i];
+            if (m->kind != D_FUNC || m->has_body || !m->name || c::strchr(m->name, ':')) {
+                error_at(p, mt, "an `interface` may only list method prototypes such as `int size();`");
+            }
+        }
+    }
+    p->in_iface = 0;
+    expect(p, "}");
+    accept(p, ";");
+    if (p->error) return;
+    FTok *last = &p->toks[p->pos - 1];
+    d->src_start = first->start;
+    d->src_end = last->start + last->len;
+    d->src_line = first->line;
+    d->src_col = first->col;
+    pl_push(p->a, out, d);
+}
+
+static void parse_toplevel(FParser *p) {
+    Unit *u = p->unit;
+    while (!p->error && cur(p)->kind != TK_EOF) {
+        Loc loc = here(p);
+        if (accept(p, ";")) continue;
+        if (is(p, "ns") && (is_at(p, 1, "::") || peek_at(p, 1)->kind == TK_IDENT) && !is_at(p, 1, "=")) {
+            advance(p);
+            Decl *d = dc_new(p->a, D_NS, loc);
+            d->path = parse_module_path(p);
+            expect(p, ";");
+            pl_push(p->a, &u->decls, d);
+            continue;
+        }
+        if (is(p, "import") && (peek_at(p, 1)->kind == TK_IDENT)) {
+            advance(p);
+            Decl *d = dc_new(p->a, D_IMPORT, loc);
+            d->path = parse_path(p);
+            if (accept(p, "as")) {
+                d->alias = parse_module_path(p);
+                if (d->alias && c::strcmp(d->alias, "::") != 0) {
+                    pl_push(p->a, &p->aliases, d->alias);
+                    pl_push(p->a, &p->aliases, d->path);
+                }
+            }
+            expect(p, ";");
+            pl_push(p->a, &u->decls, d);
+            continue;
+        }
+        if ((is(p, "cdep") && peek_at(p, 1)->kind == TK_STR) ||
+            (is(p, "export") && is_at(p, 1, "cdep"))) {
+            Decl *d = dc_new(p->a, D_CDEP, loc);
+            if (accept(p, "export")) d->exported = 1;
+            advance(p);
+            if (cur(p)->kind != TK_STR) {
+                error_at(p, cur(p), "expected a header name string");
+                return;
+            }
+            d->path = fa_strn(p->a, p->src + cur(p)->start + 1, (size_t)cur(p)->len - 2);
+            advance(p);
+            expect(p, ";");
+            pl_push(p->a, &u->decls, d);
+            continue;
+        }
+        if (is(p, "cextern") && is_at(p, 1, "{")) {
+            p->pos += 2;
+            int first = u->decls.n;
+            while (!p->error && !is(p, "}")) {
+                if (cur(p)->kind == TK_EOF) {
+                    error_at(p, cur(p), "expected `}` to close the `cextern` block");
+                    return;
+                }
+                if (accept(p, ";")) continue;
+                parse_declaration(p, &u->decls, 1);
+            }
+            expect(p, "}");
+            for (int i = first; i < u->decls.n; i++) {
+                Decl *d = (Decl *)u->decls.v[i];
+                if (d->kind != D_FUNC && d->kind != D_VAR) continue;
+                if (d->body) {
+                    error_at_loc(p, d->loc, "a `cextern` block may only declare C functions and variables, not define them");
+                    return;
+                }
+                if (!d->name || c::strchr(d->name, ':')) continue;
+                d->name = fa_fmt(p->a, "c::%s", d->name);
+                if (d->kind == D_VAR) d->storage |= SC_EXTERN;
+            }
+            continue;
+        }
+        if (is(p, "generic") && is_at(p, 1, "<")) {
+            parse_generic_block(p, &u->decls);
+            continue;
+        }
+        if (is(p, "interface") && peek_at(p, 1)->kind == TK_IDENT && is_at(p, 2, "{")) {
+            parse_interface(p, &u->decls);
+            continue;
+        }
+        if (is(p, "using") && is_at(p, 1, "namespace")) {
+            p->pos += 2;
+            Decl *d = dc_new(p->a, D_USING, loc);
+            d->path = parse_path(p);
+            expect(p, ";");
+            pl_push(p->a, &u->decls, d);
+            continue;
+        }
+        int first = u->decls.n;
+        p->at_top = 1;
+        parse_declaration(p, &u->decls, 1);
+        p->at_top = 0;
+        if (p->pending.n) {
+            // Generated declarations go before the declaration that produced them.
+            PList tail;
+            c::memset(&tail, 0, sizeof(PList));
+            for (int i = first; i < u->decls.n; i++) pl_push(p->a, &tail, u->decls.v[i]);
+            u->decls.n = first;
+            for (int i = 0; i < p->pending.n; i++) pl_push(p->a, &u->decls, p->pending.v[i]);
+            for (int i = 0; i < tail.n; i++) pl_push(p->a, &u->decls, tail.v[i]);
+            p->pending.n = 0;
+        }
+    }
+}
+
+// Struct tags may be used before their definition in Z; collect them first.
+static void prescan_tags(FParser *p) {
+    int depth = 0;
+    for (int i = 0; i + 1 < p->ntok; i++) {
+        FTok *t = &p->toks[i];
+        if (t->kind == TK_PUNCT && t->len == 1) {
+            char ch = p->src[t->start];
+            if (ch == '{') depth++;
+            else if (ch == '}' && depth > 0) depth--;
+            continue;
+        }
+        if (depth != 0) continue;
+        if (tok_is(p, t, "generic") && tok_is(p, &p->toks[i + 1], "<")) {
+            if (!p->types->gens) p->types->gens = nameset_new(p->a);
+            if (p->expand) {
+                if (!p->locals) p->locals = nameset_new(p->a);
+                i = scan_generic(p, i, p->locals, p->types->gens, 1) - 1;
+            } else {
+                i = scan_generic(p, i, p->types, p->types->gens, 0) - 1;
+            }
+            continue;
+        }
+        if (i == 0 && tok_is(p, t, "ns")) {
+            int j = i + 1;
+            int n = 0;
+            while (j < p->ntok && !tok_is(p, &p->toks[j], ";")) { if (p->toks[j].kind == TK_IDENT) n++; j++; }
+            p->ns_parts = (char **)fa_alloc(p->a, (size_t)(n ? n : 1) * sizeof(char *));
+            for (int k = i + 1; k < j; k++) {
+                if (p->toks[k].kind == TK_IDENT) p->ns_parts[p->n_ns_parts++] = tok_text(p, &p->toks[k]);
+            }
+            continue;
+        }
+        if (tok_is(p, t, "enum") && i + 3 < p->ntok && tok_is(p, &p->toks[i + 1], "class") &&
+            p->toks[i + 2].kind == TK_IDENT) {
+            nameset_add_qualified(p->tags, p->ns_parts, p->n_ns_parts, tok_text(p, &p->toks[i + 2]));
+        }
+        if (tok_is(p, t, "struct") && p->toks[i + 1].kind == TK_IDENT) {
+            FTok *n = &p->toks[i + 1];
+            FTok *after = &p->toks[i + 2];
+            if (i + 2 < p->ntok && (tok_is(p, after, "{") || tok_is(p, after, ";"))) {
+                nameset_add_qualified(p->tags, p->ns_parts, p->n_ns_parts, tok_text(p, n));
+            }
+        }
+    }
+}
+
+static void parser_init(FParser *p, FArena *a, const char *src, FNameSet *types) {
+    c::memset(p, 0, sizeof(FParser));
+    p->a = a;
+    p->src = src;
+    p->types = types ? types : nameset_new(a);
+    p->tags = nameset_new(a);
+}
+
+// Parses a whole prepared module. On failure returns null and sets *error
+// (arena string) and *eloc.
+Unit *parse_unit_at(FArena *a, const char *src, const char *file, int line_base, FNameSet *types, char **error, Loc *eloc);
+
+Unit *parse_unit(FArena *a, const char *src, const char *file, FNameSet *types, char **error, Loc *eloc) {
+    return parse_unit_at(a, src, file, 1, types, error, eloc);
+}
+
+// Parses `src` whose first line is line `line_base` of `file` (source carried
+// in a .sym file, such as an exported inline function).
+Unit *parse_unit_at(FArena *a, const char *src, const char *file, int line_base, FNameSet *types, char **error, Loc *eloc) {
+    FParser p;
+    parser_init(&p, a, src, types);
+    Unit *u = (Unit *)fa_alloc(a, sizeof(Unit));
+    u->arena = a;
+    u->source = src;
+    u->file = file;
+    p.unit = u;
+    tokenize(&p, src, file, line_base);
+    if (!p.error) {
+        prescan_tags(&p);
+        parse_toplevel(&p);
+    }
+    c::free(p.toks);
+    if (p.error) {
+        *error = p.error;
+        *eloc = p.err_loc;
+        return null;
+    }
+    // Generic bodies are parsed later with `types`; they need the struct tags too.
+    for (size_t i = 0; i < p.tags->cap; i++) {
+        if (p.tags->slots[i]) nameset_add(p.types, p.tags->slots[i]);
+    }
+    return u;
+}
+
+// Parses the source of a generic block for instantiation: its body
+// declarations land in ->inner, parsed with the block's parameters, `extra`
+// (parameters of enclosing blocks) and the block's struct names as types.
+Decl *parse_generic_instance(FArena *a, const char *src, const char *file, int line_base, FNameSet *types,
+                             char **extra, int nextra, char **error, Loc *eloc) {
+    FParser p;
+    parser_init(&p, a, src, types);
+    p.locals = nameset_new(a);
+    for (int i = 0; i < nextra; i++) nameset_add(p.locals, extra[i]);
+    p.expand = 1;
+    Unit *u = (Unit *)fa_alloc(a, sizeof(Unit));
+    u->arena = a;
+    u->source = src;
+    u->file = file;
+    p.unit = u;
+    tokenize(&p, src, file, line_base);
+    if (!p.error) {
+        prescan_tags(&p);
+        parse_toplevel(&p);
+    }
+    c::free(p.toks);
+    if (p.error) {
+        *error = p.error;
+        *eloc = p.err_loc;
+        return null;
+    }
+    for (int i = 0; i < u->decls.n; i++) {
+        Decl *d = (Decl *)u->decls.v[i];
+        if (d->kind == D_GENERIC) return d;
+    }
+    *error = fa_str(a, "expected a `generic` block");
+    eloc->file = file;
+    eloc->line = line_base;
+    eloc->col = 1;
+    return null;
+}
+
+// Parses the replacement list of a C function-like or object-like macro as
+// an expression. Parameters appear as E_NAME nodes; those listed as types in
+// `param_is_type` may also appear where a type is expected.
+static Expr *parse_macro_stmts(FArena *a, const char *body, char **params, int *param_is_type, int nparams,
+                               FNameSet *types) {
+    char *text = fa_fmt(a, "%s;", body);
+    FParser p;
+    parser_init(&p, a, text, types);
+    p.mparams = params;
+    p.mparam_is_type = param_is_type;
+    p.nmparams = nparams;
+    p.in_c_macro = 1;
+    tokenize(&p, text, "<macro>", 1);
+    Expr *e = null;
+    if (!p.error) {
+        Loc loc = tok_loc(cur(&p));
+        Stmt *blk = st_new(a, S_BLOCK, loc);
+        while (!p.error && cur(&p)->kind != TK_EOF) pl_push(a, &blk->items, parse_stmt(&p));
+        e = ex_new(a, E_STMTEXPR, loc);
+        e->body = blk;
+    }
+    c::free(p.toks);
+    return p.error ? null : e;
+}
+
+Expr *parse_macro_body(FArena *a, const char *body, char **params, int *param_is_type, int nparams,
+                       FNameSet *types, char **error) {
+    FParser p;
+    parser_init(&p, a, body, types);
+    p.mparams = params;
+    p.mparam_is_type = param_is_type;
+    p.nmparams = nparams;
+    p.in_c_macro = 1;
+    tokenize(&p, body, "<macro>", 1);
+    Expr *e = null;
+    if (!p.error) {
+        if (p.ntok == 0) {
+            error_at(&p, cur(&p), "empty macro");
+        } else if (starts_type_at(&p, 0) && !is(&p, "(")) {
+            TypeName *tn = parse_type_name(&p);
+            e = ex_new(a, E_TYPE, tn->loc);
+            e->tn = tn;
+        } else {
+            e = parse_expr(&p);
+        }
+        if (!p.error && cur(&p)->kind != TK_EOF) error_at(&p, cur(&p), "unexpected %s", describe(&p, cur(&p)));
+    }
+    c::free(p.toks);
+    if (p.error) {
+        // Statement-like bodies (`do { } while (0)`, `{ ... }`, `a; b`) become
+        // a void statement expression.
+        Expr *st = parse_macro_stmts(a, body, params, param_is_type, nparams, types);
+        if (st) return st;
+        *error = p.error;
+        return null;
+    }
+    return e;
+}

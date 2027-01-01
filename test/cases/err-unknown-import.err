@@ -1,0 +1,2 @@
+error: could not load metadata for import 'nosuch::module'
+ --> ./src/main.z:2:1

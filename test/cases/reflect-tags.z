@@ -1,0 +1,69 @@
+// @backends: llvm c native
+import z::io;
+import z::reflect;
+
+enum class Mode { Off, On = 4, Auto };
+
+struct Tree {
+    int value `json:"value" db:"val,pk"`;
+    struct Tree *left `json:"left,omitempty"`;
+    struct Tree *right;
+    unsigned int bits : 4 `json:"bits"`;
+    Mode mode;
+    char label[8];
+};
+
+void inspect(...args) {
+    reflect::Any v = args.at(0);
+    const reflect::TypeInfo *t = v.type;
+    io::printf("%s pointer=%d struct=%d\n", t->display, reflect::is_pointer(t), reflect::is_struct(t));
+    if (reflect::is_pointer(t)) {
+        v = reflect::deref(v);
+        t = v.type;
+    }
+    for (unsigned int i = 0; i < t->count; i++) {
+        const reflect::Field *f = &t->fields[i];
+        char json[32];
+        int has = reflect::tag(f, "json", json, sizeof(json));
+        io::printf("  %-6s tag=%-34s json=%d:%-15s omitempty=%d pk=%d\n", f->name, f->tag ? f->tag : "-", has, json,
+                   reflect::tag_option(f, "json", "omitempty"), reflect::tag_option(f, "db", "pk"));
+    }
+}
+
+int c::main() {
+    Tree leaf = {};
+    Tree root = {};
+    root.value = 1;
+    root.left = &leaf;
+    inspect(root);
+    inspect(&root);
+
+    // Records behind pointers carry their fields too (self-reference included).
+    const reflect::TypeInfo *lt = reflect::type_of(root.left);
+    io::printf("%s -> %s with %u fields; left.left -> %u fields\n", lt->display, lt->elem->display, lt->elem->count,
+               lt->elem->fields[1].type->elem->count);
+
+    // Setters through Any views.
+    reflect::Any r = reflect::make(reflect::type_of(root), &root);
+    reflect::set_int(reflect::field_named(r, "value"), 42);
+    reflect::set_field_int(r, 3, 9);
+    reflect::set_str(reflect::field_named(r, "label"), "a much too long label");
+    long long on;
+    reflect::enum_value(reflect::field_named(r, "mode").type, "Auto", &on);
+    reflect::set_int(reflect::field_named(r, "mode"), on);
+    io::println("{} {} {} {} {}", root.value, root.bits, root.label, root.mode,
+                     reflect::enum_name(reflect::type_of(root.mode), 4));
+    double d = 0;
+    reflect::set_float(reflect::make(reflect::type_of(d), &d), 2.5);
+    int arr[5];
+    int s[:] = arr[1:4];
+    io::println("{} {} {} {} {}", d, reflect::len(reflect::field_named(r, "label")),
+                     reflect::len(reflect::make(reflect::type_of(s), &s)), reflect::is_slice(reflect::type_of(s)),
+                     reflect::is_enum(reflect::type_of(root.mode)));
+
+    const char *v;
+    size_t n;
+    int found = reflect::tag_lookup("a:\"1\" b:\"x \\\"y\\\"\"", "b", &v, &n);
+    io::printf("%d %.*s %d\n", found, (int)n, v, reflect::tag_lookup("a:\"1\"", "c", &v, &n));
+    return 0;
+}

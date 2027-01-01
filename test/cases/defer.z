@@ -1,0 +1,46 @@
+// @backends: llvm c native
+import z::io;
+
+int counter = 0;
+
+void note(const char *what) {
+    io::printf("  %s\n", what);
+}
+
+int early(int x) {
+    defer note("early: cleanup 1");
+    defer {
+        note("early: cleanup 2");
+        counter++;
+    }
+    if (x > 0) return x * 10;
+    note("early: fell through");
+    return -1;
+}
+
+struct Pair { int a; int b; };
+
+Pair snapshot() {
+    Pair p = {1, 2};
+    defer p.a = 99;
+    return p;
+}
+
+int c::main() {
+    io::printf("ret %d\n", early(4));
+    io::printf("ret %d\n", early(0));
+    for (int i = 0; i < 4; i++) {
+        defer io::printf("  end of iteration %d\n", i);
+        if (i == 1) continue;
+        if (i == 3) break;
+        note("body");
+    }
+    {
+        defer note("inner block closes");
+        note("in block");
+    }
+    int v = ({ defer note("stmt-expr closes"); 7; });
+    Pair p = snapshot();
+    io::printf("v=%d pair=%d,%d counter=%d\n", v, p.a, p.b, counter);
+    return 0;
+}

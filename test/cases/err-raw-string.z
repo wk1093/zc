@@ -1,0 +1,6 @@
+// @backends: llvm c native
+// @error
+int c::main() {
+    const char *s = `not a field tag`;
+    return 0;
+}

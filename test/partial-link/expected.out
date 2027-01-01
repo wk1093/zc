@@ -1,0 +1,2 @@
+native: exit 42, only used_fn linked
+native --static: exit 42, only used_fn linked

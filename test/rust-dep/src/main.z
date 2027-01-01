@@ -1,0 +1,26 @@
+import rust::mathffi;
+import rust::geo;
+import rust::geo::shapes;
+import z::io;
+import z::string;
+import z::vec;
+
+int twice(int x) { return x * 2; }
+
+int c::main() {
+    mathffi::Point p = {19, 23};
+    io::println("{}", mathffi::rust_sum(p));
+
+    shapes::Rect r = shapes::Rect::new(2, 3);
+    r.scale(2);
+    io::println("{} {} {}", r.area(), r.w(), r.unit() == shapes::Unit::Small);
+    r.free();
+    string::String g = geo::greet("z");
+    io::println("{}", g.as_str());
+    g.free();
+    io::println("{} {}", geo::parse("12").val, geo::parse("x").errmsg);
+    io::println("{}", geo::apply(twice, 21));
+    vec::Vec<string::String> ws = geo::words("a bc");
+    io::println("{} {}", ws.length, ws.data[1].as_str());
+    return 0;
+}

@@ -1,0 +1,4 @@
+[project]
+name = native_o3
+target = exe
+output = native_o3

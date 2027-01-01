@@ -1,0 +1,8 @@
+[project]
+name = preprocessorerror
+target = exe
+output = preprocessorerror
+
+[build]
+src = src
+out = build

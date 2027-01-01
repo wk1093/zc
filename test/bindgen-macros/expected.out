@@ -1,0 +1,12 @@
+macros disabled by default
+ADD
+LIMIT
+POINT
+STRINGIFY
+ADD
+LIMIT
+LITERAL
+NOT_LISTED
+POINT
+STRINGIFY
+8 hello 8 7 7

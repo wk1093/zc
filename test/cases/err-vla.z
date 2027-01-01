@@ -1,0 +1,13 @@
+// @backends: llvm c native
+// @error
+int f(int n) {
+    switch (n) {
+    case 0:;
+        int a[n + 1];
+        a[0] = 1;
+    case 1:
+        return 2;
+    }
+    return 0;
+}
+int c::main() { return f(0); }

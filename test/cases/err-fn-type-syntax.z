@@ -1,0 +1,5 @@
+// @error
+
+int apply(fn(int) -> int f, int x) { return f(x); }
+
+int c::main() { return 0; }

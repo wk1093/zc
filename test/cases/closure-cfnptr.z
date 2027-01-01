@@ -1,0 +1,34 @@
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef int (*BinOp)(int, int);
+
+struct Handler {
+    void (*on_event)(int code);
+};
+
+static BinOp op = fn(int a, int b) { return a * b; };
+
+static int apply(BinOp f, int a, int b) {
+    return f(a, b);
+}
+
+int c::main() {
+    printf("%d\n", apply(fn(int a, int b) { return a + b; }, 3, 4));
+    printf("%d\n", op(6, 7));
+
+    Handler h;
+    h.on_event = fn(int code) { printf("event %d\n", code); };
+    h.on_event(5);
+
+    int xs[] = {5, 2, 9, 1, 7};
+    qsort(xs, 5, sizeof(int), fn(const void *a, const void *b) {
+        return *(const int *)a - *(const int *)b;
+    });
+    for (int i = 0; i < 5; i++) printf("%d ", xs[i]);
+    printf("\n");
+
+    int (*sub)(int, int) = (int (*)(int, int))fn(int a, int b) { return a - b; };
+    printf("%d\n", sub(10, 3));
+    return 0;
+}

@@ -1,0 +1,11 @@
+// @error
+// @implicit_casts
+struct Meters { double v; };
+
+implicit Meters from_double(double v) { Meters m = {v}; return m; }
+implicit Meters from_double_too(double v) { Meters m = {v * 2}; return m; }
+
+int c::main() {
+    Meters m = 1.0;
+    return 0;
+}

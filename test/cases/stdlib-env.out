@@ -1,0 +1,15 @@
+one true
+two=2
+listed Z_TEST_VAR=two=2
+found 1
+0 false unset
+unset again ok 1
+invalid environment variable name
+invalid environment variable name
+home /home/someone
+cannot determine the home directory
+config /xdg/config
+config /home/someone/.config
+cache /home/someone/.cache
+temp /var/tmp
+exe absolute 1 exists 1

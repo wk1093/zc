@@ -1,0 +1,8 @@
+// @backends: llvm c native
+cextern {
+    int printf(const char *fmt, ...);
+    int abs(int);
+    unsigned long strlen(const char *s);
+    struct tm;
+}
+int c::main() { c::printf("hi %d %lu\n", c::abs(-3), c::strlen("four")); return 0; }

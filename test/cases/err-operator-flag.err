@@ -1,0 +1,2 @@
+error: defining operator overloads is not enabled for this project
+  = help: add `operators = true` to the `[build]` section of project.zproj

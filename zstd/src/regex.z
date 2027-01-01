@@ -1,0 +1,1348 @@
+// Regular expressions.
+//
+// `Regex::compile` turns a pattern into a program for a Pike VM, which runs in
+// time linear in the text (no catastrophic backtracking) and reports the
+// leftmost match, preferring earlier alternatives and greedy repeats the way
+// Perl-style engines do. Matching works on bytes: UTF-8 text passes through,
+// but `.` and classes match single bytes.
+//
+// Syntax:
+//   x  .  [abc]  [^a-z]  [[:alpha:]]   literal, any byte but \n, classes
+//   \d \D \w \W \s \S                   digit, word, space classes (also inside [...])
+//   \n \t \r \f \v \0 \xHH \.           escapes
+//   ^  $  \A  \z  \b  \B                line/text anchors, word boundary
+//   xy  x|y  (x)  (?:x)  (?<name>x)     concatenation, alternation, groups
+//   x*  x+  x?  x{n}  x{n,}  x{n,m}     repeats; a trailing `?` makes them lazy
+//   (?ims)  (?i:x)                      flags: case-insensitive, multiline ^/$, `.` matches \n
+
+import z;
+import z::string;
+import z::vec;
+import cstring;
+
+/// @brief Compile flags for `Regex::compile_with`; combine as `(int)Flags::ICASE | (int)Flags::DOTALL`.
+/// The same flags can be set inline with `(?ims)`.
+enum Flags {
+    /// Letters match either case.
+    ICASE = 1,
+    /// `^` and `$` also match at line starts and ends.
+    MULTILINE = 2,
+    /// `.` also matches `\n`.
+    DOTALL = 4,
+};
+
+#define RE_MAX_REPEAT 1000
+#define RE_MAX_INSTS 100000
+
+// Instructions.
+#define OP_CHAR   0   // x: byte
+#define OP_CHARI  1   // x: lower-case byte; matches either case
+#define OP_ANY    2   // any byte
+#define OP_ANYNL  3   // any byte but \n
+#define OP_CLASS  4   // x: class index
+#define OP_SPLIT  5   // try x, then y
+#define OP_JMP    6   // x: target
+#define OP_SAVE   7   // x: capture slot
+#define OP_ASSERT 8   // x: AS_* kind
+#define OP_MATCH  9
+
+#define AS_TEXT_START 0
+#define AS_TEXT_END   1
+#define AS_LINE_START 2
+#define AS_LINE_END   3
+#define AS_WORD       4
+#define AS_NOT_WORD   5
+
+struct Inst {
+    int op;
+    int x;
+    int y;
+};
+
+/// @brief A compiled regular expression. Free it with `free()`.
+/// @note A `Regex` is read-only once compiled, so one value can be shared by several threads.
+struct Regex {
+    Inst *prog;
+    int ninst;
+    unsigned int *classes;   // 8 words (256 bits) per class
+    int nclasses;
+    int ngroups;             // capture groups, counting group 0 (the whole match)
+    char **names;            // [ngroups]; null for unnamed groups
+    int anchored;            // can only match at the search start
+    int first_byte;          // every match starts with this byte, or -1
+};
+
+/// @brief One match: byte offsets into the searched text and the matched slice.
+struct Match {
+    size_t start;
+    size_t end;
+    str text;
+};
+
+// ---- Error text ----
+
+static _Thread_local char re_error[160];
+
+static const char *re_fail(const char *what, size_t at) {
+    char *out = re_error;
+    size_t cap = sizeof(re_error);
+    const char *head = "regex: ";
+    size_t n = 0;
+    for (const char *p = head; *p && n + 1 < cap; p++) out[n++] = *p;
+    for (const char *p = what; *p && n + 1 < cap; p++) out[n++] = *p;
+    const char *mid = " at offset ";
+    for (const char *p = mid; *p && n + 1 < cap; p++) out[n++] = *p;
+    char digits[24];
+    int nd = 0;
+    do { digits[nd++] = (char)('0' + at % 10); at /= 10; } while (at && nd < 23);
+    while (nd && n + 1 < cap) out[n++] = digits[--nd];
+    out[n] = 0;
+    return out;
+}
+
+// ---- Character helpers ----
+
+static int re_lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+static int re_upper(int c) { return c >= 'a' && c <= 'z' ? c - 32 : c; }
+static int re_is_word(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+static void bits_set(unsigned int *bits, int c) { bits[c >> 5] |= 1u << (c & 31); }
+static int bits_has(const unsigned int *bits, int c) { return (bits[c >> 5] >> (c & 31)) & 1; }
+
+static void bits_range(unsigned int *bits, int lo, int hi) {
+    for (int c = lo; c <= hi; c++) bits_set(bits, c);
+}
+
+// Adds a named class (d, w, s and their negations) to `bits`.
+static void bits_escape(unsigned int *bits, int e) {
+    unsigned int tmp[8];
+    for (int i = 0; i < 8; i++) tmp[i] = 0;
+    int lower = re_lower(e);
+    if (lower == 'd') bits_range(tmp, '0', '9');
+    else if (lower == 'w') {
+        bits_range(tmp, 'a', 'z');
+        bits_range(tmp, 'A', 'Z');
+        bits_range(tmp, '0', '9');
+        bits_set(tmp, '_');
+    } else if (lower == 's') {
+        bits_set(tmp, ' ');
+        bits_range(tmp, '\t', '\r');   // \t \n \v \f \r
+    }
+    int negate = e != lower;
+    for (int i = 0; i < 8; i++) bits[i] |= negate ? ~tmp[i] : tmp[i];
+}
+
+static int posix_class(unsigned int *bits, const char *name, size_t n) {
+    unsigned int tmp[8];
+    for (int i = 0; i < 8; i++) tmp[i] = 0;
+    if (n == 5 && cstring::memcmp(name, "alpha", 5) == 0) { bits_range(tmp, 'a', 'z'); bits_range(tmp, 'A', 'Z'); }
+    else if (n == 5 && cstring::memcmp(name, "digit", 5) == 0) bits_range(tmp, '0', '9');
+    else if (n == 5 && cstring::memcmp(name, "alnum", 5) == 0) { bits_range(tmp, 'a', 'z'); bits_range(tmp, 'A', 'Z'); bits_range(tmp, '0', '9'); }
+    else if (n == 5 && cstring::memcmp(name, "upper", 5) == 0) bits_range(tmp, 'A', 'Z');
+    else if (n == 5 && cstring::memcmp(name, "lower", 5) == 0) bits_range(tmp, 'a', 'z');
+    else if (n == 5 && cstring::memcmp(name, "space", 5) == 0) { bits_set(tmp, ' '); bits_range(tmp, '\t', '\r'); }
+    else if (n == 5 && cstring::memcmp(name, "blank", 5) == 0) { bits_set(tmp, ' '); bits_set(tmp, '\t'); }
+    else if (n == 5 && cstring::memcmp(name, "punct", 5) == 0) {
+        bits_range(tmp, '!', '/'); bits_range(tmp, ':', '@'); bits_range(tmp, '[', '`'); bits_range(tmp, '{', '~');
+    }
+    else if (n == 5 && cstring::memcmp(name, "print", 5) == 0) bits_range(tmp, ' ', '~');
+    else if (n == 5 && cstring::memcmp(name, "graph", 5) == 0) bits_range(tmp, '!', '~');
+    else if (n == 5 && cstring::memcmp(name, "cntrl", 5) == 0) { bits_range(tmp, 0, 31); bits_set(tmp, 127); }
+    else if (n == 6 && cstring::memcmp(name, "xdigit", 6) == 0) { bits_range(tmp, '0', '9'); bits_range(tmp, 'a', 'f'); bits_range(tmp, 'A', 'F'); }
+    else if (n == 4 && cstring::memcmp(name, "word", 4) == 0) bits_escape(tmp, 'w');
+    else return 0;
+    for (int i = 0; i < 8; i++) bits[i] |= tmp[i];
+    return 1;
+}
+
+// ---- Parser: pattern -> syntax tree ----
+
+#define N_EMPTY  0
+#define N_CHAR   1   // a: byte, b: case-insensitive
+#define N_ANY    2   // a: matches \n too
+#define N_CLASS  3   // a: class index
+#define N_CAT    4   // children
+#define N_ALT    5   // children
+#define N_GROUP  6   // a: capture index or -1; child
+#define N_REPEAT 7   // a: min, b: max (-1 unbounded), c: greedy; child
+#define N_ASSERT 8   // a: AS_* kind
+
+struct Node {
+    int kind;
+    int a;
+    int b;
+    int c;
+    int child;   // first child, or -1
+    int last;    // last child, or -1
+    int next;    // next sibling, or -1
+};
+
+struct Parser {
+    const char *p;
+    size_t len;
+    size_t pos;
+    Node *nodes;
+    int nnodes;
+    int ncap;
+    unsigned int *classes;
+    int nclasses;
+    int class_cap;
+    int ngroups;
+    char **names;
+    int names_cap;
+    int flags;
+    int depth;
+    const char *error;
+};
+
+static int parse_alt(Parser *ps);
+
+static int node_new(Parser *ps, int kind) {
+    if (ps->nnodes == ps->ncap) {
+        int cap = ps->ncap ? ps->ncap * 2 : 32;
+        Node *grown = (Node *)z::realloc(ps->nodes, (size_t)cap * sizeof(Node));
+        if (!grown) {
+            ps->error = re_fail("out of memory", ps->pos);
+            return -1;
+        }
+        ps->nodes = grown;
+        ps->ncap = cap;
+    }
+    Node *n = &ps->nodes[ps->nnodes];
+    n->kind = kind;
+    n->a = 0;
+    n->b = 0;
+    n->c = 0;
+    n->child = -1;
+    n->last = -1;
+    n->next = -1;
+    return ps->nnodes++;
+}
+
+static void node_add(Parser *ps, int parent, int child) {
+    Node *p = &ps->nodes[parent];
+    if (p->last < 0) p->child = child;
+    else ps->nodes[p->last].next = child;
+    p->last = child;
+}
+
+static int class_new(Parser *ps) {
+    if (ps->nclasses == ps->class_cap) {
+        int cap = ps->class_cap ? ps->class_cap * 2 : 8;
+        unsigned int *grown = (unsigned int *)z::realloc(ps->classes, (size_t)cap * 8 * sizeof(unsigned int));
+        if (!grown) {
+            ps->error = re_fail("out of memory", ps->pos);
+            return -1;
+        }
+        ps->classes = grown;
+        ps->class_cap = cap;
+    }
+    unsigned int *bits = &ps->classes[ps->nclasses * 8];
+    for (int i = 0; i < 8; i++) bits[i] = 0;
+    return ps->nclasses++;
+}
+
+static int class_node(Parser *ps, int cls) {
+    int n = node_new(ps, N_CLASS);
+    if (n >= 0) ps->nodes[n].a = cls;
+    return n;
+}
+
+static int char_node(Parser *ps, int c) {
+    int n = node_new(ps, N_CHAR);
+    if (n < 0) return -1;
+    int fold = (ps->flags & (int)Flags::ICASE) && re_lower(c) != re_upper(c);
+    ps->nodes[n].a = fold ? re_lower(c) : c;
+    ps->nodes[n].b = fold;
+    return n;
+}
+
+static int hex_value(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+// Decodes a single-byte escape (after the backslash) at ps->pos; -1 if it is
+// not one. Advances past it.
+static int escape_byte(Parser *ps) {
+    int e = (unsigned char)ps->p[ps->pos];
+    if (e == 'n') { ps->pos++; return '\n'; }
+    if (e == 't') { ps->pos++; return '\t'; }
+    if (e == 'r') { ps->pos++; return '\r'; }
+    if (e == 'f') { ps->pos++; return '\f'; }
+    if (e == 'v') { ps->pos++; return '\v'; }
+    if (e == '0') { ps->pos++; return 0; }
+    if (e == 'x') {
+        int hi = ps->pos + 1 < ps->len ? hex_value((unsigned char)ps->p[ps->pos + 1]) : -1;
+        int lo = ps->pos + 2 < ps->len ? hex_value((unsigned char)ps->p[ps->pos + 2]) : -1;
+        if (hi < 0 || lo < 0) return -2;
+        ps->pos += 3;
+        return hi * 16 + lo;
+    }
+    if ((e >= 'a' && e <= 'z') || (e >= 'A' && e <= 'Z') || (e >= '0' && e <= '9')) return -1;
+    ps->pos++;
+    return e;   // escaped punctuation stands for itself
+}
+
+static void class_add_byte(Parser *ps, unsigned int *bits, int c) {
+    bits_set(bits, c);
+    if (ps->flags & (int)Flags::ICASE) {
+        bits_set(bits, re_lower(c));
+        bits_set(bits, re_upper(c));
+    }
+}
+
+// One class item's byte for a range end: a literal or a single-byte escape.
+static int class_byte(Parser *ps) {
+    if (ps->p[ps->pos] != '\\') return (unsigned char)ps->p[ps->pos++];
+    ps->pos++;
+    if (ps->pos >= ps->len) return -2;
+    int b = escape_byte(ps);
+    return b;
+}
+
+static int parse_class(Parser *ps) {
+    size_t open = ps->pos;
+    ps->pos++;   // [
+    int cls = class_new(ps);
+    if (cls < 0) return -1;
+    int negate = 0;
+    if (ps->pos < ps->len && ps->p[ps->pos] == '^') { negate = 1; ps->pos++; }
+    int first = 1;
+    for (;;) {
+        if (ps->pos >= ps->len) {
+            ps->error = re_fail("missing ']'", open);
+            return -1;
+        }
+        unsigned int *bits = &ps->classes[cls * 8];
+        char ch = ps->p[ps->pos];
+        if (ch == ']' && !first) { ps->pos++; break; }
+        first = 0;
+        if (ch == '[' && ps->pos + 1 < ps->len && ps->p[ps->pos + 1] == ':') {
+            size_t name = ps->pos + 2;
+            size_t end = name;
+            while (end + 1 < ps->len && !(ps->p[end] == ':' && ps->p[end + 1] == ']')) end++;
+            if (end + 1 >= ps->len || !posix_class(bits, ps->p + name, end - name)) {
+                ps->error = re_fail("unknown POSIX class", ps->pos);
+                return -1;
+            }
+            ps->pos = end + 2;
+            continue;
+        }
+        if (ch == '\\' && ps->pos + 1 < ps->len) {
+            int e = (unsigned char)ps->p[ps->pos + 1];
+            int lower = re_lower(e);
+            if (lower == 'd' || lower == 'w' || lower == 's') {
+                bits_escape(bits, e);
+                ps->pos += 2;
+                continue;
+            }
+        }
+        size_t at = ps->pos;
+        int lo = class_byte(ps);
+        if (lo < 0) {
+            ps->error = re_fail(lo == -2 ? "bad \\x escape" : "unknown escape in class", at);
+            return -1;
+        }
+        int hi = lo;
+        if (ps->pos + 1 < ps->len && ps->p[ps->pos] == '-' && ps->p[ps->pos + 1] != ']') {
+            ps->pos++;
+            at = ps->pos;
+            hi = class_byte(ps);
+            if (hi < 0) {
+                ps->error = re_fail(hi == -2 ? "bad \\x escape" : "unknown escape in class", at);
+                return -1;
+            }
+            if (hi < lo) {
+                ps->error = re_fail("invalid class range", at);
+                return -1;
+            }
+        }
+        for (int c = lo; c <= hi; c++) class_add_byte(ps, bits, c);
+    }
+    if (negate) {
+        unsigned int *bits = &ps->classes[cls * 8];
+        for (int i = 0; i < 8; i++) bits[i] = ~bits[i];
+    }
+    return class_node(ps, cls);
+}
+
+static int escape_class_node(Parser *ps, int e) {
+    int cls = class_new(ps);
+    if (cls < 0) return -1;
+    bits_escape(&ps->classes[cls * 8], e);
+    return class_node(ps, cls);
+}
+
+static int assert_node(Parser *ps, int kind) {
+    int n = node_new(ps, N_ASSERT);
+    if (n >= 0) ps->nodes[n].a = kind;
+    return n;
+}
+
+static int parse_flags(Parser *ps, int *flags) {
+    int on = 1;
+    while (ps->pos < ps->len) {
+        char ch = ps->p[ps->pos];
+        int bit = ch == 'i' ? (int)Flags::ICASE : ch == 'm' ? (int)Flags::MULTILINE : ch == 's' ? (int)Flags::DOTALL : 0;
+        if (ch == '-') on = 0;
+        else if (bit) *flags = on ? (*flags | bit) : (*flags & ~bit);
+        else return 1;
+        ps->pos++;
+    }
+    return 1;
+}
+
+static int parse_group(Parser *ps) {
+    size_t open = ps->pos;
+    ps->pos++;   // (
+    int saved = ps->flags;
+    int index = -1;
+    if (ps->pos < ps->len && ps->p[ps->pos] == '?') {
+        ps->pos++;
+        char ch = ps->pos < ps->len ? ps->p[ps->pos] : 0;
+        if (ch == ':') {
+            ps->pos++;
+        } else if (ch == '<' || (ch == 'P' && ps->pos + 1 < ps->len && ps->p[ps->pos + 1] == '<')) {
+            ps->pos += ch == 'P' ? 2 : 1;
+            size_t start = ps->pos;
+            while (ps->pos < ps->len && re_is_word((unsigned char)ps->p[ps->pos])) ps->pos++;
+            if (ps->pos == start || ps->pos >= ps->len || ps->p[ps->pos] != '>') {
+                ps->error = re_fail("bad group name", start);
+                return -1;
+            }
+            index = ps->ngroups++;
+            if (ps->ngroups > ps->names_cap) {
+                int cap = ps->names_cap ? ps->names_cap * 2 : 8;
+                while (cap < ps->ngroups) cap *= 2;
+                char **grown = (char **)z::realloc(ps->names, (size_t)cap * sizeof(char *));
+                if (!grown) {
+                    ps->error = re_fail("out of memory", start);
+                    return -1;
+                }
+                for (int i = ps->names_cap; i < cap; i++) grown[i] = null;
+                ps->names = grown;
+                ps->names_cap = cap;
+            }
+            ps->names[index] = string::ndup(ps->p + start, ps->pos - start);
+            ps->pos++;   // >
+        } else {
+            int flags = ps->flags;
+            parse_flags(ps, &flags);
+            ch = ps->pos < ps->len ? ps->p[ps->pos] : 0;
+            if (ch == ')') {
+                // `(?i)` sets the flags for the rest of the enclosing group.
+                ps->pos++;
+                ps->flags = flags;
+                return node_new(ps, N_EMPTY);
+            }
+            if (ch != ':') {
+                ps->error = re_fail("unknown group syntax", open);
+                return -1;
+            }
+            ps->pos++;
+            ps->flags = flags;
+        }
+    } else {
+        index = ps->ngroups++;
+    }
+    if (++ps->depth > 1000) {
+        ps->error = re_fail("groups nested too deeply", open);
+        return -1;
+    }
+    int inner = parse_alt(ps);
+    ps->depth--;
+    if (inner < 0) return -1;
+    if (ps->pos >= ps->len || ps->p[ps->pos] != ')') {
+        ps->error = re_fail("missing ')'", open);
+        return -1;
+    }
+    ps->pos++;
+    ps->flags = saved;
+    int g = node_new(ps, N_GROUP);
+    if (g < 0) return -1;
+    ps->nodes[g].a = index;
+    ps->nodes[g].child = inner;
+    return g;
+}
+
+static int parse_atom(Parser *ps) {
+    char ch = ps->p[ps->pos];
+    if (ch == '(') return parse_group(ps);
+    if (ch == '[') return parse_class(ps);
+    if (ch == '.') {
+        ps->pos++;
+        int n = node_new(ps, N_ANY);
+        if (n >= 0) ps->nodes[n].a = (ps->flags & (int)Flags::DOTALL) != 0;
+        return n;
+    }
+    if (ch == '^') {
+        ps->pos++;
+        return assert_node(ps, (ps->flags & (int)Flags::MULTILINE) ? AS_LINE_START : AS_TEXT_START);
+    }
+    if (ch == '$') {
+        ps->pos++;
+        return assert_node(ps, (ps->flags & (int)Flags::MULTILINE) ? AS_LINE_END : AS_TEXT_END);
+    }
+    if (ch == '*' || ch == '+' || ch == '?') {
+        ps->error = re_fail("nothing to repeat", ps->pos);
+        return -1;
+    }
+    if (ch == '\\') {
+        size_t at = ps->pos;
+        ps->pos++;
+        if (ps->pos >= ps->len) {
+            ps->error = re_fail("trailing backslash", at);
+            return -1;
+        }
+        int e = (unsigned char)ps->p[ps->pos];
+        int lower = re_lower(e);
+        if (lower == 'd' || lower == 'w' || lower == 's') {
+            ps->pos++;
+            return escape_class_node(ps, e);
+        }
+        if (e == 'b' || e == 'B') { ps->pos++; return assert_node(ps, e == 'b' ? AS_WORD : AS_NOT_WORD); }
+        if (e == 'A') { ps->pos++; return assert_node(ps, AS_TEXT_START); }
+        if (e == 'z') { ps->pos++; return assert_node(ps, AS_TEXT_END); }
+        int b = escape_byte(ps);
+        if (b < 0) {
+            ps->error = re_fail(b == -2 ? "bad \\x escape" : "unknown escape", at);
+            return -1;
+        }
+        return char_node(ps, b);
+    }
+    ps->pos++;
+    return char_node(ps, (unsigned char)ch);
+}
+
+// Reads a decimal number of at most 4 digits; -1 if there is none.
+static int parse_count(Parser *ps) {
+    int n = -1;
+    int digits = 0;
+    while (ps->pos < ps->len && ps->p[ps->pos] >= '0' && ps->p[ps->pos] <= '9' && digits < 5) {
+        n = (n < 0 ? 0 : n * 10) + (ps->p[ps->pos] - '0');
+        ps->pos++;
+        digits++;
+    }
+    return n;
+}
+
+// Parses `{n}`, `{n,}` or `{n,m}` at ps->pos. Returns 0 (and leaves pos
+// alone) when the brace does not start a repeat, so it is a literal `{`.
+static int parse_braces(Parser *ps, int *min, int *max) {
+    size_t start = ps->pos;
+    ps->pos++;
+    int lo = parse_count(ps);
+    int hi = lo;
+    if (lo >= 0 && ps->pos < ps->len && ps->p[ps->pos] == ',') {
+        ps->pos++;
+        hi = parse_count(ps);
+    }
+    if (lo < 0 || ps->pos >= ps->len || ps->p[ps->pos] != '}') {
+        ps->pos = start;
+        return 0;
+    }
+    ps->pos++;
+    *min = lo;
+    *max = hi;
+    return 1;
+}
+
+static int parse_repeat(Parser *ps) {
+    int atom = parse_atom(ps);
+    if (atom < 0) return -1;
+    int repeated = 0;
+    while (ps->pos < ps->len) {
+        size_t at = ps->pos;
+        char ch = ps->p[ps->pos];
+        int min = 0, max = -1;
+        if (ch == '*') { ps->pos++; }
+        else if (ch == '+') { ps->pos++; min = 1; }
+        else if (ch == '?') { ps->pos++; max = 1; }
+        else if (ch == '{') {
+            if (!parse_braces(ps, &min, &max)) break;
+            if (min > RE_MAX_REPEAT || max > RE_MAX_REPEAT || (max >= 0 && max < min)) {
+                ps->error = re_fail(max >= 0 && max < min ? "invalid repeat range" : "repeat count too large", at);
+                return -1;
+            }
+        } else break;
+        if (repeated) {
+            ps->error = re_fail("nested repeat", at);
+            return -1;
+        }
+        int kind = ps->nodes[atom].kind;
+        if (kind == N_ASSERT || kind == N_EMPTY) {
+            ps->error = re_fail("nothing to repeat", at);
+            return -1;
+        }
+        int greedy = 1;
+        if (ps->pos < ps->len && ps->p[ps->pos] == '?') { ps->pos++; greedy = 0; }
+        int r = node_new(ps, N_REPEAT);
+        if (r < 0) return -1;
+        ps->nodes[r].a = min;
+        ps->nodes[r].b = max;
+        ps->nodes[r].c = greedy;
+        ps->nodes[r].child = atom;
+        atom = r;
+        repeated = 1;
+    }
+    return atom;
+}
+
+static int parse_cat(Parser *ps) {
+    int cat = node_new(ps, N_CAT);
+    if (cat < 0) return -1;
+    while (ps->pos < ps->len && ps->p[ps->pos] != '|' && ps->p[ps->pos] != ')') {
+        int item = parse_repeat(ps);
+        if (item < 0) return -1;
+        node_add(ps, cat, item);
+    }
+    return cat;
+}
+
+static int parse_alt(Parser *ps) {
+    int first = parse_cat(ps);
+    if (first < 0 || ps->pos >= ps->len || ps->p[ps->pos] != '|') return first;
+    int alt = node_new(ps, N_ALT);
+    if (alt < 0) return -1;
+    node_add(ps, alt, first);
+    while (ps->pos < ps->len && ps->p[ps->pos] == '|') {
+        ps->pos++;
+        int next = parse_cat(ps);
+        if (next < 0) return -1;
+        node_add(ps, alt, next);
+    }
+    return alt;
+}
+
+// ---- Compiler: syntax tree -> instructions ----
+
+struct Compiler {
+    Parser *ps;
+    Inst *prog;
+    int n;
+    int cap;
+    const char *error;
+};
+
+static int emit(Compiler *cc, int op, int x, int y) {
+    if (cc->n >= RE_MAX_INSTS) {
+        if (!cc->error) cc->error = re_fail("pattern too large", 0);
+        return -1;
+    }
+    if (cc->n == cc->cap) {
+        int cap = cc->cap ? cc->cap * 2 : 64;
+        Inst *grown = (Inst *)z::realloc(cc->prog, (size_t)cap * sizeof(Inst));
+        if (!grown) {
+            if (!cc->error) cc->error = re_fail("out of memory", 0);
+            return -1;
+        }
+        cc->prog = grown;
+        cc->cap = cap;
+    }
+    cc->prog[cc->n].op = op;
+    cc->prog[cc->n].x = x;
+    cc->prog[cc->n].y = y;
+    return cc->n++;
+}
+
+static void compile_node(Compiler *cc, int id) {
+    if (cc->error) return;
+    Node *nd = &cc->ps->nodes[id];
+    int kind = nd->kind;
+    if (kind == N_EMPTY) return;
+    if (kind == N_CHAR) { emit(cc, nd->b ? OP_CHARI : OP_CHAR, nd->a, 0); return; }
+    if (kind == N_ANY) { emit(cc, nd->a ? OP_ANY : OP_ANYNL, 0, 0); return; }
+    if (kind == N_CLASS) { emit(cc, OP_CLASS, nd->a, 0); return; }
+    if (kind == N_ASSERT) { emit(cc, OP_ASSERT, nd->a, 0); return; }
+    if (kind == N_CAT) {
+        for (int c = nd->child; c >= 0 && !cc->error; c = cc->ps->nodes[c].next) compile_node(cc, c);
+        return;
+    }
+    if (kind == N_GROUP) {
+        int index = nd->a;
+        int child = nd->child;
+        if (index >= 0) emit(cc, OP_SAVE, index * 2, 0);
+        compile_node(cc, child);
+        if (index >= 0) emit(cc, OP_SAVE, index * 2 + 1, 0);
+        return;
+    }
+    if (kind == N_ALT) {
+        // split L1, next; L1: a; jmp end; next: split L2, ...; last: z
+        int jumps[64];
+        int njumps = 0;
+        int overflow = -1;   // chain of jumps past 64, linked through y
+        for (int c = nd->child; c >= 0 && !cc->error; c = cc->ps->nodes[c].next) {
+            int is_last = cc->ps->nodes[c].next < 0;
+            int split = is_last ? -1 : emit(cc, OP_SPLIT, 0, 0);
+            if (split >= 0) cc->prog[split].x = cc->n;
+            compile_node(cc, c);
+            if (is_last || cc->error) break;
+            int j = emit(cc, OP_JMP, 0, -1);
+            if (j < 0) break;
+            if (njumps < 64) jumps[njumps++] = j;
+            else { cc->prog[j].y = overflow; overflow = j; }
+            cc->prog[split].y = cc->n;
+        }
+        if (cc->error) return;
+        for (int i = 0; i < njumps; i++) cc->prog[jumps[i]].x = cc->n;
+        while (overflow >= 0) {
+            int nx = cc->prog[overflow].y;
+            cc->prog[overflow].x = cc->n;
+            cc->prog[overflow].y = 0;
+            overflow = nx;
+        }
+        return;
+    }
+    if (kind == N_REPEAT) {
+        int min = nd->a;
+        int max = nd->b;
+        int greedy = nd->c;
+        int child = nd->child;
+        for (int i = 0; i < min && !cc->error; i++) compile_node(cc, child);
+        if (max < 0) {
+            int loop = emit(cc, OP_SPLIT, 0, 0);
+            if (loop < 0) return;
+            int body = cc->n;
+            compile_node(cc, child);
+            emit(cc, OP_JMP, loop, 0);
+            if (cc->error) return;
+            cc->prog[loop].x = greedy ? body : cc->n;
+            cc->prog[loop].y = greedy ? cc->n : body;
+            return;
+        }
+        // x{0,k}: k nested optional copies; each split can skip to the end.
+        int first = cc->n;
+        int splits = -1;   // chain linked through the skip operand
+        for (int i = min; i < max && !cc->error; i++) {
+            int s = emit(cc, OP_SPLIT, 0, 0);
+            if (s < 0) return;
+            if (greedy) { cc->prog[s].x = s + 1; cc->prog[s].y = splits; }
+            else { cc->prog[s].y = s + 1; cc->prog[s].x = splits; }
+            splits = s;
+            compile_node(cc, child);
+        }
+        if (cc->error) return;
+        while (splits >= 0) {
+            int prev = greedy ? cc->prog[splits].y : cc->prog[splits].x;
+            if (greedy) cc->prog[splits].y = cc->n;
+            else cc->prog[splits].x = cc->n;
+            splits = prev;
+        }
+        return;
+    }
+}
+
+static void parser_free(Parser *ps) {
+    if (ps->nodes) z::free(ps->nodes);
+    if (ps->classes) z::free(ps->classes);
+    if (ps->names) {
+        for (int i = 0; i < ps->names_cap; i++) if (ps->names[i]) z::free(ps->names[i]);
+        z::free(ps->names);
+    }
+}
+
+/// @brief Compile a pattern with flags.
+/// @param pattern The regular expression.
+/// @param flags A combination of `Flags` values, or 0.
+/// @return The compiled expression, or an error naming the problem and its byte offset.
+static result<Regex> Regex::compile_with(str pattern, int flags) {
+    Parser ps;
+    cstring::memset(&ps, 0, sizeof(Parser));
+    ps.p = pattern.ptr;
+    ps.len = pattern.len;
+    ps.flags = flags;
+    ps.ngroups = 1;
+    int root = parse_alt(&ps);
+    if (root >= 0 && ps.pos < ps.len) ps.error = re_fail("unmatched ')'", ps.pos);
+    if (ps.error) {
+        parser_free(&ps);
+        return err(ps.error);
+    }
+    Compiler cc;
+    cc.ps = &ps;
+    cc.prog = null;
+    cc.n = 0;
+    cc.cap = 0;
+    cc.error = null;
+    emit(&cc, OP_SAVE, 0, 0);
+    compile_node(&cc, root);
+    emit(&cc, OP_SAVE, 1, 0);
+    emit(&cc, OP_MATCH, 0, 0);
+    if (cc.error) {
+        if (cc.prog) z::free(cc.prog);
+        parser_free(&ps);
+        return err(cc.error);
+    }
+
+    Regex re;
+    re.prog = cc.prog;
+    re.ninst = cc.n;
+    re.classes = ps.classes;
+    re.nclasses = ps.nclasses;
+    re.ngroups = ps.ngroups;
+    re.names = (char **)z::calloc((size_t)ps.ngroups, sizeof(char *));
+    for (int i = 0; i < ps.ngroups && i < ps.names_cap && re.names; i++) {
+        re.names[i] = ps.names[i];
+        ps.names[i] = null;
+    }
+    ps.classes = null;
+    parser_free(&ps);
+
+    // A search can only match at its start when every path begins with \A.
+    int pc = 0;
+    while (pc < re.ninst && re.prog[pc].op == OP_SAVE) pc++;
+    re.anchored = pc < re.ninst && re.prog[pc].op == OP_ASSERT && re.prog[pc].x == AS_TEXT_START;
+    re.first_byte = pc < re.ninst && re.prog[pc].op == OP_CHAR ? re.prog[pc].x : -1;
+    return ok(re);
+}
+
+/// @brief Compile a pattern.
+/// @param pattern The regular expression.
+/// @return The compiled expression, or an error naming the problem and its byte offset.
+static result<Regex> Regex::compile(str pattern) {
+    return Regex::compile_with(pattern, 0);
+}
+
+/// @brief Release the compiled program.
+void Regex::free() {
+    if (self->prog) z::free(self->prog);
+    if (self->classes) z::free(self->classes);
+    if (self->names) {
+        for (int i = 0; i < self->ngroups; i++) if (self->names[i]) z::free(self->names[i]);
+        z::free(self->names);
+    }
+    self->prog = null;
+    self->classes = null;
+    self->names = null;
+    self->ninst = 0;
+}
+
+/// @return The number of capture groups, counting group 0 (the whole match).
+int Regex::group_count() {
+    return self->ngroups;
+}
+
+/// @return The index of the group named `name`, or -1.
+int Regex::group_index(str name) {
+    for (int i = 0; i < self->ngroups; i++) {
+        const char *n = self->names ? self->names[i] : null;
+        if (n && string::len(n) == name.len && cstring::memcmp(n, name.ptr, name.len) == 0) return i;
+    }
+    return -1;
+}
+
+// ---- Pike VM ----
+
+struct Vm {
+    int ninst;
+    int nslots;
+    int *sparse;      // [2][ninst]
+    int *dense;       // [2][ninst]
+    int count[2];
+    long *caps;       // [2][ninst][nslots]
+    long *scratch;    // [nslots]
+    int *stack;       // pending pcs; a negative entry -(slot+1) restores a slot
+    long *saved;      // values to restore, parallel to stack
+    int stack_cap;
+};
+
+static int vm_init(Vm *vm, Regex *re, int nslots) {
+    vm->ninst = re->ninst;
+    vm->nslots = nslots;
+    size_t n = (size_t)re->ninst;
+    vm->stack_cap = re->ninst * 3 + 8;
+    // Zeroed once so tools like valgrind see no uninitialized reads; the
+    // sparse-set check below does not depend on it.
+    vm->sparse = (int *)z::calloc(n * 4 + (size_t)vm->stack_cap, sizeof(int));
+    vm->caps = (long *)z::malloc(sizeof(long) * (n * 2 * (size_t)nslots + (size_t)nslots + (size_t)vm->stack_cap));
+    if (!vm->sparse || !vm->caps) {
+        if (vm->sparse) z::free(vm->sparse);
+        if (vm->caps) z::free(vm->caps);
+        vm->sparse = null;
+        vm->caps = null;
+        return 0;
+    }
+    vm->dense = vm->sparse + n * 2;
+    vm->stack = vm->sparse + n * 4;
+    vm->scratch = vm->caps + n * 2 * (size_t)nslots;
+    vm->saved = vm->scratch + nslots;
+    return 1;
+}
+
+static void vm_free(Vm *vm) {
+    if (vm->sparse) z::free(vm->sparse);
+    if (vm->caps) z::free(vm->caps);
+    vm->sparse = null;
+    vm->caps = null;
+}
+
+static int vm_assert(int kind, const char *text, size_t len, size_t pos) {
+    if (kind == AS_TEXT_START) return pos == 0;
+    if (kind == AS_TEXT_END) return pos == len;
+    if (kind == AS_LINE_START) return pos == 0 || text[pos - 1] == '\n';
+    if (kind == AS_LINE_END) return pos == len || text[pos] == '\n';
+    int before = pos > 0 && re_is_word((unsigned char)text[pos - 1]);
+    int after = pos < len && re_is_word((unsigned char)text[pos]);
+    return kind == AS_WORD ? before != after : before == after;
+}
+
+// Adds the thread at `pc0` (with captures in vm->scratch) to list `l`,
+// following jumps, splits, saves and assertions in priority order.
+static void vm_add(Vm *vm, Regex *re, int l, int pc0, const char *text, size_t len, size_t pos) {
+    int *sparse = vm->sparse + l * vm->ninst;
+    int *dense = vm->dense + l * vm->ninst;
+    int top = 0;
+    vm->stack[top++] = pc0;
+    while (top) {
+        int e = vm->stack[--top];
+        if (e < 0) {
+            vm->scratch[-e - 1] = vm->saved[top];
+            continue;
+        }
+        int pc = e;
+        // `sparse` is uninitialized: only an in-range index that `dense` points
+        // back from counts, so compare unsigned to reject garbage negatives.
+        unsigned int k = (unsigned int)sparse[pc];
+        if (k < (unsigned int)vm->count[l] && dense[k] == pc) continue;
+        sparse[pc] = vm->count[l];
+        dense[vm->count[l]] = pc;
+        Inst *in = &re->prog[pc];
+        int op = in->op;
+        if (op == OP_JMP) {
+            vm->stack[top++] = in->x;
+        } else if (op == OP_SPLIT) {
+            vm->stack[top++] = in->y;
+            vm->stack[top++] = in->x;
+        } else if (op == OP_SAVE) {
+            if (in->x < vm->nslots) {
+                vm->saved[top] = vm->scratch[in->x];
+                vm->stack[top++] = -(in->x + 1);
+                vm->scratch[in->x] = (long)pos;
+            }
+            vm->stack[top++] = pc + 1;
+        } else if (op == OP_ASSERT) {
+            if (vm_assert(in->x, text, len, pos)) vm->stack[top++] = pc + 1;
+        } else {
+            long *caps = vm->caps + ((size_t)l * (size_t)vm->ninst + (size_t)vm->count[l]) * (size_t)vm->nslots;
+            for (int i = 0; i < vm->nslots; i++) caps[i] = vm->scratch[i];
+        }
+        vm->count[l]++;
+    }
+}
+
+static int vm_step_ok(Regex *re, Inst *in, int c) {
+    int op = in->op;
+    if (op == OP_CHAR) return c == in->x;
+    if (op == OP_CHARI) return re_lower(c) == in->x;
+    if (op == OP_ANY) return 1;
+    if (op == OP_ANYNL) return c != '\n';
+    if (op == OP_CLASS) return bits_has(&re->classes[in->x * 8], c);
+    return 0;
+}
+
+// Searches text[from..] for the leftmost match; fills `slots` (vm->nslots).
+static int vm_run(Vm *vm, Regex *re, const char *text, size_t len, size_t from, long *slots) {
+    if (from > len || !re->prog) return 0;
+    int matched = 0;
+    int cur = 0;
+    vm->count[0] = 0;
+    vm->count[1] = 0;
+    // Entries in `sparse` are only trusted when `dense` points back at them, so
+    // the lists need no clearing.
+    for (size_t pos = from;; pos++) {
+        if (!matched && vm->count[cur] == 0) {
+            if (re->anchored && pos != from) break;
+            if (re->first_byte >= 0 && !re->anchored) {
+                const void *hit = pos < len ? cstring::memchr(text + pos, re->first_byte, len - pos) : null;
+                if (!hit) break;
+                pos = (size_t)((const char *)hit - text);
+            }
+        }
+        if (!matched && (!re->anchored || pos == from)) {
+            for (int i = 0; i < vm->nslots; i++) vm->scratch[i] = -1;
+            vm_add(vm, re, cur, 0, text, len, pos);
+        }
+        if (vm->count[cur] == 0) break;
+        int nxt = 1 - cur;
+        vm->count[nxt] = 0;
+        int c = pos < len ? (unsigned char)text[pos] : -1;
+        for (int i = 0; i < vm->count[cur]; i++) {
+            int pc = vm->dense[cur * vm->ninst + i];
+            Inst *in = &re->prog[pc];
+            long *caps = vm->caps + ((size_t)cur * (size_t)vm->ninst + (size_t)i) * (size_t)vm->nslots;
+            if (in->op == OP_MATCH) {
+                matched = 1;
+                for (int k = 0; k < vm->nslots; k++) slots[k] = caps[k];
+                break;   // lower-priority threads lose to this match
+            }
+            if (c >= 0 && vm_step_ok(re, in, c)) {
+                for (int k = 0; k < vm->nslots; k++) vm->scratch[k] = caps[k];
+                vm_add(vm, re, nxt, pc + 1, text, len, pos + 1);
+            }
+        }
+        cur = nxt;
+        if (pos >= len) {
+            // Threads left at the end can still reach MATCH through assertions.
+            for (int i = 0; i < vm->count[cur]; i++) {
+                int pc = vm->dense[cur * vm->ninst + i];
+                if (re->prog[pc].op == OP_MATCH) {
+                    long *caps = vm->caps + ((size_t)cur * (size_t)vm->ninst + (size_t)i) * (size_t)vm->nslots;
+                    matched = 1;
+                    for (int k = 0; k < vm->nslots; k++) slots[k] = caps[k];
+                    break;
+                }
+            }
+            break;
+        }
+    }
+    return matched;
+}
+
+static Match make_match(str text, long start, long end) {
+    Match m;
+    m.start = (size_t)start;
+    m.end = (size_t)end;
+    m.text = text[m.start:m.end];
+    return m;
+}
+
+/// @brief Search `text` for the leftmost match starting at or after `from`.
+/// @note Anchors and `\b` see the text before `from`, so `^` does not match at `from` unless it is 0 (or follows a newline in multiline mode).
+/// @return The match, or `none`.
+option<Match> Regex::find_at(str text, size_t from) {
+    Vm vm;
+    if (!vm_init(&vm, self, 2)) return none;
+    long slots[2];
+    int found = vm_run(&vm, self, text.ptr, text.len, from, slots);
+    vm_free(&vm);
+    if (!found) return none;
+    return some(make_match(text, slots[0], slots[1]));
+}
+
+/// @return The leftmost match in `text`, or `none`.
+option<Match> Regex::find(str text) {
+    return self->find_at(text, 0);
+}
+
+/// @return Whether the expression matches anywhere in `text`.
+bool Regex::is_match(str text) {
+    option<Match> m = self->find_at(text, 0);
+    return m.has != 0;
+}
+
+// ---- Captures ----
+
+/// @brief The groups of one match. `get(0)` is the whole match.
+/// @note Captures from `captures()` own their storage; call `free()`. Those yielded by `captures_all()` are owned by the iterator and stay valid until the next step.
+struct Captures {
+    Regex *re;
+    str text;
+    long *slots;
+    int count;
+    bool owned;
+};
+
+/// @return Group `i` if it took part in the match, else `none`.
+option<Match> Captures::get(int i) {
+    if (i < 0 || i >= self->count || self->slots[i * 2] < 0 || self->slots[i * 2 + 1] < 0) return none;
+    return some(make_match(self->text, self->slots[i * 2], self->slots[i * 2 + 1]));
+}
+
+/// @return The group named `name` if it took part in the match, else `none`.
+option<Match> Captures::name(str name) {
+    return self->get(self->re->group_index(name));
+}
+
+/// @return The group's text, or an empty slice when it did not take part.
+str Captures::text_of(int i) {
+    option<Match> m = self->get(i);
+    if (!m.has) return self->text[0:0];
+    return m.val.text;
+}
+
+/// @return The number of groups, counting group 0.
+int Captures::len() {
+    return self->count;
+}
+
+void Captures::free() {
+    if (self->owned && self->slots) z::free(self->slots);
+    self->slots = null;
+    self->count = 0;
+}
+
+/// @brief Match at or after `from` and report every group.
+/// @return The groups of the leftmost match (call `free()` on them), or `none`.
+option<Captures> Regex::captures_at(str text, size_t from) {
+    int nslots = self->ngroups * 2;
+    Vm vm;
+    if (!vm_init(&vm, self, nslots)) return none;
+    long *slots = (long *)z::malloc(sizeof(long) * (size_t)nslots);
+    int found = slots && vm_run(&vm, self, text.ptr, text.len, from, slots);
+    vm_free(&vm);
+    if (!found) {
+        if (slots) z::free(slots);
+        return none;
+    }
+    Captures caps = {.re = self, .text = text, .slots = slots, .count = self->ngroups, .owned = true};
+    return some(caps);
+}
+
+/// @return The groups of the leftmost match in `text` (call `free()` on them), or `none`.
+option<Captures> Regex::captures(str text) {
+    return self->captures_at(text, 0);
+}
+
+// ---- Iteration ----
+
+/// @brief Iterator over successive non-overlapping matches.
+struct Matches {
+    Regex *re;
+    str text;
+    size_t pos;
+    long last_end;
+    Vm vm;
+    long *slots;
+    bool done;
+};
+
+static Matches matches_new(Regex *re, str text, int nslots) {
+    Matches it;
+    it.re = re;
+    it.text = text;
+    it.pos = 0;
+    it.last_end = -1;
+    it.done = !vm_init(&it.vm, re, nslots);
+    it.slots = it.done ? null : (long *)z::malloc(sizeof(long) * (size_t)nslots);
+    if (!it.slots && !it.done) {
+        vm_free(&it.vm);
+        it.done = true;
+    }
+    return it;
+}
+
+static void matches_finish(Matches *it) {
+    if (it->slots) {
+        vm_free(&it->vm);
+        z::free(it->slots);
+        it->slots = null;
+    }
+    it->done = true;
+}
+
+// Advances to the next match; an empty match right where the previous one
+// ended is skipped, so `a*` over "baaa" yields "" and "aaa".
+static int matches_advance(Matches *it) {
+    while (!it->done) {
+        if (it->pos > it->text.len ||
+            !vm_run(&it->vm, it->re, it->text.ptr, it->text.len, it->pos, it->slots)) {
+            matches_finish(it);
+            return 0;
+        }
+        long s = it->slots[0];
+        long e = it->slots[1];
+        if (s == e && s == it->last_end) {
+            it->pos = (size_t)s + 1;
+            continue;
+        }
+        it->last_end = e;
+        it->pos = s == e ? (size_t)e + 1 : (size_t)e;
+        return 1;
+    }
+    return 0;
+}
+
+/// @return The next match, or `none` (the iterator then releases its memory).
+option<Match> Matches::next() {
+    if (!matches_advance(self)) return none;
+    return some(make_match(self->text, self->slots[0], self->slots[1]));
+}
+
+/// @brief Stop early and release the iterator's memory (not needed after it returns `none`).
+void Matches::free() {
+    matches_finish(self);
+}
+
+/// @return An iterator over all non-overlapping matches: `for (regex::Match m in re.find_all(text))`.
+/// @note Call `free()` on the iterator when leaving the loop early.
+Matches Regex::find_all(str text) {
+    return matches_new(self, text, 2);
+}
+
+/// @brief Iterator over the groups of successive matches.
+struct CapturesIter {
+    Matches m;
+};
+
+/// @return The next match's groups (valid until the next call), or `none`.
+option<Captures> CapturesIter::next() {
+    if (!matches_advance(&self->m)) return none;
+    Captures caps = {.re = self->m.re, .text = self->m.text, .slots = self->m.slots,
+                     .count = self->m.re->ngroups, .owned = false};
+    return some(caps);
+}
+
+void CapturesIter::free() {
+    matches_finish(&self->m);
+}
+
+/// @return An iterator over the groups of every match: `for (regex::Captures c in re.captures_all(text))`.
+CapturesIter Regex::captures_all(str text) {
+    CapturesIter it;
+    it.m = matches_new(self, text, self->ngroups * 2);
+    return it;
+}
+
+/// @brief Iterator over the pieces of a text between matches.
+struct Split {
+    Matches m;
+    size_t start;
+    bool finished;
+};
+
+/// @return The next piece, or `none` after the last one.
+option<str> Split::next() {
+    if (self->finished) return none;
+    if (matches_advance(&self->m)) {
+        size_t s = (size_t)self->m.slots[0];
+        str piece = self->m.text[self->start:s];
+        self->start = (size_t)self->m.slots[1];
+        return some(piece);
+    }
+    self->finished = true;
+    return some(self->m.text[self->start:self->m.text.len]);
+}
+
+void Split::free() {
+    matches_finish(&self->m);
+    self->finished = true;
+}
+
+/// @return An iterator over the pieces of `text` separated by matches: `for (str part in re.split(text))`.
+Split Regex::split(str text) {
+    Split it;
+    it.m = matches_new(self, text, 2);
+    it.start = 0;
+    it.finished = false;
+    return it;
+}
+
+// ---- Replacement ----
+
+// Appends `rep` with `$n`, `${n}`, `${name}` and `$$` expanded.
+static void expand(Regex *re, string::String *out, str text, long *slots, str rep) {
+    size_t i = 0;
+    while (i < rep.len) {
+        char ch = rep[i];
+        if (ch != '$' || i + 1 >= rep.len) {
+            out->push_char(ch);
+            i++;
+            continue;
+        }
+        char nx = rep[i + 1];
+        if (nx == '$') {
+            out->push_char('$');
+            i += 2;
+            continue;
+        }
+        int group = -1;
+        size_t end = i + 1;
+        if (nx >= '0' && nx <= '9') {
+            group = 0;
+            while (end < rep.len && rep[end] >= '0' && rep[end] <= '9' && group < 100000) {
+                group = group * 10 + (rep[end] - '0');
+                end++;
+            }
+        } else if (nx == '{') {
+            size_t close = i + 2;
+            while (close < rep.len && rep[close] != '}') close++;
+            if (close >= rep.len) {
+                out->push_char(ch);
+                i++;
+                continue;
+            }
+            str name = rep[i + 2:close];
+            int numeric = name.len > 0;
+            int value = 0;
+            for (size_t k = 0; k < name.len; k++) {
+                if (name[k] < '0' || name[k] > '9' || value > 100000) { numeric = 0; break; }
+                value = value * 10 + (name[k] - '0');
+            }
+            group = numeric ? value : re->group_index(name);
+            end = close + 1;
+        } else {
+            out->push_char(ch);
+            i++;
+            continue;
+        }
+        if (group >= 0 && group < re->ngroups && slots[group * 2] >= 0 && slots[group * 2 + 1] >= 0) {
+            out->push(text[(size_t)slots[group * 2]:(size_t)slots[group * 2 + 1]]);
+        }
+        i = end;
+    }
+}
+
+static string::String replace_n(Regex *re, str text, str rep, int limit) {
+    string::String out = string::String::new();
+    Matches it = matches_new(re, text, re->ngroups * 2);
+    size_t copied = 0;
+    int done = 0;
+    while ((limit < 0 || done < limit) && matches_advance(&it)) {
+        out.push(text[copied:(size_t)it.slots[0]]);
+        expand(re, &out, text, it.slots, rep);
+        copied = (size_t)it.slots[1];
+        done++;
+    }
+    matches_finish(&it);
+    out.push(text[copied:text.len]);
+    return out;
+}
+
+/// @brief Replace the first match. `rep` may refer to groups as `$1`, `${1}` or `${name}`; `$$` is a literal `$`.
+/// @return A new string; free it with `free()`.
+string::String Regex::replace(str text, str rep) {
+    return replace_n(self, text, rep, 1);
+}
+
+/// @brief Replace every non-overlapping match, expanding `rep` as `replace` does.
+/// @return A new string; free it with `free()`.
+string::String Regex::replace_all(str text, str rep) {
+    return replace_n(self, text, rep, -1);
+}
+
+/// @return `text` with every regex metacharacter backslash-escaped, so it matches literally.
+string::String escape(str text) {
+    string::String out = string::String::new();
+    for (size_t i = 0; i < text.len; i++) {
+        char ch = text[i];
+        if (string::chr("\\.+*?()|[]{}^$#&-~", ch) && ch) out.push_char('\\');
+        out.push_char(ch);
+    }
+    return out;
+}
+
+// ---- One-shot helpers ----
+
+/// @brief Find `pattern` in `text` without keeping the compiled form.
+/// @param length Receives the match length when non-null.
+/// @return The match offset, or -1 when there is no match or the pattern is invalid.
+int match(const char *pattern, const char *text, int *length) {
+    result<Regex> r = Regex::compile(pattern);
+    if (r.error) return -1;
+    Regex re = r.val;
+    option<Match> m = re.find(text);
+    re.free();
+    if (!m.has) return -1;
+    if (length) *length = (int)(m.val.end - m.val.start);
+    return (int)m.val.start;
+}
+
+/// @return The offset of the first match of `pattern` in `text`, or -1.
+int match(const char *pattern, const char *text) {
+    return match(pattern, text, null);
+}

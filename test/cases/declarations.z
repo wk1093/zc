@@ -1,0 +1,34 @@
+import z::io;
+
+struct Point { int x; int y; };
+union Bits { unsigned int u; unsigned char b[4]; };
+enum Level { LOW, MID = 10, HIGH };
+typedef struct Point Pt;
+typedef int (*BinOp)(int, int);
+typedef struct { int w; int h; } Size;
+struct Flags { unsigned a : 1; unsigned b : 3; unsigned c : 4; };
+
+static int add(int a, int b) { return a + b; }
+static int counter = 10;
+static const int primes[] = { 2, 3, 5, 7, 11 };
+
+int c::main() {
+    Point p = { .y = 2, .x = 1 };
+    Pt q = (Pt){ 5, 6 };
+    union Bits bits;
+    bits.u = 0x01020304;
+    Level lv = Level::HIGH;
+    BinOp op = add;
+    Size s = { 3, 4 };
+    struct Flags f = { 1, 5, 9 };
+    int grid[2][3] = { { 1, 2, 3 }, { 4, 5, 6 } };
+    int *ptr = &grid[1][0];
+    const char *names[] = { "a", "bb", "ccc" };
+    counter++;
+    io::printf("%d %d %d %d\n", p.x, p.y, q.x, q.y);
+    io::printf("%d %d %d %d\n", bits.u == 0x01020304, (int)lv, op(2, 3), s.w * s.h);
+    io::printf("%u %u %u\n", f.a, f.b, f.c);
+    io::printf("%d %d %s %d %d\n", ptr[2], *(ptr - 1), names[2], counter, primes[4]);
+    io::printf("%zu %zu\n", sizeof(primes) / sizeof(primes[0]), sizeof(struct Point));
+    return 0;
+}

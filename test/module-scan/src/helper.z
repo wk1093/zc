@@ -1,0 +1,8 @@
+ns helper;
+import modulescan
+    as ::;
+import modulescan_helper as other;
+
+int helper_value() {
+    return value() + other::extra();
+}

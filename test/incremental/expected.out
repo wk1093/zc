@@ -1,0 +1,72 @@
+== first build
+rebuilt src/a.z
+rebuilt src/b.z
+rebuilt src/main.z
+linked
+11
+== no change
+11
+== body of a changed
+rebuilt src/a.z
+linked
+12
+== unused export added to a
+rebuilt src/a.z
+linked
+12
+== export of a used by b changed
+rebuilt src/a.z
+rebuilt src/b.z
+linked
+12
+== a broken
+error: expected a type, found `{`
+error: could not compile `inc` due to 1 previous error
+12
+== a fixed
+rebuilt src/a.z
+linked
+12
+== import cycle
+error: modules import each other in a cycle: inc::a, inc::b
+error: failed to transpile one or more source files
+== uses C header
+rebuilt src/main.z
+linked
+3
+== transitive C header changed
+rebuilt src/main.z
+linked
+7
+== header unchanged
+7
+== bindgen module added
+bindgen src/api.zgen
+rebuilt src/api.zgen
+linked
+7
+== bindgen inputs unchanged
+7
+== bindgen header changed
+bindgen src/api.zgen
+rebuilt src/api.zgen
+linked
+7
+== bindgen header touched
+bindgen src/api.zgen
+rebuilt src/api.zgen
+linked
+7
+== bindgen config touched
+bindgen src/api.zgen
+7
+== bindgen inputs unchanged again
+7
+== uses external macro
+rebuilt src/main.z
+linked
+5
+== external macro changed within timestamp second
+rebuilt src/main.z
+linked
+9

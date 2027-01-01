@@ -1,0 +1,7 @@
+// @backends: llvm c native
+// @error
+#Xgeneric(T)
+struct Box { T value; };
+#Xendgeneric
+
+int c::main() { return 0; }

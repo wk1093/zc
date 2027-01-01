@@ -1,0 +1,14 @@
+[project]
+name = rust_app
+target = exe
+
+[build]
+lib_dirs = ../../zstd/build
+
+[deps]
+mathffi = rust:crate
+geo = rust:native
+
+[rust.geo]
+apply = fn(i32) -> i32
+nope = &str

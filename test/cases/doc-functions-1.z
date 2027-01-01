@@ -1,0 +1,12 @@
+// From docs/functions.md, example 1.
+import z::io;
+
+int later(int x);                       // prototype
+
+int describe(int x) { return later(x) + 1; }
+int later(int x) { return x * 10; }
+
+int c::main() {
+    io::println("{}", describe(4));           // 41
+    return 0;
+}

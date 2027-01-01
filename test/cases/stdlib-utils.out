@@ -1,0 +1,17 @@
+src/front/check.z | src/front | check.z | .z | check | /a/c/d | ../../y | lib/a.tar.so
+mkdir_all ok: 1
+read 12 bytes: hello
+world
+size 12 file 1 dir 0 exists 1
+  entry b
+  entry copy.txt
+walk saw 5 entries
+error: 1 (No such file or directory)
+removed: 1
+arena: 3 7 used 1
+tracker: live 16 allocs 2
+tracker after: live 0 peak 16
+pool reuse 1 live 2
+t::main::Point { x: 1, y: -2 } [    42] [ab    ] [***mid***] +5 3.142 1.234568e+04
+x=1, y=2.5, ok=1 | 1.5 KiB | 512 B | 2m5s | 4.2ms
+a+1 2 99 len=8

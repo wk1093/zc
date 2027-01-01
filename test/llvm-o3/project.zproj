@@ -1,0 +1,4 @@
+[project]
+name = llvm_o3
+target = exe
+output = llvm_o3

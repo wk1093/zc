@@ -1,0 +1,362 @@
+// Allocators. `Allocator` is a small interface (a context pointer and three
+// functions) that containers and libraries can take instead of calling
+// malloc directly. The module provides:
+//   - `alloc::heap()`     the C heap,
+//   - `alloc::Arena`      a bump allocator: many allocations, one release,
+//   - `alloc::Pool`       fixed-size objects with O(1) alloc and release,
+//   - `alloc::Tracker`    wraps another allocator and counts live memory.
+//   - `alloc::retain_heap` tunes the C heap for short, allocation-heavy runs.
+ns z::alloc;
+
+import z;
+import cstring;
+export cdep "stdlib.h";
+#ifndef _WIN32
+cdep "dlfcn.h";
+#endif
+
+struct Allocator {
+    void *ctx;
+    void *(*alloc_fn)(void *ctx, size_t size, size_t align);
+    void *(*resize_fn)(void *ctx, void *p, size_t old_size, size_t new_size, size_t align);
+    void (*free_fn)(void *ctx, void *p, size_t size);
+};
+
+void *Allocator::alloc_aligned(size_t size, size_t align) {
+    return self->alloc_fn(self->ctx, size, align ? align : 1);
+}
+
+// `size` bytes aligned for any scalar type.
+void *Allocator::alloc(size_t size) {
+    return self->alloc_fn(self->ctx, size, 16);
+}
+
+// Zeroed memory.
+void *Allocator::zalloc(size_t size) {
+    void *p = self->alloc_fn(self->ctx, size, 16);
+    if (p) cstring::memset(p, 0, size);
+    return p;
+}
+
+void *Allocator::resize(void *p, size_t old_size, size_t new_size) {
+    if (!p) return self->alloc_fn(self->ctx, new_size, 16);
+    return self->resize_fn(self->ctx, p, old_size, new_size, 16);
+}
+
+// `size` is the size it was allocated with (some allocators ignore it).
+void Allocator::free(void *p, size_t size) {
+    if (p) self->free_fn(self->ctx, p, size);
+}
+
+char *Allocator::strdup(const char *s) {
+    size_t n = cstring::strlen(s);
+    char *out = (char *)self->alloc_aligned(n + 1, 1);
+    if (out) cstring::memcpy(out, s, n + 1);
+    return out;
+}
+
+// ---- The C heap ----
+
+#ifdef _WIN32
+// msvcrt has no posix_memalign; _aligned_malloc memory must be released with
+// _aligned_free, so the Windows heap uses the _aligned_* family throughout.
+static void *heap_alloc(void *ctx, size_t size, size_t align) {
+    return c::_aligned_malloc(size ? size : 1, align < 16 ? 16 : align);
+}
+
+static void *heap_resize(void *ctx, void *p, size_t old_size, size_t new_size, size_t align) {
+    return c::_aligned_realloc(p, new_size ? new_size : 1, align < 16 ? 16 : align);
+}
+
+static void heap_free(void *ctx, void *p, size_t size) {
+    c::_aligned_free(p);
+}
+#else
+static void *heap_alloc(void *ctx, size_t size, size_t align) {
+    if (align <= 16) return z::malloc(size ? size : 1);
+    void *p = null;
+    if (c::posix_memalign(&p, align, size ? size : 1) != 0) return null;
+    return p;
+}
+
+static void *heap_resize(void *ctx, void *p, size_t old_size, size_t new_size, size_t align) {
+    if (align <= 16) return z::realloc(p, new_size ? new_size : 1);
+    void *q = heap_alloc(ctx, new_size, align);
+    if (q) {
+        cstring::memcpy(q, p, old_size < new_size ? old_size : new_size);
+        z::free(p);
+    }
+    return q;
+}
+
+static void heap_free(void *ctx, void *p, size_t size) {
+    z::free(p);
+}
+#endif
+
+// Makes the C heap grow in steps of `step` bytes and keep freed memory
+// instead of returning it to the system, so a program that allocates and frees
+// a lot (a compiler, a batch job) does not take a page fault for every page it
+// reuses. Large steps also let the kernel back the heap with huge pages.
+// Returns whether the C library supports it (glibc does); elsewhere it does
+// nothing. Long-running programs should not call it.
+bool retain_heap(size_t step) {
+#ifdef _WIN32
+    return false;
+#else
+    void *self = c::dlopen(null, c::RTLD_NOW);
+    if (!self) return false;
+    int (*mallopt)(int, int) = (int (*)(int, int))c::dlsym(self, "mallopt");
+    c::dlclose(self);
+    if (!mallopt) return false;
+    int step_bytes = step > 1073741824 ? 1073741824 : (int)step;
+    // glibc's M_TRIM_THRESHOLD, M_TOP_PAD and M_MMAP_THRESHOLD.
+    mallopt(-1, 2147483647);
+    mallopt(-2, step_bytes);
+    mallopt(-3, 268435456);
+    return true;
+#endif
+}
+
+Allocator heap() {
+    Allocator a = {null, heap_alloc, heap_resize, heap_free};
+    return a;
+}
+
+// ---- Arena ----
+
+struct ArenaChunk {
+    ArenaChunk *next;
+    size_t size;
+    size_t used;
+};
+
+struct Arena {
+    ArenaChunk *head;
+    size_t chunk_size;   // default capacity of new chunks
+    size_t total;        // bytes handed out since the last reset
+};
+
+// An arena whose chunks hold at least `chunk_size` bytes (0 means 64 KiB).
+// A zero-initialised Arena (`alloc::Arena a = {};`) also works.
+Arena arena(size_t chunk_size) {
+    Arena a = {null, chunk_size, 0};
+    return a;
+}
+
+static size_t align_up(size_t v, size_t align) {
+    return (v + align - 1) & ~(align - 1);
+}
+
+void *Arena::alloc_aligned(size_t size, size_t align) {
+    if (!align) align = 1;
+    ArenaChunk *c0 = self->head;
+    size_t header = align_up(sizeof(ArenaChunk), 16);
+    if (c0) {
+        size_t base = (size_t)c0 + header;
+        size_t at = align_up(base + c0->used, align) - base;
+        if (at + size <= c0->size) {
+            c0->used = at + size;
+            self->total += size;
+            return (char *)c0 + header + at;
+        }
+    }
+    size_t want = self->chunk_size ? self->chunk_size : 65536;
+    if (want < size + align) want = size + align;
+    ArenaChunk *nc = (ArenaChunk *)z::malloc(header + want);
+    if (!nc) return null;
+    nc->next = self->head;
+    nc->size = want;
+    nc->used = 0;
+    self->head = nc;
+    size_t base = (size_t)nc + header;
+    size_t at = align_up(base, align) - base;
+    nc->used = at + size;
+    self->total += size;
+    return (char *)nc + header + at;
+}
+
+void *Arena::alloc(size_t size) {
+    return self->alloc_aligned(size, 16);
+}
+
+char *Arena::strdup(const char *s) {
+    size_t n = cstring::strlen(s);
+    char *out = (char *)self->alloc_aligned(n + 1, 1);
+    if (out) cstring::memcpy(out, s, n + 1);
+    return out;
+}
+
+// Bytes handed out since the arena was created or reset.
+size_t Arena::used() {
+    return self->total;
+}
+
+// Releases everything but keeps the newest chunk for reuse.
+void Arena::reset() {
+    ArenaChunk *keep = self->head;
+    if (!keep) return;
+    ArenaChunk *c0 = keep->next;
+    while (c0) {
+        ArenaChunk *next = c0->next;
+        z::free(c0);
+        c0 = next;
+    }
+    keep->next = null;
+    keep->used = 0;
+    self->total = 0;
+}
+
+void Arena::free() {
+    ArenaChunk *c0 = self->head;
+    while (c0) {
+        ArenaChunk *next = c0->next;
+        z::free(c0);
+        c0 = next;
+    }
+    self->head = null;
+    self->total = 0;
+}
+
+static void *arena_alloc(void *ctx, size_t size, size_t align) {
+    return ((Arena *)ctx)->alloc_aligned(size, align);
+}
+
+static void *arena_resize(void *ctx, void *p, size_t old_size, size_t new_size, size_t align) {
+    if (new_size <= old_size) return p;
+    void *q = ((Arena *)ctx)->alloc_aligned(new_size, align);
+    if (q) cstring::memcpy(q, p, old_size);
+    return q;
+}
+
+static void arena_free(void *ctx, void *p, size_t size) {
+}
+
+// An Allocator view of the arena; its `free` does nothing.
+Allocator Arena::allocator() {
+    Allocator a = {self, arena_alloc, arena_resize, arena_free};
+    return a;
+}
+
+// ---- Pool ----
+
+struct PoolSlot {
+    PoolSlot *next;
+};
+
+struct Pool {
+    size_t obj_size;
+    PoolSlot *free_list;
+    Arena arena;
+    size_t live;
+};
+
+// A pool of objects of `obj_size` bytes.
+Pool pool(size_t obj_size) {
+    if (obj_size < sizeof(PoolSlot)) obj_size = sizeof(PoolSlot);
+    Pool p = {align_up(obj_size, 16), null, {null, 0, 0}, 0};
+    return p;
+}
+
+void *Pool::get() {
+    self->live++;
+    if (self->free_list) {
+        PoolSlot *s = self->free_list;
+        self->free_list = s->next;
+        return s;
+    }
+    return self->arena.alloc_aligned(self->obj_size, 16);
+}
+
+void Pool::put(void *p) {
+    if (!p) return;
+    PoolSlot *s = (PoolSlot *)p;
+    s->next = self->free_list;
+    self->free_list = s;
+    self->live--;
+}
+
+size_t Pool::live_count() {
+    return self->live;
+}
+
+void Pool::free() {
+    self->arena.free();
+    self->free_list = null;
+    self->live = 0;
+}
+
+// ---- Tracker ----
+
+struct Tracker {
+    Allocator parent;
+    size_t live_bytes;
+    size_t live_allocs;
+    size_t peak_bytes;
+    size_t total_allocs;
+};
+
+Tracker tracker(Allocator parent) {
+    Tracker t = {parent, 0, 0, 0, 0};
+    return t;
+}
+
+static void tracker_add(Tracker *t, size_t n) {
+    t->live_bytes += n;
+    if (t->live_bytes > t->peak_bytes) t->peak_bytes = t->live_bytes;
+}
+
+static void *tracker_alloc(void *ctx, size_t size, size_t align) {
+    Tracker *t = (Tracker *)ctx;
+    void *p = t->parent.alloc_fn(t->parent.ctx, size, align);
+    if (p) {
+        tracker_add(t, size);
+        t->live_allocs++;
+        t->total_allocs++;
+    }
+    return p;
+}
+
+static void *tracker_resize(void *ctx, void *p, size_t old_size, size_t new_size, size_t align) {
+    Tracker *t = (Tracker *)ctx;
+    void *q = t->parent.resize_fn(t->parent.ctx, p, old_size, new_size, align);
+    if (q) {
+        t->live_bytes -= old_size;
+        tracker_add(t, new_size);
+    }
+    return q;
+}
+
+static void tracker_free(void *ctx, void *p, size_t size) {
+    Tracker *t = (Tracker *)ctx;
+    t->parent.free_fn(t->parent.ctx, p, size);
+    t->live_bytes -= size;
+    t->live_allocs--;
+}
+
+Allocator Tracker::allocator() {
+    Allocator a = {self, tracker_alloc, tracker_resize, tracker_free};
+    return a;
+}
+
+// ---- Typed helpers ----
+
+generic<T> {
+    // One zeroed `T`: `Point *p = alloc::make<Point>(&a);`.
+    T *make(Allocator *a) {
+        return (T *)a->zalloc(sizeof(T));
+    }
+
+    // `n` zeroed `T`s.
+    T *make_n(Allocator *a, size_t n) {
+        return (T *)a->zalloc(sizeof(T) * n);
+    }
+
+    void destroy(Allocator *a, T *p) {
+        a->free(p, sizeof(T));
+    }
+
+    void destroy_n(Allocator *a, T *p, size_t n) {
+        a->free(p, sizeof(T) * n);
+    }
+}

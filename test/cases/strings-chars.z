@@ -1,0 +1,14 @@
+import z::io;
+cdep "string.h";
+
+int c::main() {
+    const char *s = "tab\there \"quoted\" back\\slash";
+    char buf[32];
+    c::strcpy(buf, "abc");
+    buf[1] = 'X';
+    char nl = '\n';
+    char hex = '\x41';
+    char oct = '\101';
+    io::printf("%s\n%s %d %c %c %zu\n", s, buf, nl, hex, oct, c::strlen("joined" " " "parts"));
+    return 0;
+}

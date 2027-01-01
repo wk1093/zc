@@ -1,0 +1,10 @@
+import z::io;
+
+int c::main() {
+    bool t = true, f = false;
+    int *p = null;
+    void *v = &t;
+    bool *bp = (bool *)v;
+    io::printf("%d %d %d %d %d\n", t, f, p == null, *bp, (int)sizeof(bool));
+    return 0;
+}

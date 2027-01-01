@@ -1,0 +1,8 @@
+[project]
+name = cnames
+target = exe
+output = cnames
+
+[build]
+src = src
+out = build

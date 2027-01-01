@@ -1,0 +1,8 @@
+// @error
+#include <stdio.h>
+
+int c::main() {
+    str s = "abc";
+    puts(s);
+    return 0;
+}

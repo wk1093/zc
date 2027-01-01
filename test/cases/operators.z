@@ -1,0 +1,43 @@
+// @operators
+import z::io;
+
+struct V2 { float x; float y; };
+
+V2 operator+(V2 a, V2 b) { return (V2){a.x + b.x, a.y + b.y}; }
+V2 operator-(V2 a, V2 b) { return (V2){a.x - b.x, a.y - b.y}; }
+V2 operator-(V2 a) { return (V2){-a.x, -a.y}; }
+V2 operator*(V2 a, float s) { return (V2){a.x * s, a.y * s}; }
+V2 operator*(float s, V2 a) { return (V2){a.x * s, a.y * s}; }
+int operator==(V2 a, V2 b) { return a.x == b.x && a.y == b.y; }
+float *operator[](V2 *v, int i) { return i == 0 ? &v->x : &v->y; }
+void operator*=(V2 *a, float s) { a->x *= s; a->y *= s; }
+
+struct Counter { int n; };
+static int calls;
+Counter bump(Counter c) { calls++; return c; }
+Counter operator+(Counter a, int k) { return (Counter){a.n + k}; }
+
+int c::main() {
+    V2 a = {1, 2};
+    V2 b = {3, 4};
+    V2 c = a + b * 2;
+    io::printf("%g %g\n", c.x, c.y);
+    V2 d = -c;
+    io::printf("%g %g\n", d.x, d.y);
+    c -= a;
+    io::printf("%g %g\n", c.x, c.y);
+    c *= 2;
+    io::printf("%g %g\n", c.x, c.y);
+    c[1] = 9;
+    io::printf("%g %g %d %d %d\n", c[0], c[1], a == a, a != b, a != a);
+    V2 e = 3 * a;
+    io::printf("%g %g\n", e.x, e.y);
+    // the left operand of a compound assignment is evaluated once
+    Counter cs[2] = {{1}, {2}};
+    int i = 0;
+    cs[i++] += 10;
+    io::printf("%d %d %d\n", cs[0].n, cs[1].n, i);
+    Counter k = bump(cs[1]) + 5;
+    io::printf("%d %d\n", k.n, calls);
+    return 0;
+}

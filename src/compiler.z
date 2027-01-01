@@ -1,0 +1,1125 @@
+ns zc::compiler;
+
+cdep "stdio.h";
+cdep "stdlib.h";
+cdep "unistd.h";
+
+import z;
+import z::fs;
+import z::io;
+import z::string;
+import z::vec;
+import zc::mangle as ::;
+
+using namespace z;
+using namespace zc;
+
+// ---- Symbol archive format ----
+// .sym files store one mangled symbol per line.
+// Structs are stored as the full struct mangle (MANGLE_STRUCT mode).
+// Macros are stored as plain text.
+// An optional leading "LIB <filename>" line names the preferred library that
+// provides the symbols, e.g. "LIB libzlang.so".
+
+struct SymFile {
+    Thing **things;
+    size_t  num_things;
+    char   *cdeps;    // newline-separated cdep strings found in this sym file
+    char   *natives;  // newline-separated names that are really plain C globals
+    char   *soname;   // shared object providing these symbols, or null
+};
+
+char *thing_predecl(const Thing *t);
+char *thing_sumtype_predecl(const Thing *t);
+
+static int sym_kind_from_line(const char *line, const char **out_rest) {
+    const char *space = string::chr(line, ' ');
+    if (!space) return -1;
+    while (*space == ' ') space++;
+    if (!*space) return -1;
+    *out_rest = space;
+
+    size_t key_len = (size_t)(space - line - 1);
+    if (key_len == 3 && string::ncmp(line, "LIB", 3) == 0) return 101;
+    if (key_len == 6 && string::ncmp(line, "NATIVE", 6) == 0) return 103;
+    if (key_len == 4 && string::ncmp(line, "CDEP", 4) == 0) return 100;
+    if (key_len == 8 && string::ncmp(line, "FUNCTION", 8) == 0) return THING_FUNCTION;
+    if (key_len == 6 && string::ncmp(line, "STRUCT", 6) == 0) return THING_STRUCT;
+    if (key_len == 7 && string::ncmp(line, "TYPEDEF", 7) == 0) return THING_TYPEDEF;
+    if (key_len == 6 && string::ncmp(line, "GLOBAL", 6) == 0) return THING_VAR;
+    if (key_len == 5 && string::ncmp(line, "MACRO", 5) == 0) return THING_MACRO;
+    return -1;
+}
+
+static Thing *sym_parse_macro(const char *rest) {
+    const char *sp = string::chr(rest, ' ');
+    if (!sp) return null;
+    char *qualified = string::ndup(rest, (size_t)(sp - rest));
+    const char *definition = sp + 1;
+
+    const char *last_sep = null;
+    for (const char *p = qualified; p && p[0] && p[1]; p++) {
+        if (p[0] == ':' && p[1] == ':') last_sep = p;
+    }
+
+    Namespace *ns = null;
+    char *name = null;
+    if (last_sep) {
+        char *ns_str = string::ndup(qualified, (size_t)(last_sep - qualified));
+        ns = ns_new(ns_str);
+        z::free(ns_str);
+        name = string::dup(last_sep + 2);
+    } else {
+        name = string::dup(qualified);
+    }
+
+    mangle::StrBuf payload; payload.init();
+    payload.push(name ? name : "");
+    payload.push(" ");
+    payload.push(definition ? definition : "");
+
+    Thing *macro = thing_new(THING_MACRO, payload.as_str(), ns);
+    payload.drop();
+    z::free(qualified);
+    if (name) z::free(name);
+    return macro;
+}
+
+void sym_file_free(SymFile *sf) {
+    if (!sf) return;
+    for (size_t i = 0; i < sf->num_things; i++) {
+        thing_free(sf->things[i]);
+    }
+    if (sf->things) z::free(sf->things);
+    if (sf->cdeps)  z::free(sf->cdeps);
+    if (sf->natives) z::free(sf->natives);
+    if (sf->soname) z::free(sf->soname);
+}
+
+// Read only the LIB declaration from a sym file. Returns null when absent.
+char *sym_file_soname(const char *path) {
+    void *f = io::open_read(path);
+    if (!f) return null;
+    char line[1024];
+    char *found = null;
+    while (io::readline(f, line, sizeof(line)) > 0) {
+        size_t len = string::len(line);
+        while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r')) line[--len] = '\0';
+        if (!len) continue;
+        if (string::ncmp(line, "LIB ", 4) == 0) {
+            const char *p = line + 4;
+            while (*p == ' ') p++;
+            if (*p) found = string::dup(p);
+            break;
+        }
+    }
+    io::close(f);
+    return found;
+}
+
+static int sym_emit_sumtypes(mangle::StrBuf *out, const Thing *thing, vec::Vec<char *> *seen) {
+    if (!thing) return 1;
+    if (!sym_emit_sumtypes(out, thing->thing, seen)) return 0;
+    for (size_t i = 0; i < thing->num_things; i++) {
+        if (!sym_emit_sumtypes(out, thing->things[i], seen)) return 0;
+    }
+    if (thing->type != THING_TYPE || !thing->thing ||
+        (string::cmp(thing->strg, "result") != 0 && string::cmp(thing->strg, "option") != 0)) return 1;
+    char *id = thing_predecl(thing);
+    if (!id) return 0;
+    for (size_t i = 0; i < seen->length; i++) {
+        if (string::cmp(seen->data[i], id) == 0) {
+            z::free(id);
+            return 1;
+        }
+    }
+    size_t count = seen->length;
+    seen->push(id);
+    if (seen->length == count) {
+        z::free(id);
+        return 0;
+    }
+    char *definition = thing_sumtype_predecl(thing);
+    if (!definition) return 0;
+    out->push(definition);
+    out->push("\n");
+    z::free(definition);
+    return 1;
+}
+
+static int sym_ident_char(char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
+}
+
+// Whether `text` declares `name` itself: as the name a typedef introduces
+// ("typedef ... name;") or as a struct/union tag.
+static int sym_text_declares(const char *text, const char *name) {
+    size_t length = string::len(name);
+    const char *p = text;
+    while ((p = string::find(p, name)) != null) {
+        int whole = (p == text || !sym_ident_char(p[-1])) && !sym_ident_char(p[length]);
+        if (whole) {
+            const char *line = p;
+            while (line > text && line[-1] != '\n') line--;
+            if (p[length] == ';' && string::ncmp(line, "typedef ", 8) == 0) return 1;
+            if (p - line >= 7 && (string::ncmp(p - 7, "struct ", 7) == 0 || string::ncmp(p - 6, "union ", 6) == 0) &&
+                string::ncmp(line, "typedef ", 8) != 0) return 1;
+        }
+        p += length;
+    }
+    return 0;
+}
+
+static char *sym_struct_forwards(const char *text) {
+    mangle::StrBuf buf; buf.init();
+    vec::Vec<char *> seen = vec::Vec<char *>::new();
+    mangle::Demangler *d = mangle::demangler_new();
+    const char *p = text;
+    while (*p) {
+        if (p[0] == '_' && p[1] == 'Z' && p[2] == 'N' && (p == text || !sym_ident_char(p[-1]))) {
+            const char *end = p;
+            while (sym_ident_char(*end)) end++;
+            char *name = string::ndup(p, (size_t)(end - p));
+            int known = 0;
+            for (size_t i = 0; name && i < seen.length; i++) {
+                if (string::cmp(seen.data[i], name) == 0) { known = 1; break; }
+            }
+            if (name && !known && sym_text_declares(text, name)) known = 1;
+            if (name && !known) {
+                result<mangle::Thing *> r = mangle::demangler_demangle(d, name);
+                if (!r.error) {
+                    if (r.val->type == THING_STRUCT) {
+                        buf.push("typedef struct ");
+                        buf.push(name);
+                        buf.push(" ");
+                        buf.push(name);
+                        buf.push(";\n");
+                    }
+                    mangle::thing_free(r.val);
+                }
+                seen.push(name);
+                name = null;
+            }
+            if (name) z::free(name);
+            p = end;
+            continue;
+        }
+        p++;
+    }
+    mangle::demangler_free(d);
+    for (size_t i = 0; i < seen.length; i++) z::free(seen.data[i]);
+    seen.free();
+    return buf.take();
+}
+
+char *sym_file_predecls(const SymFile *sf) {
+    mangle::StrBuf buf; buf.init();
+    if (!sf) return buf.take();
+    vec::Vec<char *> written_sumtypes = vec::Vec<char *>::new();
+    int ok = 1;
+
+    if (sf->cdeps && *sf->cdeps) {
+        const char *p = sf->cdeps;
+        while (*p) {
+            const char *eol = string::chr(p, '\n');
+            size_t len = eol ? (size_t)(eol - p) : string::len(p);
+            if (len) {
+                buf.push("#include <");
+                char *hdr = string::ndup(p, len);
+                buf.push(hdr ? hdr : "");
+                buf.push(">\n");
+                if (hdr) z::free(hdr);
+            }
+            p += len + (eol ? 1 : 0);
+            if (!eol) break;
+        }
+    }
+
+    for (size_t pass = 0; ok && pass < 3; pass++) {
+        for (size_t i = 0; ok && i < sf->num_things; i++) {
+            Thing *thing = sf->things[i];
+            if (!thing) continue;
+
+            if (pass == 0 && thing->type != THING_STRUCT && thing->type != THING_TYPEDEF) continue;
+            if (pass == 1 && thing->type != THING_VAR) continue;
+            if (pass == 2 && thing->type != THING_FUNCTION) continue;
+
+            ok = sym_emit_sumtypes(&buf, thing, &written_sumtypes);
+            if (!ok) break;
+
+            char *decl = thing_predecl(thing);
+            if (decl && *decl) {
+                buf.push(decl);
+                buf.push("\n");
+            }
+            if (decl) z::free(decl);
+        }
+    }
+
+    for (size_t i = 0; i < written_sumtypes.length; i++) z::free(written_sumtypes.data[i]);
+    written_sumtypes.free();
+    char *result = ok ? buf.take() : null;
+    buf.drop();
+    if (result) {
+        // Declarations may mention structs of modules the importer never
+        // imported (e.g. a public Vec<T> instance of a foreign T); forward
+        // declare every Z struct named so those prototypes stay valid.
+        char *forwards = sym_struct_forwards(result);
+        if (forwards && *forwards) {
+            char *merged = string::concat(forwards, result);
+            if (merged) {
+                z::free(result);
+                result = merged;
+            }
+        }
+        if (forwards) z::free(forwards);
+    }
+    return result;
+}
+
+result<zc::compiler::SymFile *> sym_file_load(const char *path) {
+    void *f = io::open_read(path);
+    if (!f) return err("cannot open sym file");
+
+    SymFile *sf = (SymFile *)z::calloc(1, sizeof(SymFile));
+    if (!sf) { io::close(f); return err("out of memory"); }
+
+    mangle::StrBuf dep_buf; dep_buf.init();
+    mangle::StrBuf native_buf; native_buf.init();
+    vec::Vec<Thing *> things = vec::Vec<Thing *>::new();
+    char *soname = null;
+
+    // Generic template payloads are long; give the reader plenty of room.
+    size_t line_cap = 262144;
+    char *line = (char *)z::malloc(line_cap);
+    if (!line) { io::close(f); z::free(sf); return err("out of memory"); }
+    while (io::readline(f, line, line_cap) > 0) {
+        // Strip trailing newline
+        size_t len = string::len(line);
+        while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r')) { line[--len] = '\0'; }
+        if (!len) continue;
+
+        const char *rest = null;
+        int kind = sym_kind_from_line(line, &rest);
+        if (kind == 101) {
+            if (!soname) soname = string::dup(rest);
+            continue;
+        }
+        if (kind == 100 || string::ncmp(line, "cdep ", 5) == 0) {
+            dep_buf.push(kind == 100 ? rest : line + 5);
+            dep_buf.push_char('\n');
+            continue;
+        }
+
+        if (kind == THING_MACRO) {
+            Thing *macro = sym_parse_macro(rest);
+            if (macro) things.push(macro);
+            continue;
+        }
+
+        if (kind == 103) {
+            native_buf.push(rest);
+            native_buf.push_char('\n');
+            continue;
+        }
+
+        if (kind != THING_FUNCTION && kind != THING_STRUCT && kind != THING_TYPEDEF && kind != THING_VAR) {
+            if (string::ncmp(line, "_Z", 2) != 0) continue;
+            rest = line;
+            kind = -2;
+        }
+
+        Demangler *dm = demangler_new();
+        result<zc::mangle::Thing *> res = demangler_demangle(dm, rest);
+        demangler_free(dm);
+        if ((!res.error)) {
+            if (kind == -2 || res.val->type == kind) {
+                things.push(res.val);
+            } else {
+                thing_free(res.val);
+            }
+        }
+    }
+    io::close(f);
+    z::free(line);
+
+    sf->things     = things.data;
+    sf->num_things = things.length;
+    things.data    = null; // transfer ownership
+    things.free();
+    sf->cdeps = dep_buf.take();
+    sf->natives = native_buf.take();
+    sf->soname = soname;
+    return ok(sf);
+}
+
+struct ArchiveSection {
+    size_t type;
+    size_t offset;
+    size_t size;
+    size_t link;
+    size_t entsize;
+};
+
+static unsigned long long archive_uint(const char *data, size_t len, size_t off, size_t width, int little) {
+    if (!data || off > len || width > len - off || width > 8) return 0;
+    unsigned long long value = 0;
+    if (little) {
+        for (size_t i = 0; i < width; i++) {
+            value |= (unsigned long long)(unsigned char)data[off + i] << (i * 8);
+        }
+    } else {
+        for (size_t i = 0; i < width; i++) {
+            value = (value << 8) | (unsigned char)data[off + i];
+        }
+    }
+    return value;
+}
+
+static int archive_decimal_field(const char *data, size_t len, size_t off, size_t width, size_t *value) {
+    if (!data || off > len || width > len - off) return 0;
+    size_t i = 0;
+    while (i < width && (data[off + i] == ' ' || data[off + i] == '\t')) i++;
+    if (i == width || data[off + i] < '0' || data[off + i] > '9') return 0;
+    size_t parsed = 0;
+    while (i < width && data[off + i] >= '0' && data[off + i] <= '9') {
+        size_t digit = (size_t)(data[off + i] - '0');
+        if (parsed > ((size_t)-1 - digit) / 10) return 0;
+        parsed = parsed * 10 + digit;
+        i++;
+    }
+    *value = parsed;
+    return 1;
+}
+
+static char *archive_read_file(const char *path, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    void *f = io::open_read(path);
+    if (!f) return null;
+    mangle::StrBuf buf; buf.init();
+    char chunk[8192];
+    size_t n = 0;
+    while ((n = io::read(f, chunk, sizeof(chunk))) > 0) {
+        for (size_t i = 0; i < n; i++) buf.push_char(chunk[i]);
+    }
+    io::close(f);
+    if (out_len) *out_len = buf.len;
+    return buf.take();
+}
+
+static char *archive_elf_string(const char *table, size_t table_len, size_t off) {
+    if (!table || off >= table_len) return string::dup("");
+    size_t end = off;
+    while (end < table_len && table[end] != '\0') end++;
+    return string::ndup(table + off, end - off);
+}
+
+static int archive_thing_exists(vec::Vec<Thing *> *things, const Thing *thing) {
+    if (!things || !thing) return 0;
+    Mangler *m = mangler_new();
+    char *wanted = m.mangle(thing);
+    mangler_free(m);
+    if (!wanted) return 0;
+    for (size_t i = 0; i < things->length; i++) {
+        if (!things->data[i] || things->data[i]->type != thing->type) continue;
+        m = mangler_new();
+        char *existing = m.mangle(things->data[i]);
+        mangler_free(m);
+        int same = existing && string::cmp(existing, wanted) == 0;
+        if (existing) z::free(existing);
+        if (same) { z::free(wanted); return 1; }
+    }
+    z::free(wanted);
+    return 0;
+}
+
+// Pointer receivers avoid generic-method lowering gaps in the self-hosted build.
+static void archive_vec_push_thing(vec::Vec<Thing *> *things, Thing *thing) {
+    if (!things) return;
+    if (things->length >= things->capacity) {
+        size_t capacity = things->capacity == 0 ? 1 : things->capacity * 2;
+        Thing **data = (Thing **)z::realloc(things->data, capacity * sizeof(Thing *));
+        if (!data) return;
+        things->data = data;
+        things->capacity = capacity;
+    }
+    things->data[things->length++] = thing;
+}
+
+static void archive_strbuf_append(mangle::StrBuf *buf, const char *text) {
+    if (!buf || !text || !*text) return;
+    size_t len = string::len(text);
+    if (buf->len + len + 1 > buf->cap) {
+        size_t capacity = (buf->len + len + 1) * 2;
+        char *data = (char *)z::realloc(buf->data, capacity);
+        if (!data) return;
+        buf->data = data;
+        buf->cap = capacity;
+    }
+    string::mem_copy(buf->data + buf->len, text, len + 1);
+    buf->len += len;
+}
+
+static int archive_add_thing(vec::Vec<Thing *> *things, Thing *thing, const char *module_ns) {
+    if (!thing) return 0;
+    char *thing_ns = thing->ns ? ns_to_str(thing->ns) : string::dup("");
+    int matches = thing_ns && string::cmp(thing_ns, module_ns ? module_ns : "") == 0;
+    if (thing_ns) z::free(thing_ns);
+    if (!matches || archive_thing_exists(things, thing)) {
+        thing_free(thing);
+        return 0;
+    }
+    archive_vec_push_thing(things, thing);
+    return 1;
+}
+
+static Thing *archive_parse_macro(const char *raw, const char *module_ns) {
+    if (!raw || string::ncmp(raw, "_Z", 2) != 0) return null;
+    const char *p = raw + 2;
+    mangle::StrBuf nsbuf; nsbuf.init();
+    if (*p == 'N') {
+        p++;
+        while (*p && *p != '_') {
+            if (*p < '0' || *p > '9') { nsbuf.drop(); return null; }
+            size_t name_len = 0;
+            while (*p >= '0' && *p <= '9') {
+                name_len = name_len * 10 + (size_t)(*p - '0');
+                p++;
+            }
+            if (name_len == 0 || string::len(p) < name_len) { nsbuf.drop(); return null; }
+            if (nsbuf.len) nsbuf.push("::");
+            char *part = string::ndup(p, name_len);
+            nsbuf.push(part ? part : "");
+            if (part) z::free(part);
+            p += name_len;
+        }
+        if (*p != '_') { nsbuf.drop(); return null; }
+        p++;
+    }
+    if (*p != 'M') { nsbuf.drop(); return null; }
+    p++;
+    if (*p < '0' || *p > '9') { nsbuf.drop(); return null; }
+    size_t name_len = 0;
+    while (*p >= '0' && *p <= '9') {
+        name_len = name_len * 10 + (size_t)(*p - '0');
+        p++;
+    }
+    if (string::len(p) < name_len) { nsbuf.drop(); return null; }
+    char *name = string::ndup(p, name_len);
+    p += name_len;
+    mangle::StrBuf payload; payload.init();
+    payload.push(name ? name : "");
+    payload.push(" ");
+    payload.push(p);
+    const char *namespace_name = nsbuf.len ? nsbuf.as_str() : (module_ns ? module_ns : "");
+    Namespace *ns = ns_new(namespace_name);
+    Thing *thing = thing_new(THING_MACRO, payload.as_str(), ns);
+    payload.drop();
+    nsbuf.drop();
+    if (name) z::free(name);
+    return thing;
+}
+
+static void archive_parse_metadata(
+    const char *payload,
+    size_t payload_len,
+    const char *module_ns,
+    vec::Vec<Thing *> *things,
+    mangle::StrBuf *dep_headers,
+    Demangler *demangler)
+{
+    if (!payload || payload_len < 3 || string::ncmp(payload, "NS=", 3) != 0) return;
+    const char *first_end = string::chr(payload, '\n');
+    size_t first_len = first_end ? (size_t)(first_end - payload) : string::len(payload);
+    size_t ns_len = string::len(module_ns ? module_ns : "");
+    if (first_len != ns_len + 3 || string::ncmp(payload + 3, module_ns ? module_ns : "", ns_len) != 0) return;
+    const char *p = first_end ? first_end + 1 : payload + first_len;
+    const char *limit = payload + payload_len;
+    while (p < limit && *p) {
+        const char *eol = string::chr(p, '\n');
+        if (!eol || eol > limit) eol = limit;
+        char *line = string::ndup(p, (size_t)(eol - p));
+        const char *value = null;
+        if (string::ncmp(line, "STRUCT=", 7) == 0) value = line + 7;
+        else if (string::ncmp(line, "TYPEDEF=", 8) == 0) value = line + 8;
+        else if (string::ncmp(line, "GLOBAL=", 7) == 0) value = line + 7;
+        if (value) {
+            result<zc::mangle::Thing *> decoded = demangler_demangle(demangler, value);
+            if (!decoded.error) archive_add_thing(things, decoded.val, module_ns);
+        } else if (string::ncmp(line, "MACRO=", 6) == 0) {
+            archive_add_thing(things, archive_parse_macro(line + 6, module_ns), module_ns);
+        } else if (string::ncmp(line, "SPECIAL=@", 9) == 0) {
+            archive_add_thing(things, thing_new(THING_MACRO, line + 8, ns_new(module_ns)), module_ns);
+        } else if (string::ncmp(line, "CDEP=", 5) == 0 && line[5]) {
+            archive_strbuf_append(dep_headers, line + 5);
+            archive_strbuf_append(dep_headers, "\n");
+        }
+        z::free(line);
+        p = eol < limit ? eol + 1 : limit;
+    }
+}
+
+static void archive_parse_elf_object(
+    const char *data,
+    size_t len,
+    const char *module_ns,
+    vec::Vec<Thing *> *things,
+    mangle::StrBuf *dep_headers,
+    Demangler *demangler)
+{
+    if (!data || len < 20 || string::ncmp(data, "\x7f" "ELF", 4) != 0) return;
+    int elf_class = (unsigned char)data[4];
+    int endian_id = (unsigned char)data[5];
+    if ((elf_class != 1 && elf_class != 2) || (endian_id != 1 && endian_id != 2)) return;
+    int little = endian_id == 1;
+    size_t shoff = 0, shentsize = 0, shnum = 0;
+    if (elf_class == 1) {
+        if (len < 52) return;
+        shoff = (size_t)archive_uint(data, len, 32, 4, little);
+        shentsize = (size_t)archive_uint(data, len, 46, 2, little);
+        shnum = (size_t)archive_uint(data, len, 48, 2, little);
+    } else {
+        if (len < 64) return;
+        shoff = (size_t)archive_uint(data, len, 40, 8, little);
+        shentsize = (size_t)archive_uint(data, len, 58, 2, little);
+        shnum = (size_t)archive_uint(data, len, 60, 2, little);
+    }
+    size_t min_sh_size = elf_class == 1 ? 40 : 64;
+    if (shentsize < min_sh_size || shoff > len || shnum > (len - shoff) / shentsize) return;
+
+    if (shnum > (size_t)-1 / sizeof(ArchiveSection)) return;
+    ArchiveSection *sections = shnum
+        ? (ArchiveSection *)z::malloc(shnum * sizeof(ArchiveSection))
+        : null;
+    if (shnum && !sections) return;
+    for (size_t i = 0; i < shnum; i++) {
+        size_t off = shoff + i * shentsize;
+        ArchiveSection section;
+        section.type = (size_t)archive_uint(data, len, off + 4, 4, little);
+        if (elf_class == 1) {
+            section.offset = (size_t)archive_uint(data, len, off + 16, 4, little);
+            section.size = (size_t)archive_uint(data, len, off + 20, 4, little);
+            section.link = (size_t)archive_uint(data, len, off + 24, 4, little);
+            section.entsize = (size_t)archive_uint(data, len, off + 36, 4, little);
+        } else {
+            section.offset = (size_t)archive_uint(data, len, off + 24, 8, little);
+            section.size = (size_t)archive_uint(data, len, off + 32, 8, little);
+            section.link = (size_t)archive_uint(data, len, off + 40, 4, little);
+            section.entsize = (size_t)archive_uint(data, len, off + 56, 8, little);
+        }
+        sections[i] = section;
+    }
+
+    for (size_t si = 0; si < shnum; si++) {
+        ArchiveSection *symtab = &sections[si];
+        if ((symtab->type != 2 && symtab->type != 11)
+            || symtab->link >= shnum
+            || symtab->offset > len || symtab->size > len - symtab->offset) continue;
+        ArchiveSection *strtab = &sections[symtab->link];
+        if (strtab->offset > len || strtab->size > len - strtab->offset) continue;
+        size_t ent_size = symtab->entsize ? symtab->entsize : (elf_class == 1 ? 16 : 24);
+        if (ent_size < (elf_class == 1 ? 16 : 24)) continue;
+        size_t table_end = symtab->offset + symtab->size;
+        for (size_t ent_off = symtab->offset; ent_off <= table_end && ent_size <= table_end - ent_off; ent_off += ent_size) {
+            size_t st_name = (size_t)archive_uint(data, len, ent_off, 4, little);
+            unsigned char st_info;
+            size_t st_shndx, st_value, st_size;
+            if (elf_class == 1) {
+                st_info = (unsigned char)data[ent_off + 12];
+                st_shndx = (size_t)archive_uint(data, len, ent_off + 14, 2, little);
+                st_value = (size_t)archive_uint(data, len, ent_off + 4, 4, little);
+                st_size = (size_t)archive_uint(data, len, ent_off + 8, 4, little);
+            } else {
+                st_info = (unsigned char)data[ent_off + 4];
+                st_shndx = (size_t)archive_uint(data, len, ent_off + 6, 2, little);
+                st_value = (size_t)archive_uint(data, len, ent_off + 8, 8, little);
+                st_size = (size_t)archive_uint(data, len, ent_off + 16, 8, little);
+            }
+            char *name = archive_elf_string(data + strtab->offset, strtab->size, st_name);
+            if (!name || !*name) { if (name) z::free(name); continue; }
+
+            if (string::ncmp(name, "_ZZmeta_", 8) == 0 && st_shndx < shnum && st_shndx > 0) {
+                ArchiveSection *meta = &sections[st_shndx];
+                if (st_value <= meta->size && st_size <= meta->size - st_value
+                    && meta->offset <= len && st_value <= len - meta->offset
+                    && st_size <= len - meta->offset - st_value) {
+                    archive_parse_metadata(data + meta->offset + st_value, st_size, module_ns, things, dep_headers, demangler);
+                }
+            } else if ((st_info & 0x0f) != 0 && string::ncmp(name, "_Z", 2) == 0) {
+                result<zc::mangle::Thing *> decoded = demangler_demangle(demangler, name);
+                if (!decoded.error) {
+                    Thing *thing = decoded.val;
+                    if (thing->type == THING_FUNCTION || thing->type == THING_STRUCT
+                        || thing->type == THING_VAR || thing->type == THING_TYPEDEF) {
+                        archive_add_thing(things, thing, module_ns);
+                    } else {
+                        thing_free(thing);
+                    }
+                }
+            }
+            z::free(name);
+        }
+    }
+    if (sections) z::free(sections);
+}
+
+result<zc::compiler::SymFile *> archive_sym_file_load(const char *path, const char *module_ns) {
+    size_t data_len = 0;
+    char *data = archive_read_file(path, &data_len);
+    if (!data) return err("cannot read archive");
+    if (data_len < 8 || string::ncmp(data, "!<arch>\n", 8) != 0) {
+        z::free(data);
+        return err("invalid ar archive");
+    }
+
+    vec::Vec<Thing *> things = vec::Vec<Thing *>::new();
+    mangle::StrBuf dep_headers; dep_headers.init();
+    Demangler *demangler = demangler_new();
+    const char *long_names = null;
+    size_t long_names_len = 0;
+    size_t pos = 8;
+    while (pos <= data_len && 60 <= data_len - pos) {
+        if (data[pos + 58] != '`' || data[pos + 59] != '\n') break;
+        char name[17];
+        string::copy_n(name, data + pos, 16);
+        name[16] = '\0';
+        size_t name_len = 16;
+        while (name_len && name[name_len - 1] == ' ') name[--name_len] = '\0';
+        size_t member_len = 0;
+        if (!archive_decimal_field(data, data_len, pos + 48, 10, &member_len)) break;
+        size_t member = pos + 60;
+        if (member > data_len || member_len > data_len - member) break;
+        const char *object = data + member;
+        size_t object_len = member_len;
+        if (string::cmp(name, "//") == 0) {
+            long_names = object;
+            long_names_len = object_len;
+        } else if (string::ncmp(name, "#1/", 3) == 0) {
+            size_t bsd_name_len = 0;
+            if (archive_decimal_field(name, name_len, 3, name_len - 3, &bsd_name_len)
+                && bsd_name_len <= object_len) {
+                object += bsd_name_len;
+                object_len -= bsd_name_len;
+            }
+        } else if (name[0] == '/' && name[1] >= '0' && name[1] <= '9') {
+            size_t name_offset = 0;
+            if (archive_decimal_field(name, name_len, 1, name_len - 1, &name_offset)
+                && long_names && name_offset < long_names_len) {
+                size_t name_end = name_offset;
+                while (name_end < long_names_len && long_names[name_end] != '/' && long_names[name_end] != '\n') name_end++;
+            }
+        }
+        int special = string::cmp(name, "/") == 0 || string::cmp(name, "//") == 0
+            || string::cmp(name, "/SYM64/") == 0 || string::cmp(name, "/SYM64") == 0;
+        if (!special) archive_parse_elf_object(object, object_len, module_ns, &things, &dep_headers, demangler);
+        pos = member + member_len + (member_len & 1);
+    }
+    demangler_free(demangler);
+    z::free(data);
+
+    SymFile *sf = (SymFile *)z::calloc(1, sizeof(SymFile));
+    if (!sf) {
+        for (size_t i = 0; i < things.length; i++) thing_free(things.data[i]);
+        things.free();
+        dep_headers.drop();
+        return err("out of memory");
+    }
+    sf->things = things.data;
+    sf->num_things = things.length;
+    things.data = null;
+    things.free();
+    sf->cdeps = dep_headers.take();
+    sf->natives = string::dup("");
+    sf->soname = null;
+    return ok(sf);
+}
+
+result<void *> sym_file_save(const char *path, mangle::Thing **things, size_t count, const char *cdeps, const char *natives, const char *soname) {
+    void *f = io::open_write(path);
+    if (!f) return err("cannot write sym file");
+
+    if (soname && *soname) io::fprintf(f, "LIB %s\n", soname);
+
+    if (natives && *natives) {
+        const char *p = natives;
+        while (*p) {
+            const char *eol = string::chr(p, '\n');
+            size_t len = eol ? (size_t)(eol - p) : string::len(p);
+            if (len) {
+                char tmp[256];
+                if (len > 254) len = 254;
+                string::copy_n(tmp, p, len); tmp[len] = '\0';
+                io::fprintf(f, "NATIVE %s\n", tmp);
+            }
+            p += len + (eol ? 1 : 0);
+            if (!eol) break;
+        }
+    }
+
+    if (cdeps && *cdeps) {
+        const char *p = cdeps;
+        while (*p) {
+            const char *eol = string::chr(p, '\n');
+            size_t len = eol ? (size_t)(eol - p) : string::len(p);
+            if (len) {
+                char tmp[512];
+                if (len > 510) len = 510;
+                string::copy_n(tmp, p, len); tmp[len] = '\0';
+                io::fprintf(f, "CDEP %s\n", tmp);
+            }
+            p += len + (eol ? 1 : 0);
+            if (!eol) break;
+        }
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        if (!things[i]) continue;
+        if (things[i]->type == THING_MACRO) {
+            const char *payload = things[i]->strg ? things[i]->strg : "";
+            // strg is `name (params) body`; only the name belongs in the qualifier
+            const char *sp = string::chr(payload, ' ');
+            const char *rest = sp ? sp + 1 : "";
+            char *name = sp ? string::ndup(payload, (size_t)(sp - payload)) : string::dup(payload);
+            char *ns_name = things[i]->ns ? ns_to_str(things[i]->ns) : string::dup("");
+            if (ns_name && *ns_name) io::fprintf(f, "MACRO %s::%s %s\n", ns_name, name ? name : "", rest);
+            else io::fprintf(f, "MACRO %s %s\n", name ? name : "", rest);
+            if (ns_name) z::free(ns_name);
+            if (name) z::free(name);
+            continue;
+        }
+
+        Mangler *m = mangler_new();
+        char *sym = m.mangle(things[i]);
+        mangler_free(m);
+        if (things[i]->type == THING_FUNCTION) io::fprintf(f, "FUNCTION %s\n", sym);
+        else if (things[i]->type == THING_STRUCT) io::fprintf(f, "STRUCT %s\n", sym);
+        else if (things[i]->type == THING_TYPEDEF) io::fprintf(f, "TYPEDEF %s\n", sym);
+        else if (things[i]->type == THING_VAR && things[i]->ns) io::fprintf(f, "GLOBAL %s\n", sym);
+        z::free(sym);
+    }
+    io::close(f);
+    return ok(null);
+}
+
+// ---- Preprocessor ----
+
+// Both successful output and error messages are owned by the caller.
+// `defines` holds extra preprocessor flags (the project's -D/-U cflags).
+result<char *> run_preproc(const char *input_file, const char *cc, const char *defines) {
+    if (!cc || !*cc) cc = "gcc";
+    if (!defines) defines = "";
+
+    char path[] = "/tmp/zc-pp-out-XXXXXX";
+    int fd = c::mkstemp(path);
+    if (fd < 0) return err(string::dup("failed to create preprocessor output"));
+    if (c::close(fd) != 0) {
+        c::unlink(path);
+        return err(string::dup("failed to close preprocessor output"));
+    }
+
+    char cmd[4096];
+    if (io::format(cmd, sizeof(cmd), "%s -E -x c%s \"%s\" -o \"%s\" 2>&1", cc, defines, input_file, path) >= (int)sizeof(cmd)) {
+        c::unlink(path);
+        return err(string::dup("preprocessor command line too long"));
+    }
+
+    void *pipe = io::popen(cmd, "r");
+    if (!pipe) {
+        c::unlink(path);
+        return err(string::dup("failed to run preprocessor"));
+    }
+
+    mangle::StrBuf diagnostics; diagnostics.init();
+    char tmp[4096];
+    while (io::readline(pipe, tmp, sizeof(tmp)) > 0) {
+        diagnostics.push(tmp);
+    }
+    int status = io::pclose(pipe);
+    if (status != 0) {
+        c::unlink(path);
+        char *message = diagnostics.len ? diagnostics.take() : string::dup("preprocessor failed");
+        diagnostics.drop();
+        return err(message);
+    }
+    if (diagnostics.len) io::eprintf("%s", diagnostics.as_str());
+    diagnostics.drop();
+    void *output = io::open_read(path);
+    int removed = c::unlink(path) == 0;
+    if (!output) return err(string::dup("failed to open preprocessor output"));
+    if (!removed) {
+        io::close(output);
+        return err(string::dup("failed to remove preprocessor output"));
+    }
+
+    mangle::StrBuf buf; buf.init();
+    size_t count;
+    while ((count = io::read(output, tmp, sizeof(tmp) - 1)) > 0) {
+        tmp[count] = '\0';
+        buf.push(tmp);
+    }
+    int failed = c::ferror((c::FILE *)output);
+    if (io::close(output) != 0) failed = 1;
+    if (failed) {
+        buf.drop();
+        return err(string::dup("failed to read preprocessor output"));
+    }
+    return ok(buf.take());
+}
+
+// ---- Compilation ----
+
+result<void *> compile_c_to_obj(const char *c_file, const char *out_path, const char *cc, const char **extra_flags, size_t num_flags) {
+    if (!cc || !*cc) cc = "gcc";
+
+    mangle::StrBuf cmd; cmd.init();
+    cmd.push(cc);
+    cmd.push(" -c \"");
+    cmd.push(c_file);
+    cmd.push("\" -o \"");
+    cmd.push(out_path);
+    cmd.push("\"");
+    for (size_t i = 0; i < num_flags; i++) {
+        cmd.push_char(' ');
+        cmd.push(extra_flags[i]);
+    }
+    cmd.push(" 2>&1");
+
+    char *full_cmd = cmd.take();
+    void *pipe = io::popen(full_cmd, "r");
+    z::free(full_cmd);
+    if (!pipe) return err("failed to run compiler");
+
+    mangle::StrBuf out; out.init();
+    char tmp[4096];
+    while (io::readline(pipe, tmp, sizeof(tmp)) > 0) { out.push(tmp); }
+    int status = io::pclose(pipe);
+
+    if (status != 0) {
+        char *msg = out.take();
+        return err(msg ? msg : "compilation failed");
+    }
+    out.drop();
+    return ok(null);
+}
+
+result<void *> link_executable(const char **obj_files, size_t num_objs, const char *output, const char *cc, const char **ldflags, size_t num_ldflags) {
+    if (!cc || !*cc) cc = "gcc";
+
+    mangle::StrBuf cmd; cmd.init();
+    cmd.push(cc);
+    for (size_t i = 0; i < num_objs; i++) {
+        cmd.push(" \""); cmd.push(obj_files[i]); cmd.push("\"");
+    }
+    cmd.push(" -o \""); cmd.push(output); cmd.push("\"");
+    for (size_t i = 0; i < num_ldflags; i++) {
+        cmd.push_char(' '); cmd.push(ldflags[i]);
+    }
+    cmd.push(" 2>&1");
+
+    char *full_cmd = cmd.take();
+    void *pipe = io::popen(full_cmd, "r");
+    z::free(full_cmd);
+    if (!pipe) return err("failed to run linker");
+
+    mangle::StrBuf out; out.init();
+    char tmp[4096];
+    while (io::readline(pipe, tmp, sizeof(tmp)) > 0) { out.push(tmp); }
+    int status = io::pclose(pipe);
+
+    if (status != 0) {
+        char *msg = out.take();
+        return err(msg ? msg : "link failed");
+    }
+    out.drop();
+    return ok(null);
+}
+
+result<void *> link_archive(const char **obj_files, size_t num_objs, const char *output) {
+    char *temp = string::concat(output, ".tmp");
+    defer z::free(temp);
+    if (fs::exists(temp) && fs::remove(temp).error) return err("could not replace temporary archive");
+    defer c::remove(temp);
+    mangle::StrBuf cmd; cmd.init();
+    cmd.push("ar rcs \""); cmd.push(temp); cmd.push("\"");
+    for (size_t i = 0; i < num_objs; i++) {
+        cmd.push(" \""); cmd.push(obj_files[i]); cmd.push("\"");
+    }
+    cmd.push(" 2>&1");
+
+    char *full_cmd = cmd.take();
+    void *pipe = io::popen(full_cmd, "r");
+    z::free(full_cmd);
+    if (!pipe) return err("failed to run ar");
+
+    mangle::StrBuf out; out.init();
+    char tmp[1024];
+    while (io::readline(pipe, tmp, sizeof(tmp)) > 0) { out.push(tmp); }
+    int status = io::pclose(pipe);
+    if (status != 0) return err(out.take());
+    out.drop();
+    if (c::rename(temp, output) != 0) return err("could not replace the archive");
+    return ok(null);
+}
+
+result<void *> link_shared(const char **obj_files, size_t num_objs, const char *output, const char *soname, const char *cc, const char **ldflags, size_t num_ldflags) {
+    if (!cc || !*cc) cc = "gcc";
+
+    mangle::StrBuf cmd; cmd.init();
+    cmd.push(cc);
+    cmd.push(" -shared");
+    if (soname && *soname) {
+        cmd.push(" -Wl,-soname,");
+        cmd.push(soname);
+    }
+    for (size_t i = 0; i < num_objs; i++) {
+        cmd.push(" \""); cmd.push(obj_files[i]); cmd.push("\"");
+    }
+    cmd.push(" -o \""); cmd.push(output); cmd.push("\"");
+    for (size_t i = 0; i < num_ldflags; i++) {
+        cmd.push_char(' '); cmd.push(ldflags[i]);
+    }
+    cmd.push(" 2>&1");
+
+    char *full_cmd = cmd.take();
+    void *pipe = io::popen(full_cmd, "r");
+    z::free(full_cmd);
+    if (!pipe) return err("failed to run linker");
+
+    mangle::StrBuf out; out.init();
+    char tmp[4096];
+    while (io::readline(pipe, tmp, sizeof(tmp)) > 0) { out.push(tmp); }
+    int status = io::pclose(pipe);
+
+    if (status != 0) {
+        char *msg = out.take();
+        return err(msg ? msg : "shared link failed");
+    }
+    out.drop();
+    return ok(null);
+}
+
+static int files_cmp(const void *a, const void *b) {
+    return string::cmp(*(const char **)a, *(const char **)b);
+}
+
+// Sorts `list` bytewise.
+void sort_strings(vec::Vec<char *> *list) {
+    if (list->length > 1) c::qsort(list->data, list->length, sizeof(char *), &files_cmp);
+}
+
+static int has_any_suffix(const char *name, const char **suffixes, size_t num_suffixes) {
+    size_t n = string::len(name);
+    for (size_t i = 0; i < num_suffixes; i++) {
+        size_t k = string::len(suffixes[i]);
+        if (n > k && string::cmp(name + n - k, suffixes[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static void collect_files_in(const char *dir, const char **suffixes, size_t num_suffixes, int recurse,
+                             vec::Vec<char *> *out) {
+    result<vec::Vec<char *>> listed = fs::list(dir);
+    if (listed.error) return;
+    size_t dlen = string::len(dir);
+    int slash = dlen > 0 && dir[dlen - 1] == '/';
+    for (size_t i = 0; i < listed.val.length; i++) {
+        const char *name = listed.val.data[i];
+        size_t nlen = string::len(name);
+        char *full = (char *)z::malloc(dlen + nlen + 2);
+        string::copy_n(full, dir, dlen);
+        size_t at = dlen;
+        if (!slash) full[at++] = '/';
+        string::copy_n(full + at, name, nlen + 1);
+        result<fs::Info> info = fs::stat(full, 0);
+        if (!info.error && info.val.is_dir && recurse) {
+            collect_files_in(full, suffixes, num_suffixes, recurse, out);
+        } else if (!info.error && info.val.is_file && has_any_suffix(name, suffixes, num_suffixes)) {
+            out->push(full);
+            continue;
+        }
+        z::free(full);
+    }
+    fs::free_list(&listed.val);
+}
+
+// The regular files below `dir` (only in `dir` itself unless `recurse`) whose
+// names end in one of `suffixes`, as `dir/...` paths sorted bytewise; symbolic
+// links are not followed. Free with `fs::free_list`.
+vec::Vec<char *> collect_files(const char *dir, const char **suffixes, size_t num_suffixes, int recurse) {
+    vec::Vec<char *> out = vec::Vec<char *>::new();
+    collect_files_in(dir, suffixes, num_suffixes, recurse, &out);
+    sort_strings(&out);
+    return out;
+}
+
+// Load all sym files from a directory and return all discovered Things.
+// When flat is set, only the directory itself is scanned, not its subdirectories.
+static result<zc::compiler::SymFile *> load_sym_dir_depth(const char *dir, int flat) {
+    const char *suffixes[] = {".sym"};
+    vec::Vec<char *> paths = collect_files(dir, suffixes, 1, !flat);
+
+    vec::Vec<Thing *> all_things = vec::Vec<Thing *>::new();
+    mangle::StrBuf all_cdeps; all_cdeps.init();
+
+    for (size_t p = 0; p < paths.length; p++) {
+        const char *path = paths.data[p];
+        result<zc::compiler::SymFile *> r = sym_file_load(path);
+        if (!(!r.error)) continue;
+        SymFile *sf = r.val;
+
+        for (size_t k = 0; k < sf->num_things; k++) {
+            all_things.push(thing_clone(sf->things[k]));
+        }
+        if (sf->cdeps) all_cdeps.push(sf->cdeps);
+        sym_file_free(sf); z::free(sf);
+    }
+    fs::free_list(&paths);
+
+    SymFile *merged = (SymFile *)z::calloc(1, sizeof(SymFile));
+    merged->things     = all_things.data;
+    merged->num_things = all_things.length;
+    all_things.data    = null;
+    all_things.free();
+    merged->cdeps = all_cdeps.take();
+    return ok(merged);
+}
+
+result<zc::compiler::SymFile *> load_sym_dir(const char *dir) {
+    return load_sym_dir_depth(dir, 0);
+}
+
+result<zc::compiler::SymFile *> load_sym_dir_flat(const char *dir) {
+    return load_sym_dir_depth(dir, 1);
+}
+
+// Locate the C compiler to use (respects $CC env var).
+static char *compiler_override = null;
+
+// Makes find_compiler() (used for preprocessing too) return `cc`; null restores the default.
+void set_compiler(const char *cc) {
+    if (compiler_override) z::free(compiler_override);
+    compiler_override = cc && *cc ? string::dup(cc) : null;
+}
+
+const char *find_compiler() {
+    if (compiler_override && *compiler_override) return compiler_override;
+    const char *cc = io::env("CC");
+    if (cc && *cc) return cc;
+    return "gcc";
+}
+
+// Default search directories (csv) for installed Z libraries: $ZC_DYLIB_DIR,
+// else /usr/local/lib/z and /usr/lib/z. Each holds lib<name>.so / lib<name>.a
+// plus sym/<namespace>.sym (older installs put the .sym files at the root).
+const char *default_dylib_dirs() {
+    const char *dir = io::env("ZC_DYLIB_DIR");
+    if (dir && *dir) return dir;
+    return "/usr/local/lib/z,/usr/lib/z";
+}
+
+// Default `zc install` prefix: $ZC_PREFIX, else /usr/local.
+const char *default_install_prefix() {
+    const char *p = io::env("ZC_PREFIX");
+    if (p && *p) return p;
+    return "/usr/local";
+}

@@ -1,0 +1,10 @@
+// From docs/stdlib.md, example 13.
+import z::cstdio;
+
+int c::main() {
+    cstdio::fprintf(cstdio::stderr, "warning: %d\n", 3);
+    cstdio::FILE *f = cstdio::fopen("out.txt", "w");
+    if (f) cstdio::fclose(f);
+    cstdio::remove("out.txt");
+    return 0;
+}

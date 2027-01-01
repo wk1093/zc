@@ -1,0 +1,2 @@
+error: variable length array `a` cannot have static storage duration
+error: could not compile `t` due to 1 previous error

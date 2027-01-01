@@ -1,0 +1,61 @@
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef int (*BinOp)(int, int);
+
+static int add(int a, int b) { return a + b; }
+
+static int apply(BinOp f, int a, int b) {
+    return f(a, b);
+}
+
+static int cmp_desc(const void *a, const void *b) {
+    return *(const int *)b - *(const int *)a;
+}
+
+static fn<int(int, int)> pick(int which) {
+    if (which == 0) return add;
+    return fn(int a, int b) { return a * b; };
+}
+
+int c::main() {
+    // From a named function and from a closure without captures.
+    fn<int(int, int)> f = add;
+    fn<int(int, int)> g = fn(int a, int b) { return a - b; };
+    printf("%d %d\n", f(3, 4), g(3, 4));
+    printf("%d %d\n", apply(f, 3, 4), apply(g, 10, 4));
+
+    // Through a function returning `fn`, assignment and explicit cast.
+    BinOp p = pick(1);
+    printf("%d\n", p(6, 7));
+    p = pick(0);
+    printf("%d\n", p(6, 7));
+    printf("%d\n", ((int (*)(int, int))g)(9, 2));
+
+    // Same descriptor reused: the pointers compare equal.
+    fn<int(int, int)> f2 = add;
+    BinOp q1 = f;
+    BinOp q2 = f2;
+    printf("%d %d\n", q1 == q2, q1 == add);
+
+    // A null `fn` gives a null pointer.
+    fn<int(int, int)> none = null;
+    BinOp n = none;
+    printf("%d\n", n == null);
+
+    // Through C: qsort with a `fn` value.
+    fn<int(const void *, const void *)> cmp = cmp_desc;
+    int xs[] = {5, 2, 9, 1, 7};
+    qsort(xs, 5, sizeof(int), cmp);
+    cmp = fn(const void *a, const void *b) { return *(const int *)a - *(const int *)b; };
+    for (int i = 0; i < 5; i++) printf("%d ", xs[i]);
+    qsort(xs, 5, sizeof(int), cmp);
+    for (int i = 0; i < 5; i++) printf("%d ", xs[i]);
+    printf("\n");
+
+    // Capturing values still work as `fn` values.
+    int k = 10;
+    fn<int(int, int)> h = fn[k](int a, int b) { return a + b + k; };
+    printf("%d\n", h(1, 2));
+    return 0;
+}

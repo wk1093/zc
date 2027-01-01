@@ -1,0 +1,2 @@
+import m;
+int c::main() { return 0; }

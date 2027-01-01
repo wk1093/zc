@@ -1,0 +1,49 @@
+// @lp64
+// From docs/syntax.md, example 1.
+import z::io;
+
+struct Point { int x; int y; };
+
+enum Dir { NORTH, EAST, SOUTH, WEST };
+
+static int table[] = { 1, 2, 3, 4 };
+
+/* block comment */
+static const char *dir_name(Dir d) {
+    switch (d) {
+    case Dir::NORTH: return "north";
+    case Dir::EAST:  return "east";
+    default:    return "other";
+    }
+}
+
+int c::main() {
+    // literals
+    int hex = 0xFF;
+    int bin = 0b1010;
+    unsigned long big = 10000000000UL;
+    double ratio = 1.5e3;
+    float half = 0.5f;
+    char letter = 'z';
+    const char *msg = "multi-part "
+                      "string";
+    bool flag = true;
+    void *nothing = null;
+
+    Point p = { .x = 1, .y = 2 };
+    Point *pp = &p;
+    pp->y += 10;
+    struct Point q = (Point){ 3, 4 };
+
+    int sum = 0;
+    for (int i = 0; i < (int)(sizeof(table) / sizeof(table[0])); i++) sum += table[i];
+    int n = 0;
+    do { n++; } while (n < 3);
+    while (1) { if (n-- == 0) break; }
+    if (flag && nothing == null) goto done;
+    io::println("skipped");
+done:
+    io::printf("%d %d %lu %.1f %.1f %c %s\n", hex, bin, big, ratio, (double)half, letter, msg);
+    io::printf("%d %d %d %d %s\n", p.x, p.y, q.x, sum, dir_name(Dir::EAST));
+    return 0;
+}

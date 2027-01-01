@@ -1,0 +1,162 @@
+import z;
+
+generic<T> {
+    /// @brief A growable array that owns its element storage.
+    /// @note Call `free()` when done. Copying a vector value does not copy its storage.
+    struct Vec {
+        T *data;
+        size_t length;
+        size_t capacity;
+    };
+
+    /// @return An empty vector. Storage is allocated on the first successful push.
+    static Vec Vec::new() {
+        Vec v = {.data = null, .length = 0, .capacity = 0};
+        return v;
+    }
+
+    /// @brief Reserve initial space without adding elements.
+    /// @param n Number of elements to reserve room for.
+    /// @return An empty vector with room for `n` elements if allocation succeeds.
+    static Vec Vec::with_capacity(size_t n) {
+        Vec v = {.data = null, .length = 0, .capacity = 0};
+        if (n > 0) {
+            v.data = (T *)z::malloc(n * sizeof(T));
+            if (v.data != null) v.capacity = n;
+        }
+        return v;
+    }
+
+    /// @brief Release the element storage and reset the vector to empty.
+    void Vec::free() {
+        if (self->data != null) {
+            z::free(self->data);
+            self->data = null;
+            self->length = 0;
+            self->capacity = 0;
+        }
+    }
+
+    /// @brief Append a value, growing the buffer if needed.
+    /// @note If allocation fails, the vector is unchanged.
+    void Vec::push(T value) {
+        if (self->length >= self->capacity) {
+            size_t new_capacity = self->capacity == 0 ? 1 : self->capacity * 2;
+            T *new_data = (T *)z::realloc(self->data, new_capacity * sizeof(T));
+            if (new_data == null) {
+                return;
+            }
+            self->data = new_data;
+            self->capacity = new_capacity;
+        }
+        self->data[self->length++] = value;
+    }
+
+    /// @return The element at `index`, or a zero-initialized value if out of bounds.
+    T Vec::get(size_t index) {
+        if (index >= self->length) {
+            return (T){0};
+        }
+        return self->data[index];
+    }
+
+    void Vec::set(size_t index, T value) {
+        if (index >= self->length) {
+            return;
+        }
+        self->data[index] = value;
+    }
+
+    void Vec::remove(size_t index) {
+        if (index >= self->length) {
+            return;
+        }
+        if (index < self->length - 1) {
+            z::memmove(self->data + index,
+                       self->data + index + 1,
+                       (self->length - index - 1) * sizeof(T));
+        }
+        self->length--;
+    }
+
+    /// @brief Remove all elements without releasing the allocated storage.
+    void Vec::clear() {
+        self->length = 0;
+    }
+
+    void Vec::resize(size_t new_length) {
+        if (new_length > self->capacity) {
+            T *new_data = (T *)z::realloc(self->data, new_length * sizeof(T));
+            if (new_data == null) {
+                return;
+            }
+            self->data = new_data;
+            self->capacity = new_length;
+        }
+        self->length = new_length;
+    }
+
+    void Vec::reserve(size_t new_capacity) {
+        if (new_capacity > self->capacity) {
+            T *new_data = (T *)z::realloc(self->data, new_capacity * sizeof(T));
+            if (new_data == null) {
+                return;
+            }
+            self->data = new_data;
+            self->capacity = new_capacity;
+        }
+    }
+
+    void Vec::shrink_to_fit() {
+        if (self->length < self->capacity) {
+            T *new_data = (T *)z::realloc(self->data, self->length * sizeof(T));
+            if (new_data == null && self->length > 0) {
+                return;
+            }
+            self->data = new_data;
+            self->capacity = self->length;
+        }
+    }
+
+    void Vec::insert(size_t index, T value) {
+        if (index > self->length) {
+            return;
+        }
+        if (self->length >= self->capacity) {
+            size_t new_capacity = self->capacity == 0 ? 1 : self->capacity * 2;
+            T *new_data = (T *)z::realloc(self->data, new_capacity * sizeof(T));
+            if (new_data == null) {
+                return;
+            }
+            self->data = new_data;
+            self->capacity = new_capacity;
+        }
+        if (index < self->length) {
+            z::memmove(self->data + index + 1,
+                       self->data + index,
+                       (self->length - index) * sizeof(T));
+        }
+        self->data[index] = value;
+        self->length++;
+    }
+
+    void Vec::pop() {
+        if (self->length == 0) {
+            return;
+        }
+        self->length--;
+    }
+
+    /// @return The elements as a slice. It stays valid until the vector grows or is freed.
+    /// @note `for (T x in v)` iterates this slice; `for (T *p in v)` binds each element's address.
+    T[:] Vec::iter() {
+        return self->data[0:self->length];
+    }
+
+    T operator[](Vec vec, size_t index) {
+        return Vec::get(&vec, index);
+    }
+
+
+}
+

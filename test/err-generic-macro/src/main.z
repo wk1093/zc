@@ -1,0 +1,6 @@
+cdep "gsel.h";
+
+int c::main() {
+    int a = 3;
+    return c::GS_KIND(a);
+}

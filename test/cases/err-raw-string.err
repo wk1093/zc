@@ -1,0 +1,2 @@
+error: backtick-quoted raw strings are only allowed as struct field tags
+4 |     const char *s = `not a field tag`;

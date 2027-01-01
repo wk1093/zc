@@ -1,0 +1,26 @@
+import rust::rustls;
+import z::io;
+
+int c::main() {
+    c::struct_rustls_str version = rustls::rustls_version();
+    io::printf("%.*s\n", (int)version.len, version.data);
+
+    size_t count = rustls::rustls_default_crypto_provider_ciphersuites_len();
+    if (!count) {
+        io::eprintf("Rustls returned no default cipher suites\n");
+        return 1;
+    }
+
+    io::println("Default cipher suites:");
+    for (size_t i = 0; i < count; i++) {
+        const c::struct_rustls_supported_ciphersuite *suite = rustls::rustls_default_crypto_provider_ciphersuites_get(i);
+        if (!suite) {
+            io::eprintf("Rustls returned no cipher suite at index %zu\n", i);
+            return 1;
+        }
+        c::struct_rustls_str name = rustls::rustls_supported_ciphersuite_get_name(suite);
+        io::printf("  %04x  %.*s\n", (unsigned int)rustls::rustls_supported_ciphersuite_get_suite(suite),
+                   (int)name.len, name.data);
+    }
+    return 0;
+}

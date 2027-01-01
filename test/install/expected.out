@@ -1,0 +1,96 @@
+== libraries
+Installed prefix/lib/z/libshapes.a
+Installed prefix/lib/z/sym/shapes.geo.sym
+Installed prefix/lib/z/doc/shapes/shapes.geo.z
+Installed 2 source files to prefix/lib/z/src/shapes
+Installed prefix/lib/z/libshapes.zsrc
+Installed prefix/lib/z/.installed/shapes.files
+Build complete: build/libextra.so
+Installed prefix/lib/z/libextra.so
+Installed prefix/lib/z/libextra.a
+Installed prefix/lib/z/sym/extra.util.sym
+Installed 2 source files to prefix/lib/z/src/extra
+Installed prefix/lib/z/libextra.zsrc
+Installed prefix/lib/z/.installed/extra.files
+Installed prefix/lib/z/libgreet.so
+Installed prefix/lib/z/sym/greet.hello.sym
+Installed 2 source files to prefix/lib/z/src/greet
+Installed prefix/lib/z/libgreet.zsrc
+Installed prefix/lib/z/.installed/greet.files
+== app
+Build complete: build/app
+hello, installed
+24
+Installed prefix/bin/app
+Installed prefix/lib/z/.installed/app.files
+hello, installed
+24
+hello, installed
+== run with arguments
+[two words]
+[--backend=literal]
+[]
+error: pass arguments to the executable after '--'
+exit: 1
+== linkage
+default shared; --static picks archive and keeps shared-only dependency
+warning: --static honors explicit dynamic linkage for 'extra'
+explicit static linkage overrides the default
+--force-dynamic overrides explicit static linkage
+error: --force-static: library 'greet' has no static variant
+error: --dynamic conflicts with --static
+libsolo.a
+libsolo.zsrc
+libsolo.so
+libsolo.zsrc
+warning: --static: 'greet' (target = dylib) is built as a shared library
+error: --force-static cannot build 'greet' (target = dylib)
+error: target does not support the requested linkage
+C libraries --static:
+42
+libcfoo.a
+C libraries --dynamic:
+warning: --dynamic: C library '-lcbar' has no dynamic variant; linking it statically
+42
+C libraries --force-dynamic:
+error: --force-dynamic: C library '-lcbar' has no dynamic variant
+== layout
+./bin/app
+./lib/z/.installed/app.files
+./lib/z/.installed/extra.files
+./lib/z/.installed/greet.files
+./lib/z/.installed/shapes.files
+./lib/z/doc/shapes/shapes.geo.z
+./lib/z/libextra.a
+./lib/z/libextra.so
+./lib/z/libextra.zsrc
+./lib/z/libgreet.so
+./lib/z/libgreet.zsrc
+./lib/z/libshapes.a
+./lib/z/libshapes.zsrc
+./lib/z/src/extra/project.zproj
+./lib/z/src/extra/src/util.z
+./lib/z/src/greet/project.zproj
+./lib/z/src/greet/src/hello.z
+./lib/z/src/shapes/project.zproj
+./lib/z/src/shapes/src/geo.z
+./lib/z/sym/extra.util.sym
+./lib/z/sym/greet.hello.sym
+./lib/z/sym/shapes.geo.sym
+LIB libshapes.a
+LIB libgreet.so
+== uninstall
+Removed 5 file(s) of 'greet' from prefix/lib/z
+Removed 1 file(s) of 'app' from prefix/lib/z
+Removed 6 file(s) of 'extra' from prefix/lib/z
+uninstall failed: nothing: not installed here (no manifest)
+./lib/z/.installed/shapes.files
+./lib/z/doc/shapes/shapes.geo.z
+./lib/z/libshapes.a
+./lib/z/libshapes.zsrc
+./lib/z/src/shapes/project.zproj
+./lib/z/src/shapes/src/geo.z
+./lib/z/sym/shapes.geo.sym
+== target-specific standard library
+missing target stdlib diagnosed
+target stdlib

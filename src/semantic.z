@@ -1,0 +1,377 @@
+ns zc::semantic;
+
+import z;
+import z::string;
+import zc::syntax as ::;
+import zc::mangle as ::;
+
+using namespace z;
+using namespace zc;
+
+#define SEMANTIC_TYPE 3
+#define SEMANTIC_NAME 1
+#define SEMANTIC_POINTER 2
+#define SEMANTIC_ARRAY 3
+#define SEMANTIC_FUNCTION 4
+
+struct SemanticTypeCursor {
+    const char *source;
+    size_t offset;
+    size_t end;
+    size_t token_start;
+    size_t token_length;
+    int token_kind;
+    const char *error;
+};
+
+static void semantic_type_next(SemanticTypeCursor *cursor) {
+    SyntaxLexer lexer;
+    SyntaxToken token;
+    syntax_lexer_init(&lexer, cursor->source);
+    lexer.offset = cursor->offset;
+    do {
+        syntax_lexer_next(&lexer, &token);
+    } while (token.kind == 1 || token.kind == 2);
+    if (token.start >= cursor->end || token.kind == 0) {
+        cursor->token_kind = 0;
+        cursor->token_start = cursor->end;
+        cursor->token_length = 0;
+        cursor->offset = cursor->end;
+        return;
+    }
+    cursor->token_kind = token.kind;
+    cursor->token_start = token.start;
+    cursor->token_length = token.length;
+    cursor->offset = token.start + token.length;
+    if (token.kind == 8 || cursor->offset > cursor->end) {
+        cursor->error = "invalid token in type";
+    }
+}
+
+static int semantic_type_is(SemanticTypeCursor *cursor, const char *text) {
+    SyntaxToken token;
+    token.start = cursor->token_start;
+    token.length = cursor->token_length;
+    return syntax_token_matches(cursor->source, &token, text);
+}
+
+static int semantic_type_accept(SemanticTypeCursor *cursor, const char *text) {
+    if (!semantic_type_is(cursor, text)) return 0;
+    semantic_type_next(cursor);
+    return 1;
+}
+
+static int semantic_type_greater(SemanticTypeCursor *cursor) {
+    if (semantic_type_accept(cursor, ">")) return 1;
+    if (!semantic_type_is(cursor, ">>")) return 0;
+    cursor->offset = cursor->token_start + 1;
+    semantic_type_next(cursor);
+    return 1;
+}
+
+static Thing *semantic_type_new(SemanticTypeCursor *cursor, const char *name, Namespace *ns) {
+    Thing *type = thing_new(SEMANTIC_TYPE, name, ns);
+    if (!type || !type->strg) {
+        if (type) thing_free(type);
+        else if (ns) ns_free(ns);
+        cursor->error = "out of memory";
+        return null;
+    }
+    return type;
+}
+
+static Thing *semantic_type_wrap(SemanticTypeCursor *cursor, const char *name, Thing *inner) {
+    if (!inner) return null;
+    Thing *type = semantic_type_new(cursor, name, null);
+    if (!type) {
+        thing_free(inner);
+        return null;
+    }
+    type->thing = inner;
+    return type;
+}
+
+static int semantic_type_qualifier(SemanticTypeCursor *cursor) {
+    if (semantic_type_is(cursor, "const")) return 'c';
+    if (semantic_type_is(cursor, "volatile")) return 'v';
+    if (semantic_type_is(cursor, "restrict")) return 'r';
+    return 0;
+}
+
+static Thing *semantic_type_qualify(SemanticTypeCursor *cursor, Thing *type,
+                                    const char *qualifiers, size_t count) {
+    while (type && count) {
+        char qualifier = qualifiers[--count];
+        if (qualifier == 'c') type = semantic_type_wrap(cursor, "const", type);
+        else if (qualifier == 'v') type = semantic_type_wrap(cursor, "volatile", type);
+    }
+    return type;
+}
+
+static int semantic_type_storage(SemanticTypeCursor *cursor) {
+    return semantic_type_is(cursor, "static") || semantic_type_is(cursor, "extern") ||
+           semantic_type_is(cursor, "typedef") || semantic_type_is(cursor, "register") ||
+           semantic_type_is(cursor, "auto") || semantic_type_is(cursor, "inline");
+}
+
+static int semantic_type_builtin(SemanticTypeCursor *cursor) {
+    return semantic_type_is(cursor, "void") || semantic_type_is(cursor, "char") ||
+           semantic_type_is(cursor, "short") || semantic_type_is(cursor, "int") ||
+           semantic_type_is(cursor, "long") || semantic_type_is(cursor, "float") ||
+           semantic_type_is(cursor, "double") || semantic_type_is(cursor, "signed") ||
+           semantic_type_is(cursor, "unsigned") || semantic_type_is(cursor, "_Bool");
+}
+
+static Thing *semantic_type_parse(SemanticTypeCursor *cursor);
+
+static Thing *semantic_type_named(SemanticTypeCursor *cursor) {
+    size_t start = cursor->token_start;
+    size_t end = start + cursor->token_length;
+    semantic_type_next(cursor);
+    while (semantic_type_accept(cursor, "::")) {
+        if (cursor->token_kind != 3) {
+            cursor->error = "expected type name after ::";
+            return null;
+        }
+        end = cursor->token_start + cursor->token_length;
+        semantic_type_next(cursor);
+    }
+    SyntaxToken token;
+    token.start = start;
+    token.length = end - start;
+    char *name = syntax_path_dup(cursor->source, &token);
+    if (!name) {
+        cursor->error = "out of memory";
+        return null;
+    }
+    if ((string::cmp(name, "result") == 0 || string::cmp(name, "option") == 0) &&
+        semantic_type_accept(cursor, "<")) {
+        Thing *inner = semantic_type_parse(cursor);
+        if (!inner || !semantic_type_greater(cursor)) {
+            if (inner) thing_free(inner);
+            if (!cursor->error) cursor->error = "expected > after type argument";
+            z::free(name);
+            return null;
+        }
+        Thing *type = semantic_type_wrap(cursor, name, inner);
+        z::free(name);
+        return type;
+    }
+    char *last = null;
+    for (char *p = name; p[0] && p[1]; p++) {
+        if (p[0] == ':' && p[1] == ':') last = p;
+    }
+    Thing *type;
+    if (last && string::ncmp(name, "c::", 3) != 0) {
+        *last = '\0';
+        Namespace *ns = ns_new(name);
+        if (!ns) {
+            cursor->error = "out of memory";
+            z::free(name);
+            return null;
+        }
+        type = semantic_type_new(cursor, last + 2, ns);
+    } else if (syntax_is_implicit_native_type(name)) {
+        char *native = string::concat("c::", name);
+        if (!native) {
+            cursor->error = "out of memory";
+            z::free(name);
+            return null;
+        }
+        type = semantic_type_new(cursor, native, null);
+        z::free(native);
+    } else {
+        type = semantic_type_new(cursor, name, null);
+    }
+    z::free(name);
+    return type;
+}
+
+static Thing *semantic_type_parse(SemanticTypeCursor *cursor) {
+    size_t capacity = cursor->end - cursor->token_start + 1;
+    char *qualifiers = (char *)z::malloc(capacity);
+    if (!qualifiers) {
+        cursor->error = "out of memory";
+        return null;
+    }
+    size_t count = 0;
+    while (semantic_type_qualifier(cursor) || semantic_type_storage(cursor)) {
+        int qualifier = semantic_type_qualifier(cursor);
+        if (qualifier) qualifiers[count++] = (char)qualifier;
+        semantic_type_next(cursor);
+    }
+
+    Thing *type = null;
+    if (semantic_type_builtin(cursor)) {
+        int is_unsigned = 0;
+        int long_count = 0;
+        int is_short = 0;
+        const char *base = "int";
+        while (semantic_type_builtin(cursor) || semantic_type_qualifier(cursor)) {
+            int qualifier = semantic_type_qualifier(cursor);
+            if (qualifier) qualifiers[count++] = (char)qualifier;
+            else if (semantic_type_is(cursor, "unsigned")) is_unsigned = 1;
+            else if (semantic_type_is(cursor, "long")) long_count++;
+            else if (semantic_type_is(cursor, "short")) is_short = 1;
+            else if (semantic_type_is(cursor, "char")) base = "char";
+            else if (semantic_type_is(cursor, "void")) base = "void";
+            else if (semantic_type_is(cursor, "float")) base = "float";
+            else if (semantic_type_is(cursor, "double")) base = "double";
+            else if (semantic_type_is(cursor, "_Bool")) base = "bool";
+            semantic_type_next(cursor);
+        }
+        if (long_count > 1) base = "long long";
+        else if (long_count && string::cmp(base, "double") == 0) base = "long double";
+        else if (long_count) base = "long";
+        else if (is_short) base = "short";
+        type = semantic_type_new(cursor, base, null);
+        if (is_unsigned) type = semantic_type_wrap(cursor, "unsigned", type);
+    } else {
+        int tagged = semantic_type_is(cursor, "struct") || semantic_type_is(cursor, "union") ||
+                     semantic_type_is(cursor, "enum");
+        if (tagged) semantic_type_next(cursor);
+        if (cursor->token_kind == 3) type = semantic_type_named(cursor);
+        else cursor->error = "expected type specifier";
+        if (tagged && type && semantic_type_accept(cursor, "{")) {
+            size_t depth = 1;
+            while (cursor->token_kind && depth) {
+                if (semantic_type_is(cursor, "{")) depth++;
+                else if (semantic_type_is(cursor, "}")) depth--;
+                semantic_type_next(cursor);
+            }
+            if (depth) cursor->error = "unterminated type definition";
+        }
+        while (semantic_type_qualifier(cursor)) {
+            qualifiers[count++] = (char)semantic_type_qualifier(cursor);
+            semantic_type_next(cursor);
+        }
+    }
+    type = semantic_type_qualify(cursor, type, qualifiers, count);
+    z::free(qualifiers);
+    while (type && semantic_type_accept(cursor, "*")) {
+        size_t pointer_capacity = cursor->end - cursor->token_start + 1;
+        char *pointer_qualifiers = (char *)z::malloc(pointer_capacity);
+        if (!pointer_qualifiers) {
+            cursor->error = "out of memory";
+            thing_free(type);
+            return null;
+        }
+        size_t pointer_count = 0;
+        while (semantic_type_qualifier(cursor)) {
+            pointer_qualifiers[pointer_count++] = (char)semantic_type_qualifier(cursor);
+            semantic_type_next(cursor);
+        }
+        type = semantic_type_wrap(cursor, "*", type);
+        type = semantic_type_qualify(cursor, type, pointer_qualifiers, pointer_count);
+        z::free(pointer_qualifiers);
+    }
+    return type;
+}
+
+static Thing *semantic_pointer_type(SemanticTypeCursor *cursor, const SyntaxDeclarator *part,
+                                    Thing *type) {
+    SemanticTypeCursor scan;
+    scan.source = cursor->source;
+    scan.offset = part->token.start + part->token.length;
+    scan.end = string::len(cursor->source);
+    scan.error = null;
+    semantic_type_next(&scan);
+    size_t count = 0;
+    while (semantic_type_qualifier(&scan)) {
+        count++;
+        semantic_type_next(&scan);
+    }
+    char *qualifiers = (char *)z::malloc(count + 1);
+    if (!qualifiers) {
+        cursor->error = "out of memory";
+        thing_free(type);
+        return null;
+    }
+    scan.offset = part->token.start + part->token.length;
+    semantic_type_next(&scan);
+    for (size_t i = 0; i < count; i++) {
+        qualifiers[i] = (char)semantic_type_qualifier(&scan);
+        semantic_type_next(&scan);
+    }
+    type = semantic_type_wrap(cursor, "*", type);
+    type = semantic_type_qualify(cursor, type, qualifiers, count);
+    z::free(qualifiers);
+    return type;
+}
+
+Thing *semantic_declaration_type(const char *source, const SyntaxDecl *decl,
+                                 const SyntaxDeclarator *declarator,
+                                 int function_return, const char **error) {
+    if (error) *error = null;
+    if (!source || !decl || decl->specifier_end < decl->token.start) {
+        if (error) *error = "invalid declaration";
+        return null;
+    }
+    SemanticTypeCursor cursor;
+    cursor.source = source;
+    cursor.offset = decl->token.start;
+    cursor.end = decl->specifier_end;
+    cursor.error = null;
+    semantic_type_next(&cursor);
+    Thing *type = semantic_type_parse(&cursor);
+    if (type && cursor.token_kind != 0) {
+        cursor.error = "unsupported declaration specifier";
+        thing_free(type);
+        type = null;
+    }
+    for (const SyntaxDeclarator *part = declarator; type && part; part = part->inner) {
+        if (part->kind == SEMANTIC_NAME) break;
+        if (part->kind == SEMANTIC_FUNCTION && function_return) break;
+        if (part->kind == SEMANTIC_POINTER) {
+            type = semantic_pointer_type(&cursor, part, type);
+        } else if (part->kind == SEMANTIC_ARRAY) {
+            mangle::StrBuf spelling; spelling.init();
+            spelling.push("[");
+            if (part->bound) {
+                char *bound = string::ndup(source + part->bound->start,
+                                        part->bound->end - part->bound->start);
+                if (!bound) cursor.error = "out of memory";
+                else {
+                    spelling.push(bound);
+                    z::free(bound);
+                }
+            }
+            spelling.push("]");
+            if (cursor.error) {
+                thing_free(type);
+                type = null;
+            } else {
+                type = semantic_type_wrap(&cursor, spelling.as_str(), type);
+            }
+            spelling.drop();
+        } else if (part->kind == SEMANTIC_FUNCTION) {
+            thing_free(type);
+            type = semantic_type_new(&cursor, "void", null);
+            type = semantic_type_wrap(&cursor, "*", type);
+        }
+    }
+    if (cursor.error && type) {
+        thing_free(type);
+        type = null;
+    }
+    if (error) *error = cursor.error;
+    return type;
+}
+
+Thing *semantic_read_type(const char *source, size_t start, size_t end,
+                          size_t *after, const char **error) {
+    SemanticTypeCursor cursor;
+    cursor.source = source;
+    cursor.offset = start;
+    cursor.end = end;
+    cursor.error = null;
+    semantic_type_next(&cursor);
+    Thing *type = semantic_type_parse(&cursor);
+    *after = cursor.token_start;
+    *error = cursor.error;
+    if (cursor.error && type) {
+        thing_free(type);
+        type = null;
+    }
+    return type;
+}

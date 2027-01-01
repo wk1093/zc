@@ -1,0 +1,8 @@
+error: mismatched types
+expected `char *` because of return type
+error: `add` takes 2 arguments, but 3 were given
+arguments to this function are incorrect
+error: unknown type name `Pont`
+= help: a type with a similar name exists: `Point`
+= help: a similar name exists: `count`
+error: could not compile `t` due to 5 previous errors

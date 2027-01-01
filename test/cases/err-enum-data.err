@@ -1,0 +1,7 @@
+error: variant `S::B` has 2 fields, but the pattern binds 1
+error: no variant named `S::D` in `S`
+error: switch on `S` does not handle `S::C`
+error: a `case` that binds fields cannot share its body with other labels
+error: expected a variant of `S` in this `case`
+error: variant `S::A` carries data, so it is not a value by itself
+error: could not compile `t` due to 6 previous errors

@@ -1,0 +1,1288 @@
+import z;
+import z::io;
+import z::string;
+import zc::build as ::;
+import zc::mangle as ::;
+import zc::compiler as ::;
+import zc::bindgen as ::;
+import zc::lsp as ::;
+import zc::definition;
+import zc::diag;
+import zc::fmt;
+import zc::pkg;
+import zc::clib;
+import zc::proc;
+import zc::dist;
+import z::process;
+import z::fs;
+import z::vec;
+import z::alloc;
+cdep "stdio.h";
+
+using namespace z;
+using namespace zc;
+
+static void print_usage() {
+    io::eprintf(
+        "usage: zc <command> [args]\n"
+        "\n"
+        "commands:\n"
+        "  build [project.zproj|dir]   build a project\n"
+        "  run [project] [-- args...]  build a project then run its executable\n"
+        "  test [project] [filter...]  build the project's test blocks and run them\n"
+        "                              (--no-run: only build build/test/<output>-test)\n"
+        "  install [project] [--prefix=P] [--destdir=D] [dir]\n"
+        "                              build and install libraries into P/lib/z or an exe\n"
+        "                              into P/bin (default P: $ZC_PREFIX, else /usr/local)\n"
+        "                              (--target=T: non-host triples go to P/lib/z/T)\n"
+        "  uninstall [project|name] [--prefix=P] [--destdir=D] [--target=T|all] [dir]\n"
+        "                              remove the files a previous install wrote\n"
+        "  dist [project] [triple|all] [--dist-dir=D]\n"
+        "                              build and archive OUT/dist/NAME-VERSION-TRIPLE.tar.gz\n"
+        "                              with its non-system dynamic libraries\n"
+        "  add NAME[@REQ] [--path=DIR|--git=URL[#rev]] [--registry=R] [--project=P]\n"
+        "                              add a [deps] entry and update zc.lock\n"
+        "  add-c NAME (--git=URL[#rev]|--url=URL --sha256=H|--path=DIR|--system=only) [--KEY=VALUE...]\n"
+        "              [--header=a.h,b.h] add a [clib.NAME] C library, build it and write src/NAME.zgen\n"
+        "  update [NAME...]            re-resolve dependencies (all, or NAMEs) ignoring zc.lock\n"
+        "  fetch [project]             download and build every dependency\n"
+        "  package [project]           build OUT/pkg/NAME-VERSION.zpkg from a library project\n"
+        "  publish [project] [--registry=R]\n"
+        "                              package and add it to a local registry (default: $ZC_REGISTRY)\n"
+        "  translate <file.z>          print the C backend output for one Z file (via ZIR)\n"
+        "  fmt [--check] [paths...]    re-indent Z sources in place (default: the project's src/;\n"
+        "                              --check: only list files that need it, exit 1 if any;\n"
+        "                              `-` formats standard input to standard output)\n"
+        "  lsp [--stdio]               start the language server on standard I/O\n"
+        "  bindgen <config.zgen> [--stdout] generate bindings from C headers\n"
+        "  demangle <symbol>           decode a mangled _Z symbol\n"
+        "  mangle <zname>              encode a Z qualified name\n"
+        "  --version, -V               print zc version\n"
+        "\n"
+        "build options (build, run, test, install, dist, fetch, package, publish):\n"
+        "  --backend=llvm|c|native     code generator (default: build.backend, else native;\n"
+        "                              llvm for targets native lacks)\n"
+        "                                native  ZIR -> object files, no LLVM (x86-64, AArch64)\n"
+        "                                llvm    ZIR -> LLVM bitcode -> optimized object files\n"
+        "                                c       ZIR -> C sources + Makefile in OUT/c (no compiler run)\n"
+        "  --cc=<compiler>             C compiler/linker driver (default: build.cc, $CC, gcc)\n"
+        "  --target=<triple>           cross-compile for a target triple (default: build.triple, else host;\n"
+        "                              alias --triple). build/install/dist also take `all` or a comma\n"
+        "                              list, building each triple into OUT/<triple>\n"
+        "  --emit-llvm                 use the llvm backend and keep the LLVM IR next to each object\n"
+        "  --emit-zir                  keep the ZIR next to each object\n"
+        "  --static                    build/link static variants and a fully static executable when possible,\n"
+        "                              falling back to shared libraries with a warning\n"
+        "  --dynamic                   build/link shared variants, falling back to archives with a warning\n"
+        "  --force-static              require static variants of every library; fully static executable\n"
+        "  --force-dynamic             never link anything statically\n"
+        "  --release, --debug          build profile: [profile.release] (-O2, the default) or\n"
+        "                              [profile.debug] (-O0) settings\n"
+        "  -O0 .. -O3, -Os, -Ofast     optimization level (default: from cflags, else the profile's); also\n"
+        "                              passed to the C compiler. native: -O1 adds its own ZIR optimizer,\n"
+        "                              -O2 also vectorizes loops\n"
+        "  -j N, --jobs=N              build up to N modules at once (default: every CPU core)\n"
+        "\n");
+}
+
+struct BuildOptions {
+    const char *backend;
+    const char *cc;
+    const char *triple;
+    int emit_llvm;
+    int emit_zir;
+    int jobs;
+    const char *opt;
+    LinkMode link_mode;
+    int profile;        // -1 unset, 0 --debug, 1 --release
+    const char *out_dir;   // --out-dir: replaces [build] out
+    int c_dependency;      // --c-dependency: a library translated for a C backend build
+    int target_child;      // --multi-target-child: one target of a multi-target run
+};
+
+// `-j N`, `-jN` and `--jobs=N`: 0 on a bad count.
+static int parse_jobs(const char *text, int *jobs) {
+    if (!text || !*text) return 0;
+    long n = 0;
+    for (const char *p = text; *p; p++) {
+        if (*p < '0' || *p > '9' || n > 4096) return 0;
+        n = n * 10 + (*p - '0');
+    }
+    if (n < 1) return 0;
+    *jobs = (int)n;
+    return 1;
+}
+
+// Splits build flags from positional arguments. Returns 0 on a bad option.
+static int parse_build_options(int *argc, const char **argv, BuildOptions *opts) {
+    opts->backend = null;
+    opts->cc = null;
+    opts->triple = null;
+    opts->emit_llvm = 0;
+    opts->emit_zir = 0;
+    opts->jobs = 0;
+    opts->opt = null;
+    opts->link_mode = LinkMode::MODE_DEFAULT;
+    opts->profile = -1;
+    opts->out_dir = null;
+    opts->c_dependency = 0;
+    opts->target_child = 0;
+    int kept = 0;
+    for (int i = 0; i < *argc; i++) {
+        const char *arg = argv[i];
+        const char *jobs_text = null;
+        int is_jobs = 1;
+        if (string::cmp(arg, "-j") == 0) jobs_text = i + 1 < *argc ? argv[++i] : null;
+        else if (string::ncmp(arg, "--jobs=", 7) == 0) jobs_text = arg + 7;
+        else if (string::ncmp(arg, "-j", 2) == 0) jobs_text = arg + 2;
+        else is_jobs = 0;
+        if (is_jobs) {
+            if (!parse_jobs(jobs_text, &opts->jobs)) {
+                io::eprintf("error: %s needs a positive number of jobs, e.g. -j 4\n", arg);
+                return 0;
+            }
+        } else if (string::ncmp(arg, "--backend=", 10) == 0) {
+            opts->backend = arg + 10;
+            if (!backend_name_valid(opts->backend)) {
+                io::eprintf("error: unknown backend '%s' (expected 'llvm', 'c' or 'native')\n", opts->backend);
+                return 0;
+            }
+        } else if (string::ncmp(arg, "--cc=", 5) == 0) {
+            opts->cc = arg + 5;
+            if (!*opts->cc) {
+                io::eprintf("error: --cc needs a compiler name or path\n");
+                return 0;
+            }
+        } else if (string::ncmp(arg, "--target=", 9) == 0 || string::ncmp(arg, "--triple=", 9) == 0) {
+            opts->triple = arg + 9;
+            if (!*opts->triple) {
+                io::eprintf("error: %.8s needs a target triple, e.g. aarch64-linux-gnu, or `all`\n", arg);
+                return 0;
+            }
+        } else if (string::ncmp(arg, "--out-dir=", 10) == 0) {
+            opts->out_dir = arg + 10;
+            if (!*opts->out_dir) {
+                io::eprintf("error: --out-dir needs a directory\n");
+                return 0;
+            }
+        } else if (string::cmp(arg, "--c-dependency") == 0) {
+            opts->c_dependency = 1;
+        } else if (string::cmp(arg, "--multi-target-child") == 0) {
+            opts->target_child = 1;
+            set_multi_target_child(1); // before the project loads: it picks the per-target lib dirs
+        } else if (string::cmp(arg, "-O") == 0 || string::cmp(arg, "-Os") == 0 || string::cmp(arg, "-Ofast") == 0 ||
+                   (string::ncmp(arg, "-O", 2) == 0 && arg[2] >= '0' && arg[2] <= '3' && arg[3] == '\0')) {
+            opts->opt = arg;
+        } else if (string::cmp(arg, "--release") == 0 || string::cmp(arg, "--debug") == 0) {
+            int rel = arg[2] == 'r';
+            if (opts->profile >= 0 && opts->profile != rel) {
+                io::eprintf("error: --release conflicts with --debug\n");
+                return 0;
+            }
+            opts->profile = rel;
+        } else if (string::cmp(arg, "--emit-llvm") == 0) {
+            opts->emit_llvm = 1;
+        } else if (string::cmp(arg, "--emit-zir") == 0) {
+            opts->emit_zir = 1;
+        } else if (string::cmp(arg, "--static") == 0 || string::cmp(arg, "--dynamic") == 0 ||
+                   string::cmp(arg, "--force-static") == 0 || string::cmp(arg, "--force-dynamic") == 0) {
+            LinkMode mode = LinkMode::MODE_STATIC;
+            if (string::cmp(arg, "--dynamic") == 0) mode = LinkMode::MODE_DYNAMIC;
+            else if (string::cmp(arg, "--force-static") == 0) mode = LinkMode::MODE_FORCE_STATIC;
+            else if (string::cmp(arg, "--force-dynamic") == 0) mode = LinkMode::MODE_FORCE_DYNAMIC;
+            if (opts->link_mode != LinkMode::MODE_DEFAULT && opts->link_mode != mode) {
+                io::eprintf("error: %s conflicts with %s\n", arg, link_mode_flag(opts->link_mode));
+                return 0;
+            }
+            opts->link_mode = mode;
+        } else if (string::ncmp(arg, "--", 2) == 0) {
+            io::eprintf("error: unknown option '%s'\n", arg);
+            return 0;
+        } else {
+            argv[kept++] = arg;
+        }
+    }
+    if (opts->emit_llvm && opts->backend && string::cmp(opts->backend, "llvm") != 0) {
+        io::eprintf("error: --emit-llvm requires the llvm backend and conflicts with --backend=%s\n", opts->backend);
+        return 0;
+    }
+    if (target_spec_is_multi(opts->triple)) {
+        io::eprintf("error: building several targets is only supported by build, install and dist\n");
+        return 0;
+    }
+    *argc = kept;
+    return 1;
+}
+
+// Selects the build profile for the projects loaded next: release unless
+// --debug was given.
+static void select_profile(const BuildOptions *opts) {
+    set_build_profile(opts->profile != 0);
+}
+
+static void apply_build_options(ProjectConfig *cfg, const BuildOptions *opts) {
+    cfg->link_mode = opts->link_mode;
+    if (opts->c_dependency) set_c_dependency_build(1);
+    if (opts->target_child) set_multi_target_child(1);
+    if (opts->out_dir) {
+        z::free(cfg->out_dir);
+        if (opts->out_dir[0] == '/') {
+            cfg->out_dir = string::dup(opts->out_dir);
+        } else {
+            char *cwd = fs::cwd();
+            char *base = string::concat(cwd ? cwd : ".", "/");
+            cfg->out_dir = string::concat(base, opts->out_dir);
+            z::free(base);
+            if (cwd) z::free(cwd);
+        }
+    }
+    else if (opts->triple && *opts->triple && !project_target_native(cfg)) {
+        // A cross target gets its own <out>/<triple>, as with --target=all,
+        // so it never mixes objects with (or replaces) the host build.
+        char *base = string::concat(cfg->out_dir, "/");
+        z::free(cfg->out_dir);
+        cfg->out_dir = string::concat(base, opts->triple);
+        z::free(base);
+    }
+    if (opts->jobs) set_build_jobs(opts->jobs);
+    if (opts->backend) {
+        if (cfg->backend) z::free(cfg->backend);
+        cfg->backend = string::dup(opts->backend);
+    }
+    if (opts->cc) {
+        if (cfg->cc) z::free(cfg->cc);
+        cfg->cc = string::dup(opts->cc);
+    }
+    if (opts->emit_zir) cfg->emit_zir = 1;
+    if (opts->opt) {
+        // appended last so it overrides any -O in the project's cflags
+        char **flags = (char **)z::malloc((cfg->num_cflags + 1) * sizeof(char *));
+        for (size_t i = 0; i < cfg->num_cflags; i++) flags[i] = cfg->cflags[i];
+        flags[cfg->num_cflags] = string::dup(opts->opt);
+        if (cfg->cflags) z::free(cfg->cflags);
+        cfg->cflags = flags;
+        cfg->num_cflags++;
+    }
+    if (opts->emit_llvm) {
+        cfg->emit_llvm = 1;
+        if (!opts->backend && string::cmp(cfg->backend, "llvm") != 0) {
+            z::free(cfg->backend);
+            cfg->backend = string::dup("llvm");
+        }
+    }
+}
+
+// The C backend's output is C source, which zc does not compile.
+static int c_backend_cannot_run(const ProjectConfig *cfg, const char *command) {
+    if (string::cmp(cfg->backend, "c") != 0) return 0;
+    io::eprintf("error: `zc %s` cannot run C backend output; use `zc build --backend=c` and compile %s/c with make\n",
+                command, cfg->out_dir);
+    return 1;
+}
+
+// Resolves and builds the project's [deps] (see zc::pkg); 0 on failure.
+static int prepare_deps(ProjectConfig *cfg) {
+    result<int> r = pkg::prepare(cfg);
+    if (r.error) {
+        diag::diag_simple("error", r.errmsg);
+        return 0;
+    }
+    return 1;
+}
+
+static int cmd_build(int argc, const char **argv) {
+    BuildOptions opts;
+    if (!parse_build_options(&argc, argv, &opts)) return 1;
+    select_profile(&opts);
+    const char *proj_arg = argc > 0 ? argv[0] : ".";
+
+    result<char *> path_r = resolve_project_path(proj_arg);
+    if (!(!path_r.error)) {
+        io::eprintf("error: %s\n", path_r.errmsg ? path_r.errmsg : "unknown");
+        return 1;
+    }
+    char *proj_path = path_r.val;
+
+    result<zc::build::ProjectConfig *> cfg_r = load_project(proj_path, opts.triple);
+    z::free(proj_path);
+    if (!(!cfg_r.error)) {
+        io::eprintf("error loading project: %s\n", cfg_r.errmsg ? cfg_r.errmsg : "unknown");
+        return 1;
+    }
+    ProjectConfig *cfg = cfg_r.val;
+    apply_build_options(cfg, &opts);
+    if (!prepare_deps(cfg)) { project_config_free(cfg); return 1; }
+
+    result<void *> build_r = build_project(cfg);
+    project_config_free(cfg);
+
+    if (!(!build_r.error)) {
+        diag::diag_simple("error", build_r.errmsg);
+        return 1;
+    }
+    return 0;
+}
+
+static int cmd_run(int argc, const char **argv) {
+    const char **program_args = argv + argc;
+    int program_argc = 0;
+    for (int i = 0; i < argc; i++) {
+        if (string::cmp(argv[i], "--") != 0) continue;
+        program_args = argv + i + 1;
+        program_argc = argc - i - 1;
+        argc = i;
+        break;
+    }
+    BuildOptions opts;
+    if (!parse_build_options(&argc, argv, &opts)) return 1;
+    select_profile(&opts);
+    if (argc > 1) {
+        io::eprintf("error: pass arguments to the executable after '--'\n");
+        return 1;
+    }
+    const char *proj_arg = argc > 0 ? argv[0] : ".";
+
+    result<char *> path_r = resolve_project_path(proj_arg);
+    if (!(!path_r.error)) {
+        io::eprintf("error: %s\n", path_r.errmsg ? path_r.errmsg : "unknown");
+        return 1;
+    }
+    char *proj_path = path_r.val;
+
+    result<zc::build::ProjectConfig *> cfg_r = load_project(proj_path, opts.triple);
+    z::free(proj_path);
+    if (!(!cfg_r.error)) {
+        io::eprintf("error loading project: %s\n", cfg_r.errmsg ? cfg_r.errmsg : "unknown");
+        return 1;
+    }
+    ProjectConfig *cfg = cfg_r.val;
+    apply_build_options(cfg, &opts);
+    if (c_backend_cannot_run(cfg, "run") || !prepare_deps(cfg)) { project_config_free(cfg); return 1; }
+
+    if (string::cmp(cfg->target, "exe") != 0) {
+        if (program_argc) {
+            io::eprintf("error: cannot pass executable arguments to a library target\n");
+            project_config_free(cfg);
+            return 1;
+        }
+        io::eprintf("warning: target is '%s'; build succeeded but libraries cannot be run directly.\n", cfg->target);
+        result<void *> build_r = build_project(cfg);
+        project_config_free(cfg);
+        if (!(!build_r.error)) {
+            diag::diag_simple("error", build_r.errmsg);
+            return 1;
+        }
+        return 0;
+    }
+
+    char exe_path[2052];
+    io::format(exe_path, sizeof(exe_path), "%s/%s", cfg->out_dir, cfg->output);
+
+    result<void *> build_r = build_project(cfg);
+    project_config_free(cfg);
+    if (!(!build_r.error)) {
+        diag::diag_simple("error", build_r.errmsg);
+        return 1;
+    }
+
+#ifdef _WIN32
+    // MinGW adds .exe to a suffixless linker output name.
+    size_t len = string::len(exe_path);
+    if (!fs::is_file(exe_path) && len + 4 < sizeof(exe_path)) {
+        io::format(exe_path + len, sizeof(exe_path) - len, ".exe");
+    }
+#endif
+    vec::Vec<const char *> child_argv = vec::Vec<const char *>::new();
+    child_argv.push(exe_path);
+    for (int i = 0; i < program_argc; i++) child_argv.push(program_args[i]);
+    child_argv.push(null);
+    proc::Proc child;
+    int started = proc::proc_spawn(exe_path, child_argv.data, &child);
+    child_argv.free();
+    int status, sig;
+    if (!started || proc::proc_wait_any(&child, 1, &status, &sig) < 0) {
+        io::eprintf("error: could not run %s\n", exe_path);
+        return 1;
+    }
+    if (status != 0) {
+        io::eprintf("executable exited with a non-zero status.\n");
+        return 1;
+    }
+    return 0;
+}
+
+// Builds the project's `test` blocks into `<out>/test/<output>-test` (with a
+// generated main) and runs it. Filters select tests whose name contains one.
+static int cmd_test(int argc, const char **argv) {
+    int no_run = 0;
+    int kept = 0;
+    for (int i = 0; i < argc; i++) {
+        if (string::cmp(argv[i], "--no-run") == 0) no_run = 1;
+        else argv[kept++] = argv[i];
+    }
+    argc = kept;
+    BuildOptions opts;
+    if (!parse_build_options(&argc, argv, &opts)) return 1;
+    select_profile(&opts);
+    int first_filter = 0;
+    const char *proj_arg = ".";
+    if (argc > 0) {
+        result<char *> probe = resolve_project_path(argv[0]);
+        if (!probe.error) {
+            z::free(probe.val);
+            proj_arg = argv[0];
+            first_filter = 1;
+        }
+    }
+
+    result<char *> path_r = resolve_project_path(proj_arg);
+    if (!(!path_r.error)) {
+        io::eprintf("error: %s\n", path_r.errmsg ? path_r.errmsg : "unknown");
+        return 1;
+    }
+    result<zc::build::ProjectConfig *> cfg_r = load_project(path_r.val, opts.triple);
+    z::free(path_r.val);
+    if (!(!cfg_r.error)) {
+        io::eprintf("error loading project: %s\n", cfg_r.errmsg ? cfg_r.errmsg : "unknown");
+        return 1;
+    }
+    ProjectConfig *cfg = cfg_r.val;
+    apply_build_options(cfg, &opts);
+    if ((!no_run && c_backend_cannot_run(cfg, "test")) || !prepare_deps(cfg)) { project_config_free(cfg); return 1; }
+
+    cfg->test_mode = 1;
+    char *test_out = string::concat(cfg->out_dir, "/test");
+    z::free(cfg->out_dir);
+    cfg->out_dir = test_out;
+    char *test_output = string::concat(cfg->output, "-test");
+    z::free(cfg->output);
+    cfg->output = test_output;
+    z::free(cfg->target);
+    cfg->target = string::dup("exe");
+
+    mangle::StrBuf cmd; cmd.init();
+    cmd.push("\"");
+    cmd.push(cfg->out_dir);
+    cmd.push("/");
+    cmd.push(cfg->output);
+    cmd.push("\"");
+    for (int i = first_filter; i < argc; i++) {
+        cmd.push(" '");
+        for (const char *p = argv[i]; *p; p++) {
+            if (*p == '\'') cmd.push("'\\''");
+            else cmd.push_char(*p);
+        }
+        cmd.push("'");
+    }
+
+    result<void *> build_r = build_project(cfg);
+    project_config_free(cfg);
+    if (!(!build_r.error)) {
+        diag::diag_simple("error", build_r.errmsg);
+        cmd.drop();
+        return 1;
+    }
+    if (no_run) {
+        cmd.drop();
+        return 0;
+    }
+    io::println("");
+    io::flush();
+    int status = io::run(cmd.as_str());
+    cmd.drop();
+    return status != 0 ? 1 : 0;
+}
+
+// Pulls `--prefix=P` / `--destdir=D` out of argv and returns the library and
+// binary dirs: `D P/lib/z` and `D P/bin`. An explicit positional dir (legacy
+// form) is used for both. Without --prefix, $ZC_DYLIB_DIR (if set) is the
+// library dir.
+struct InstallDirs {
+    char *lib_dir;
+    char *bin_dir;
+    int explicit_dir;
+};
+
+static int parse_install_dirs(int *argc, const char **argv, InstallDirs *out, BuildOptions *opts) {
+    const char *prefix = null;
+    const char *destdir = "";
+    int kept = 0;
+    for (int i = 0; i < *argc; i++) {
+        const char *arg = argv[i];
+        if (string::ncmp(arg, "--prefix=", 9) == 0) prefix = arg + 9;
+        else if (string::ncmp(arg, "--destdir=", 10) == 0) destdir = arg + 10;
+        else argv[kept++] = arg;
+    }
+    *argc = kept;
+    if (opts && !parse_build_options(argc, argv, opts)) return 0;
+    if (*argc > 2 || (*argc == 2 && argv[1][0] == '-')) {
+        io::eprintf("error: expected a project and an optional install directory\n");
+        return 0;
+    }
+    const char *explicit_dir = *argc == 2 ? argv[1] : null;
+    out->explicit_dir = explicit_dir != null;
+    if (explicit_dir) {
+        out->lib_dir = string::dup(explicit_dir);
+        out->bin_dir = string::dup(explicit_dir);
+        return 1;
+    }
+    const char *env = io::env("ZC_DYLIB_DIR");
+    if (!prefix && env && *env) {
+        out->lib_dir = string::dup(env);
+        char *base = string::concat(default_install_prefix(), "/bin");
+        out->bin_dir = string::concat(destdir, base);
+        z::free(base);
+        return 1;
+    }
+    if (!prefix) prefix = default_install_prefix();
+    char *root = string::concat(destdir, prefix);
+    out->lib_dir = string::concat(root, "/lib/z");
+    out->bin_dir = string::concat(root, "/bin");
+    z::free(root);
+    return 1;
+}
+
+// Another target's files install to <lib>/<triple> (where builds for that
+// target look for them), its executables to <lib>/<triple>/bin.
+static void target_install_dirs(InstallDirs *dirs, const char *triple) {
+    if (!triple || !*triple || triple_is_host(triple)) return;
+    char *base = string::concat(dirs->lib_dir, "/");
+    char *lib = string::concat(base, triple);
+    z::free(base);
+    z::free(dirs->lib_dir);
+    z::free(dirs->bin_dir);
+    dirs->lib_dir = lib;
+    dirs->bin_dir = string::concat(lib, "/bin");
+}
+
+static ProjectConfig *load_cli_project(const char *proj_arg, BuildOptions *opts, int quiet) {
+    result<char *> path_r = resolve_project_path(proj_arg);
+    if (!(!path_r.error)) {
+        if (!quiet) io::eprintf("error: %s\n", path_r.errmsg ? path_r.errmsg : "unknown");
+        return null;
+    }
+    char *proj_path = path_r.val;
+    result<zc::build::ProjectConfig *> cfg_r = load_project(proj_path, opts ? opts->triple : null);
+    z::free(proj_path);
+    if (!(!cfg_r.error)) {
+        io::eprintf("error loading project: %s\n", cfg_r.errmsg ? cfg_r.errmsg : "unknown");
+        return null;
+    }
+    if (opts) apply_build_options(cfg_r.val, opts);
+    return cfg_r.val;
+}
+
+static int cmd_install(int argc, const char **argv) {
+    InstallDirs dirs;
+    BuildOptions opts;
+    if (!parse_install_dirs(&argc, argv, &dirs, &opts)) return 1;
+    select_profile(&opts);
+    defer z::free(dirs.lib_dir);
+    defer z::free(dirs.bin_dir);
+    const char *proj_arg = argc > 0 ? argv[0] : ".";
+    ProjectConfig *cfg = load_cli_project(proj_arg, &opts, 0);
+    if (!cfg) return 1;
+    defer project_config_free(cfg);
+    if (!prepare_deps(cfg)) return 1;
+    if (string::cmp(cfg->backend, "c") == 0) {
+        io::eprintf("error: the C backend's output is a C package to compile with make; use `zc dist --backend=c` to archive it\n");
+        return 1;
+    }
+    if (!dirs.explicit_dir) target_install_dirs(&dirs, cfg->triple);
+    build_set_install_mode(1);
+    result<void *> built = build_project(cfg);
+    build_set_install_mode(0);
+    if (built.error) {
+        diag::diag_simple("error", built.errmsg);
+        return 1;
+    }
+
+    vec::Vec<InstallDoc> docs = definition::collect_install_docs(cfg);
+    result<void> ir = install_project(cfg, dirs.lib_dir, dirs.bin_dir, &docs);
+    for (size_t i = 0; i < docs.length; i++) {
+        z::free(docs.data[i].module);
+        z::free(docs.data[i].text);
+    }
+    docs.free();
+    if (!(!ir.error)) {
+        io::eprintf("install failed: %s\n", ir.errmsg ? ir.errmsg : "unknown");
+        return 1;
+    }
+    return 0;
+}
+
+// `zc uninstall [project|name] [dir] [--prefix=P] [--destdir=D]`
+static const char *take_opt(int *argc, const char **argv, const char *name);
+
+static int cmd_uninstall(int argc, const char **argv) {
+    const char *spec = take_opt(&argc, argv, "--target");
+    const char *alias = take_opt(&argc, argv, "--triple");
+    if (!spec) spec = alias;
+    InstallDirs dirs;
+    if (!parse_install_dirs(&argc, argv, &dirs, null)) return 1;
+    const char *arg = argc > 0 ? argv[0] : ".";
+    char *name = null;
+    char *all_list = null;
+    char *backend = null;
+    ProjectConfig *cfg = load_cli_project(arg, null, 1);
+    if (cfg) {
+        name = string::dup(cfg->output);
+        if (cfg->targets) all_list = string::dup(cfg->targets);
+        backend = string::dup(cfg->backend);
+    }
+    vec::Vec<char *> targets = vec::Vec<char *>::new();
+    // `all` removes every triple any backend could have installed.
+    int listed = !spec || expand_target_spec(spec, all_list ? backend : "c", all_list, &targets);
+    if (all_list) z::free(all_list);
+    if (backend) z::free(backend);
+    if (!listed) {
+        if (cfg) project_config_free(cfg);
+        if (name) z::free(name);
+        return 1;
+    }
+    if (!targets.length) targets.push(string::dup(""));
+    if (cfg) {
+        project_config_free(cfg);
+    } else {
+        name = string::dup(arg);
+    }
+    int status = 0;
+    for (size_t t = 0; t < targets.length; t++) {
+        InstallDirs target = dirs;
+        target.lib_dir = string::dup(dirs.lib_dir);
+        target.bin_dir = string::dup(dirs.bin_dir);
+        if (!dirs.explicit_dir) target_install_dirs(&target, targets.data[t]);
+        // Every target of `all` that was never installed is not an error.
+        char manifest[4200];
+        io::format(manifest, sizeof(manifest), "%s/.installed/%s.files", target.lib_dir, name);
+        if (targets.length == 1 || fs::exists(manifest)) {
+            result<size_t> r = uninstall_project(name, target.lib_dir);
+            if (r.error) {
+                io::eprintf("uninstall failed: %s: %s\n", name, r.errmsg ? r.errmsg : "unknown");
+                status = 1;
+            } else {
+                io::printf("Removed %zu file(s) of '%s' from %s\n", r.val, name, target.lib_dir);
+            }
+        }
+        z::free(target.lib_dir);
+        z::free(target.bin_dir);
+        z::free(targets.data[t]);
+    }
+    targets.free();
+    z::free(name);
+    z::free(dirs.lib_dir);
+    z::free(dirs.bin_dir);
+    return status;
+}
+
+// Pulls `--name=value` out of argv; returns the value or null.
+static const char *take_opt(int *argc, const char **argv, const char *name) {
+    size_t n = string::len(name);
+    const char *found = null;
+    int kept = 0;
+    for (int i = 0; i < *argc; i++) {
+        if (string::ncmp(argv[i], name, n) == 0 && argv[i][n] == '=') found = argv[i] + n + 1;
+        else argv[kept++] = argv[i];
+    }
+    *argc = kept;
+    return found;
+}
+
+static int no_stray_options(int argc, const char **argv) {
+    for (int i = 0; i < argc; i++) {
+        if (string::ncmp(argv[i], "--", 2) == 0) {
+            io::eprintf("error: unknown option '%s'\n", argv[i]);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// `zc add NAME[@REQ] [--path=DIR | --git=URL[#rev]] [--registry=R] [--project=P]`
+static int cmd_add(int argc, const char **argv) {
+    const char *path = take_opt(&argc, argv, "--path");
+    const char *git = take_opt(&argc, argv, "--git");
+    const char *registry = take_opt(&argc, argv, "--registry");
+    const char *project = take_opt(&argc, argv, "--project");
+    if (!no_stray_options(argc, argv)) return 1;
+    if (argc != 1 || (path && git)) {
+        io::eprintf("usage: zc add NAME[@REQ] [--path=DIR | --git=URL[#rev]] [--registry=R] [--project=P]\n");
+        return 1;
+    }
+    ProjectConfig *cfg = load_cli_project(project ? project : ".", null, 0);
+    if (!cfg) return 1;
+    result<char *> r = pkg::add(cfg, argv[0], path, git, registry);
+    project_config_free(cfg);
+    if (r.error) {
+        diag::diag_simple("error", r.errmsg);
+        return 1;
+    }
+    io::printf("Added %s\n", r.val);
+    z::free(r.val);
+    return 0;
+}
+
+// `zc add-c NAME (--git=URL[#rev] | --url=U --sha256=H | --path=DIR | --system=only) [--KEY=VALUE...]
+//          [--header=a.h,b.h] [--project=P]`: declares [clib.NAME], builds it and writes src/NAME.zgen.
+static int cmd_add_c(int argc, const char **argv) {
+    const char *project = take_opt(&argc, argv, "--project");
+    const char *header_list = take_opt(&argc, argv, "--header");
+    const char *keys[13] = { "git", "rev", "url", "sha256", "path", "system", "pkgconfig", "build", "subdir",
+                             "include", "options", "libs", "link" };
+    vec::Vec<char *> lines = vec::Vec<char *>::new();
+    defer {
+        for (size_t i = 0; i < lines.length; i++) z::free(lines.data[i]);
+        lines.free();
+    }
+    int has_source = 0;
+    for (int k = 0; k < 13; k++) {
+        char opt[32];
+        io::format(opt, sizeof(opt), "--%s", keys[k]);
+        const char *value = take_opt(&argc, argv, opt);
+        if (!value) continue;
+        if (k == 0 || k == 2 || k == 4 || (k == 5 && string::cmp(value, "only") == 0)) has_source = 1;
+        mangle::StrBuf line; line.init();
+        line.push(keys[k]); line.push(" = "); line.push(value);
+        lines.push(line.take());
+    }
+    if (!no_stray_options(argc, argv)) return 1;
+    if (argc != 1 || !has_source) {
+        io::eprintf("usage: zc add-c NAME (--git=URL[#rev] | --url=URL --sha256=HASH | --path=DIR | --system=only)\n"
+                    "                [--system=prefer] [--build=cmake|meson|autotools|make] [--options=...]\n"
+                    "                [--libs=...] [--link=...] [--header=a.h,b.h] [--project=P]\n");
+        return 1;
+    }
+    const char *name = argv[0];
+    const char *proj = project ? project : ".";
+    ProjectConfig *cfg = load_cli_project(proj, null, 0);
+    if (!cfg) return 1;
+    result<char *> old = zc::clib::add_section(cfg, name, &lines);
+    char *config_path = string::dup(cfg->config_path);
+    defer z::free(config_path);
+    project_config_free(cfg);
+    if (old.error) {
+        diag::diag_simple("error", old.errmsg);
+        return 1;
+    }
+    defer z::free(old.val);
+    cfg = load_cli_project(proj, null, 0);
+    if (!cfg) {
+        fs::write(config_path, old.val);
+        return 1;
+    }
+    vec::Vec<char *> headers = vec::Vec<char *>::new();
+    for (const char *p = header_list; p && *p;) {
+        const char *comma = string::chr(p, ',');
+        size_t n = comma ? (size_t)(comma - p) : string::len(p);
+        while (n && *p == ' ') { p++; n--; }
+        while (n && p[n - 1] == ' ') n--;
+        if (n) headers.push(string::ndup(p, n));
+        if (!comma) break;
+        p = comma + 1;
+    }
+    result<char *> zgen = zc::clib::add_bindings(cfg, name, (const char **)headers.data, headers.length);
+    for (size_t i = 0; i < headers.length; i++) z::free(headers.data[i]);
+    headers.free();
+    if (zgen.error) {
+        fs::write(config_path, old.val);
+        project_config_free(cfg);
+        diag::diag_simple("error", zgen.errmsg);
+        return 1;
+    }
+    io::printf("Added [clib.%s] to %s\n", name, config_path);
+    io::printf("Wrote %s (module %s::%s)\n", zgen.val, cfg->name, name);
+    z::free(zgen.val);
+    project_config_free(cfg);
+    return 0;
+}
+
+// `zc update [NAME...] [--project=P]`
+static int cmd_update(int argc, const char **argv) {
+    const char *project = take_opt(&argc, argv, "--project");
+    if (!no_stray_options(argc, argv)) return 1;
+    ProjectConfig *cfg = load_cli_project(project ? project : ".", null, 0);
+    if (!cfg) return 1;
+    result<int> r = pkg::update(cfg, argv, argc);
+    project_config_free(cfg);
+    if (r.error) {
+        diag::diag_simple("error", r.errmsg);
+        return 1;
+    }
+    io::printf("Resolved %d package(s); zc.lock is up to date\n", r.val);
+    return 0;
+}
+
+// `zc fetch [project]`: resolve, download and build every dependency.
+static int cmd_fetch(int argc, const char **argv) {
+    BuildOptions opts;
+    if (!parse_build_options(&argc, argv, &opts)) return 1;
+    select_profile(&opts);
+    ProjectConfig *cfg = load_cli_project(argc > 0 ? argv[0] : ".", &opts, 0);
+    if (!cfg) return 1;
+    result<int> r = pkg::fetch(cfg);
+    project_config_free(cfg);
+    if (r.error) {
+        diag::diag_simple("error", r.errmsg);
+        return 1;
+    }
+    io::printf("Fetched %d package(s)\n", r.val);
+    return 0;
+}
+
+// `zc package [project]`
+static int cmd_package(int argc, const char **argv) {
+    BuildOptions opts;
+    if (!parse_build_options(&argc, argv, &opts)) return 1;
+    select_profile(&opts);
+    ProjectConfig *cfg = load_cli_project(argc > 0 ? argv[0] : ".", &opts, 0);
+    if (!cfg) return 1;
+    result<char *> r = pkg::package(cfg);
+    project_config_free(cfg);
+    if (r.error) {
+        diag::diag_simple("error", r.errmsg);
+        return 1;
+    }
+    result<char *> sum = pkg::checksum(r.val);
+    io::printf("Packaged %s\n", r.val);
+    if (!sum.error) {
+        io::printf("  sha256 %s\n", sum.val);
+        z::free(sum.val);
+    }
+    z::free(r.val);
+    return 0;
+}
+
+// `zc publish [project] [--registry=R]`
+static int cmd_publish(int argc, const char **argv) {
+    const char *registry = take_opt(&argc, argv, "--registry");
+    BuildOptions opts;
+    if (!parse_build_options(&argc, argv, &opts)) return 1;
+    select_profile(&opts);
+    ProjectConfig *cfg = load_cli_project(argc > 0 ? argv[0] : ".", &opts, 0);
+    if (!cfg) return 1;
+    result<char *> r = pkg::publish(cfg, registry);
+    project_config_free(cfg);
+    if (r.error) {
+        diag::diag_simple("error", r.errmsg);
+        return 1;
+    }
+    io::printf("Published %s\n", r.val);
+    z::free(r.val);
+    return 0;
+}
+
+static int cmd_translate(int argc, const char **argv) {
+    if (argc < 1) {
+        io::eprintf("usage: zc translate <file.z>\n");
+        return 1;
+    }
+
+    return translate_file_to_stdout(argv[0]);
+}
+
+static int cmd_bindgen(int argc, const char **argv) {
+    if (argc < 1) {
+        io::eprintf("usage: zc bindgen <config.zgen> [--stdout]\n");
+        return 1;
+    }
+    int stdout_mode = 0;
+    for (int i = 1; i < argc; i++) {
+        if (string::cmp(argv[i], "--stdout") == 0) stdout_mode = 1;
+        else {
+            io::eprintf("error: unknown bindgen option '%s'\n", argv[i]);
+            return 1;
+        }
+    }
+    const char *bindgen_error = bindgen_run(argv[0], null, stdout_mode);
+    if (bindgen_error) {
+        io::eprintf("bindgen failed: %s\n", bindgen_error);
+        return 1;
+    }
+    if (!stdout_mode) io::println("bindgen completed.");
+    return 0;
+}
+
+static int cmd_demangle(int argc, const char **argv) {
+    if (argc < 1) {
+        io::eprintf("usage: zc demangle <_Zsymbol>\n");
+        return 1;
+    }
+    for (int i = 0; i < argc; i++) {
+        Demangler *dm = demangler_new();
+        result<zc::mangle::Thing *> r = demangler_demangle(dm, argv[i]);
+        demangler_free(dm);
+        if (!(!r.error)) {
+            io::eprintf("error: %s: %s\n", argv[i], r.errmsg ? r.errmsg : "unknown");
+            continue;
+        }
+        char *zname = thing_get_zname(r.val);
+        io::print("{}", argv[i]); io::print(" => "); io::println("{}", zname);
+        z::free(zname);
+        thing_free(r.val);
+    }
+    return 0;
+}
+
+// Encode a qualified Z name (e.g. "lib::MyFunc") to a _Z mangled symbol.
+// Parses the last "::" component as the function name, rest as namespace.
+static int cmd_mangle(int argc, const char **argv) {
+    if (argc < 1) {
+        io::eprintf("usage: zc mangle <ns::name>\n");
+        return 1;
+    }
+    for (int i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+        // Split on last "::"
+        const char *last_sep = null;
+        const char *p = arg;
+        while (*p) {
+            if (p[0] == ':' && p[1] == ':') last_sep = p;
+            p++;
+        }
+        Thing *t = null;
+        if (last_sep) {
+            size_t ns_len = (size_t)(last_sep - arg);
+            char *ns_str = (char *)z::malloc(ns_len + 1);
+            string::copy_n(ns_str, arg, ns_len); ns_str[ns_len] = '\0';
+            Namespace *ns = ns_new(ns_str); z::free(ns_str);
+            t = thing_new(0, last_sep + 2, ns);
+        } else {
+            t = thing_new(0, arg, null);
+        }
+        Mangler *m = mangler_new();
+        char *mangled = m.mangle(t);
+        mangler_free(m);
+        io::print("{}", arg); io::print(" => "); io::println("{}", mangled);
+        z::free(mangled);
+        thing_free(t);
+    }
+    return 0;
+}
+
+struct FmtRun {
+    int check;
+    int changed;
+    int failed;
+};
+
+static void fmt_file(FmtRun *run, const char *path) {
+    result<char *> r = fs::read(path, null);
+    if (r.error) {
+        io::eprintf("error: %s: %s\n", path, r.errmsg);
+        run->failed++;
+        return;
+    }
+    char *text = r.val;
+    char *formatted = fmt::format_source(text);
+    if (string::cmp(text, formatted) != 0) {
+        run->changed++;
+        if (run->check) {
+            io::printf("%s\n", path);
+        } else if (fs::write(path, formatted).error) {
+            io::eprintf("error: %s: could not write the formatted file\n", path);
+            run->failed++;
+        }
+    }
+    z::free(formatted);
+    z::free(text);
+}
+
+static int fmt_visit(FmtRun *run, const char *path, int is_dir) {
+    if (is_dir) return 0;
+    // Skip build output and hidden directories.
+    for (const char *p = path; *p; p++) {
+        if (p != path && p[-1] != '/') continue;
+        if (p[0] == '.' && p[1] && p[1] != '/' && !(p[1] == '.' && p[2] == '/')) return 0;
+        if (string::ncmp(p, "build/", 6) == 0) return 0;
+    }
+    size_t n = string::len(path);
+    if (n > 2 && string::cmp(path + n - 2, ".z") == 0) fmt_file(run, path);
+    return 0;
+}
+
+// Formats every `.z` file below `dir`.
+static void fmt_dir(FmtRun *run, const char *dir) {
+    fs::walk(dir, fn(const char *path, int is_dir) { return fmt_visit(run, path, is_dir); });
+}
+
+static int cmd_fmt(int argc, const char **argv) {
+    FmtRun run = {};
+    int num_paths = 0;
+    for (int i = 0; i < argc; i++) {
+        if (string::cmp(argv[i], "--check") == 0) {
+            run.check = 1;
+        } else if (string::cmp(argv[i], "-") == 0) {
+            mangle::StrBuf in; in.init();
+            char chunk[4096];
+            size_t n;
+            while ((n = c::fread(chunk, 1, sizeof(chunk) - 1, c::stdin)) > 0) {
+                chunk[n] = '\0';
+                in.push(chunk);
+            }
+            char *formatted = fmt::format_source(in.as_str());
+            io::print("{}", formatted);
+            z::free(formatted);
+            in.drop();
+            return 0;
+        } else if (argv[i][0] == '-' && argv[i][1]) {
+            io::eprintf("error: unknown fmt option '%s'\nusage: zc fmt [--check] [paths...]\n", argv[i]);
+            return 1;
+        } else {
+            num_paths++;
+        }
+    }
+    if (num_paths == 0) {
+        fmt_dir(&run, fs::is_dir("src") ? "src" : ".");
+    } else {
+        for (int i = 0; i < argc; i++) {
+            if (argv[i][0] == '-') continue;
+            if (fs::is_dir(argv[i])) fmt_dir(&run, argv[i]);
+            else fmt_file(&run, argv[i]);
+        }
+    }
+    if (run.failed) return 1;
+    if (run.check && run.changed) return 1;
+    return 0;
+}
+
+// The value of the last --target= / --triple= option, if any.
+static const char *target_option(int argc, const char **argv) {
+    const char *spec = null;
+    for (int i = 0; i < argc; i++) {
+        if (string::ncmp(argv[i], "--target=", 9) == 0 || string::ncmp(argv[i], "--triple=", 9) == 0) spec = argv[i] + 9;
+    }
+    return spec;
+}
+
+#define TARGET_SKIPPED 77   // exit status of a target without a toolchain or standard library
+
+// `--target=all` or `--target=a,b`: runs `zc <command>` once per target, each
+// in its own process with output in <out>/<triple>, and reports which targets
+// were built, skipped (no C toolchain or Z standard library) or failed.
+// Succeeds when at least one target did.
+static int run_per_target(const char *command, int argc, const char **argv, const char *spec) {
+    vec::Vec<const char *> pass = vec::Vec<const char *>::new();
+    vec::Vec<const char *> probe = vec::Vec<const char *>::new();
+    defer pass.free();
+    defer probe.free();
+    int has_dist_dir = 0;
+    for (int i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+        if (string::ncmp(arg, "--target=", 9) == 0 || string::ncmp(arg, "--triple=", 9) == 0 ||
+            string::ncmp(arg, "--out-dir=", 10) == 0) {
+            if (arg[2] == 'o') probe.push(arg);
+            continue;
+        }
+        has_dist_dir |= string::ncmp(arg, "--dist-dir=", 11) == 0;
+        pass.push(arg);
+        if (string::ncmp(arg, "--prefix=", 9) != 0 && string::ncmp(arg, "--destdir=", 10) != 0 &&
+            string::ncmp(arg, "--dist-dir=", 11) != 0) probe.push(arg);
+    }
+    int n = (int)probe.length;
+    BuildOptions opts;
+    if (!parse_build_options(&n, probe.data, &opts)) return 1;
+    if (opts.cc) {
+        io::eprintf("error: --cc names one target's compiler; it cannot be used with --target=%s\n", spec);
+        return 1;
+    }
+    ProjectConfig *cfg = load_cli_project(n > 0 ? probe.data[0] : ".", &opts, 0);
+    if (!cfg) return 1;
+    vec::Vec<char *> targets = vec::Vec<char *>::new();
+    int listed = expand_target_spec(spec, opts.backend ? opts.backend : cfg->backend, cfg->targets, &targets);
+    char *out_root = absolute_path_dup(cfg->out_dir);
+    project_config_free(cfg);
+    if (!listed) { z::free(out_root); return 1; }
+
+    char *self = proc::proc_self_path();
+    char *dist_dir = string::concat(out_root, "/dist");
+    vec::Vec<int> status = vec::Vec<int>::new();
+    for (size_t t = 0; t < targets.length; t++) {
+        const char *triple = targets.data[t];
+        io::printf("==> %s\n", triple);
+        io::flush();
+        process::Command cmd = process::Command::new(self ? self : "zc");
+        cmd.arg(command);
+        for (size_t i = 0; i < pass.length; i++) cmd.arg(pass.data[i]);
+        char *target_arg = string::concat("--target=", triple);
+        char *out_base = string::concat("--out-dir=", out_root);
+        char *out_slash = string::concat(out_base, "/");
+        char *out_arg = string::concat(out_slash, triple);
+        int fresh_out = !fs::exists(out_arg + string::len("--out-dir="));
+        char *dist_arg = string::concat("--dist-dir=", dist_dir);
+        cmd.arg(target_arg);
+        cmd.arg(out_arg);
+        cmd.arg("--multi-target-child");
+        if (string::cmp(command, "dist") == 0 && !has_dist_dir) cmd.arg(dist_arg);
+        z::free(target_arg);
+        z::free(out_base);
+        z::free(out_slash);
+        z::free(dist_arg);
+        result<process::ExitStatus> r = cmd.status();
+        cmd.free();
+        int code = r.error ? 1 : r.val.signal ? 128 + r.val.signal : r.val.code;
+        // Don't leave toolchain probes behind for a target that never got built.
+        if (code == TARGET_SKIPPED && fresh_out) fs::remove_all(out_arg + string::len("--out-dir="));
+        z::free(out_arg);
+        status.push(code);
+    }
+
+    int built = 0;
+    io::printf("\n%s summary:\n", command);
+    for (size_t t = 0; t < targets.length; t++) {
+        int code = status.data[t];
+        const char *what = code == 0 ? "ok" : code == TARGET_SKIPPED ? "skipped (no usable C toolchain or Z standard library)" :
+                           "incompatible (build failed)";
+        io::printf("  %-26s %s\n", targets.data[t], what);
+        built += code == 0;
+        z::free(targets.data[t]);
+    }
+    io::printf("%d of %zu targets succeeded\n", built, targets.length);
+    targets.free();
+    status.free();
+    z::free(dist_dir);
+    z::free(out_root);
+    if (self) z::free(self);
+    return built ? 0 : 1;
+}
+
+// `zc dist [target] [project]`: builds the project for each target and
+// archives it with the shared libraries it needs into
+// <out>/dist/<output>-<version>-<triple>.tar.gz.
+static int cmd_dist(int argc, const char **argv) {
+    const char *dist_dir = take_opt(&argc, argv, "--dist-dir");
+    BuildOptions opts;
+    if (!parse_build_options(&argc, argv, &opts)) return 1;
+    select_profile(&opts);
+    const char *proj_arg = ".";
+    for (int i = 0; i < argc; i++) {
+        result<char *> probe = resolve_project_path(argv[i]);
+        if (!probe.error) {
+            z::free(probe.val);
+            proj_arg = argv[i];
+        }
+    }
+    ProjectConfig *cfg = load_cli_project(proj_arg, &opts, 0);
+    if (!cfg) return 1;
+    defer project_config_free(cfg);
+    if (!prepare_deps(cfg)) return 1;
+    build_set_install_mode(1);
+    result<void *> built = build_project(cfg);
+    build_set_install_mode(0);
+    if (built.error) {
+        diag::diag_simple("error", built.errmsg);
+        return 1;
+    }
+    char *default_dir = string::concat(cfg->out_dir, "/dist");
+    defer z::free(default_dir);
+    const char *dir = dist_dir ? dist_dir : default_dir;
+    fs::mkdir_all(dir);
+    vec::Vec<InstallDoc> docs = definition::collect_install_docs(cfg);
+    result<char *> r = dist::dist_project(cfg, dir, &docs);
+    for (size_t i = 0; i < docs.length; i++) {
+        z::free(docs.data[i].module);
+        z::free(docs.data[i].text);
+    }
+    docs.free();
+    if (r.error) {
+        diag::diag_simple("error", r.errmsg);
+        return 1;
+    }
+    io::printf("Packaged %s\n", r.val);
+    z::free(r.val);
+    return 0;
+}
+
+// `zc dist TARGET [project]`: a positional target becomes --target=TARGET.
+static const char **dist_arguments(int *argc, const char **argv) {
+    const char **out = (const char **)z::malloc(((size_t)*argc + 1) * sizeof(char *));
+    int n = 0;
+    int have_target = target_option(*argc, argv) != null;
+    for (int i = 0; i < *argc; i++) {
+        const char *arg = argv[i];
+        if (string::cmp(arg, "-j") == 0 && i + 1 < *argc) {
+            out[n++] = arg;
+            out[n++] = argv[++i];
+            continue;
+        }
+        if (!have_target && arg[0] != '-') {
+            result<char *> probe = resolve_project_path(arg);
+            int is_project = !probe.error && string::cmp(arg, "all") != 0 && !string::chr(arg, ',');
+            if (!probe.error) z::free(probe.val);
+            if (!is_project) {
+                out[n++] = string::concat("--target=", arg);
+                have_target = 1;
+                continue;
+            }
+        }
+        out[n++] = arg;
+    }
+    *argc = n;
+    return out;
+}
+
+static int run_command(const char *cmd, int sub_argc, const char **sub_argv);
+
+int c::main(int argc, const char **argv) {
+    proc::proc_set_argv0(argv[0]);
+    // Compiling allocates and frees heavily; reusing freed pages saves page
+    // faults. The language server runs for hours, so it keeps the defaults.
+    if (argc < 2 || string::cmp(argv[1], "lsp") != 0) alloc::retain_heap(64 << 20);
+    // Internal: one module of a parallel build (see build_spawn_worker).
+    if (argc == 3 && string::cmp(argv[1], "--zc-build-worker") == 0) return build_worker_main(argv[2]);
+    if (argc < 2) {
+        print_usage();
+        return 1;
+    }
+    if (string::cmp(argv[1], "--version") == 0 || string::cmp(argv[1], "-V") == 0) {
+#ifdef ZC_PROJECT_VERSION
+        io::println("zc {}", ZC_PROJECT_VERSION);
+#else
+        io::println("zc 0.0.0");
+#endif
+        return 0;
+    }
+
+    const char *cmd = argv[1];
+    int sub_argc    = argc - 2;
+    const char **sub_argv = argv + 2;
+
+    // `--target=all` / `--target=a,b` fan out to one process per target.
+    if (string::cmp(cmd, "dist") == 0) sub_argv = dist_arguments(&sub_argc, sub_argv);
+    if (string::cmp(cmd, "build") == 0 || string::cmp(cmd, "install") == 0 || string::cmp(cmd, "dist") == 0) {
+        const char *spec = target_option(sub_argc, sub_argv);
+        if (target_spec_is_multi(spec)) return run_per_target(cmd, sub_argc, sub_argv, spec);
+    }
+    int status = run_command(cmd, sub_argc, sub_argv);
+    // A target child's missing toolchain or standard library is a skip, not a failure.
+    if (status != 0 && build_target_skipped()) return TARGET_SKIPPED;
+    return status;
+}
+
+static int run_command(const char *cmd, int sub_argc, const char **sub_argv) {
+    if (string::cmp(cmd, "dist") == 0)      return cmd_dist(sub_argc, sub_argv);
+    if (string::cmp(cmd, "build") == 0)     return cmd_build(sub_argc, sub_argv);
+    if (string::cmp(cmd, "run") == 0)       return cmd_run(sub_argc, sub_argv);
+    if (string::cmp(cmd, "test") == 0)      return cmd_test(sub_argc, sub_argv);
+    if (string::cmp(cmd, "install") == 0)   return cmd_install(sub_argc, sub_argv);
+    if (string::cmp(cmd, "uninstall") == 0) return cmd_uninstall(sub_argc, sub_argv);
+    if (string::cmp(cmd, "add") == 0)       return cmd_add(sub_argc, sub_argv);
+    if (string::cmp(cmd, "add-c") == 0)     return cmd_add_c(sub_argc, sub_argv);
+    if (string::cmp(cmd, "update") == 0)    return cmd_update(sub_argc, sub_argv);
+    if (string::cmp(cmd, "fetch") == 0)     return cmd_fetch(sub_argc, sub_argv);
+    if (string::cmp(cmd, "package") == 0)   return cmd_package(sub_argc, sub_argv);
+    if (string::cmp(cmd, "publish") == 0)   return cmd_publish(sub_argc, sub_argv);
+    if (string::cmp(cmd, "translate") == 0) return cmd_translate(sub_argc, sub_argv);
+    if (string::cmp(cmd, "fmt") == 0)       return cmd_fmt(sub_argc, sub_argv);
+    if (string::cmp(cmd, "lsp") == 0) {
+        if (sub_argc == 0 || (sub_argc == 1 && string::cmp(sub_argv[0], "--stdio") == 0)) return run_lsp();
+        io::eprintf("usage: zc lsp [--stdio]\n");
+        return 1;
+    }
+    if (string::cmp(cmd, "bindgen") == 0)   return cmd_bindgen(sub_argc, sub_argv);
+    if (string::cmp(cmd, "demangle") == 0)  return cmd_demangle(sub_argc, sub_argv);
+    if (string::cmp(cmd, "mangle") == 0)    return cmd_mangle(sub_argc, sub_argv);
+
+    io::eprintf("error: unknown command '%s'\n", cmd);
+    print_usage();
+    return 1;
+}

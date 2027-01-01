@@ -1,0 +1,2 @@
+error: C header `zc_no_such_header.h` not found (add its directory to include_dirs)
+error: could not compile `t` due to 1 previous error

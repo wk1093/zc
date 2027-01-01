@@ -1,0 +1,7 @@
+// @error
+struct Pair { const char *name; int n; };
+
+int c::main() {
+    struct Pair p = "abc";
+    return p.n;
+}

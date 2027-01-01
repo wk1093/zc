@@ -1,0 +1,18 @@
+t::main::Tree pointer=0 struct=1
+  value  tag=json:"value" db:"val,pk"           json=1:value           omitempty=0 pk=1
+  left   tag=json:"left,omitempty"              json=1:left,omitempty  omitempty=1 pk=0
+  right  tag=-                                  json=0:                omitempty=0 pk=0
+  bits   tag=json:"bits"                        json=1:bits            omitempty=0 pk=0
+  mode   tag=-                                  json=0:                omitempty=0 pk=0
+  label  tag=-                                  json=0:                omitempty=0 pk=0
+t::main::Tree * pointer=1 struct=0
+  value  tag=json:"value" db:"val,pk"           json=1:value           omitempty=0 pk=1
+  left   tag=json:"left,omitempty"              json=1:left,omitempty  omitempty=1 pk=0
+  right  tag=-                                  json=0:                omitempty=0 pk=0
+  bits   tag=json:"bits"                        json=1:bits            omitempty=0 pk=0
+  mode   tag=-                                  json=0:                omitempty=0 pk=0
+  label  tag=-                                  json=0:                omitempty=0 pk=0
+t::main::Tree * -> t::main::Tree with 6 fields; left.left -> 6 fields
+42 9 a much  Auto On
+2.5 8 3 1 1
+1 x \"y\" 0

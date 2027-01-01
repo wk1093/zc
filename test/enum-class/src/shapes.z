@@ -1,0 +1,36 @@
+ns shapes;
+
+enum class Kind : unsigned char { Circle = 1, Square, Triangle = 10 };
+
+struct Shape { Kind kind; int size; };
+
+Shape make(Kind k, int size) {
+    Shape s = {k, size};
+    return s;
+}
+
+int sides(Kind k) {
+    switch (k) {
+        case Kind::Circle: return 0;
+        case Kind::Square: return 4;
+        case Kind::Triangle: return 3;
+    }
+    return -1;
+}
+
+inline int is_round(Kind k) { return k == Kind::Circle; }
+
+enum class Token : unsigned char {
+    Num(long value),
+    Op(char op),
+    Pair(int, int),
+    End = 9,
+};
+
+union Number { int i; float f; };
+
+Token lex(char ch) {
+    if (ch >= '0' && ch <= '9') return Token::Num(ch - '0');
+    if (ch == 0) return Token::End;
+    return Token::Op(ch);
+}

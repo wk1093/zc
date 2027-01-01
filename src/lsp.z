@@ -1,0 +1,722 @@
+ns zc::lsp;
+
+cdep "stdio.h";
+cdep "stdlib.h";
+cdep "strings.h";
+cdep "json-c/json.h";
+cdep "clang-c/Index.h";
+
+import z;
+import z::io;
+import z::string;
+import z::vec;
+import zc::build as ::;
+import zc::syntax;
+import zc::definition as ::;
+import zc::mangle;
+import zc::diag;
+import zc::fmt;
+
+struct LspDocument {
+    char *uri;
+    char *text;
+    LspDocument *next;
+};
+
+struct LspCompiler {
+    void *index;
+    char resource_dir[4096];
+};
+
+static void lsp_find_resource_dir(LspCompiler *compiler) {
+    compiler->resource_dir[0] = 0;
+    void *pipe = io::popen("clang -print-resource-dir", "r");
+    if (!pipe) return;
+    size_t read = io::readline(pipe, compiler->resource_dir, sizeof(compiler->resource_dir));
+    int status = io::pclose(pipe);
+    if (status != 0 || !read || compiler->resource_dir[read - 1] != '\n') {
+        compiler->resource_dir[0] = 0;
+    } else {
+        compiler->resource_dir[read - 1] = 0;
+    }
+}
+
+static void lsp_document_free(LspDocument *doc) {
+    z::free(doc->uri);
+    z::free(doc->text);
+    z::free(doc);
+}
+
+static int lsp_decimal(const char **cursor, size_t *value) {
+    const char *p = *cursor;
+    if (*p < '0' || *p > '9') return 0;
+    size_t n = 0;
+    while (*p >= '0' && *p <= '9') {
+        size_t digit = (size_t)(*p++ - '0');
+        if (n > ((size_t)-1 - digit) / 10) return 0;
+        n = n * 10 + digit;
+    }
+    *cursor = p;
+    *value = n;
+    return 1;
+}
+
+static int lsp_read(char **body, size_t *length) {
+    char header[4096];
+    *length = 0;
+    int headers = 0;
+    while (c::fgets(header, sizeof(header), c::stdin)) {
+        headers++;
+        if (string::cmp(header, "\r\n") == 0 || string::cmp(header, "\n") == 0) break;
+        char *end = string::chr(header, '\n');
+        if (!end || !string::chr(header, ':')) return -1;
+        *end = 0;
+        if (end > header && end[-1] == '\r') end[-1] = 0;
+        if (c::strncasecmp(header, "Content-Length:", 15) != 0) continue;
+        const char *value = header + 15;
+        while (*value == ' ' || *value == '\t') value++;
+        if (*length || !lsp_decimal(&value, length) || !*length || *length > 32 * 1024 * 1024) return -1;
+        while (*value == ' ' || *value == '\t') value++;
+        if (*value) return -1;
+    }
+    if (c::feof(c::stdin) && !headers) return 0;
+    if (c::ferror(c::stdin) || !*length) return -1;
+    *body = (char *)z::malloc(*length + 1);
+    if (!*body) return -1;
+    if (c::fread(*body, 1, *length, c::stdin) != *length) {
+        z::free(*body);
+        *body = null;
+        return -1;
+    }
+    (*body)[*length] = 0;
+    return 1;
+}
+
+static c::struct_json_object *lsp_field(const c::struct_json_object *object, const char *name) {
+    c::struct_json_object *value = null;
+    c::json_object_object_get_ex(object, name, &value);
+    return value;
+}
+
+static const char *lsp_string(c::struct_json_object *value) {
+    if (!c::json_object_is_type(value, c::json_type_string)) return null;
+    const char *text = c::json_object_get_string(value);
+    return string::len(text) == (size_t)c::json_object_get_string_len(value) ? text : null;
+}
+
+static c::struct_json_object *lsp_envelope() {
+    c::struct_json_object *message = c::json_object_new_object();
+    c::json_object_object_add(message, "jsonrpc", c::json_object_new_string("2.0"));
+    return message;
+}
+
+static void lsp_send(c::struct_json_object *message) {
+    const char *body = c::json_object_to_json_string_ext(message, c::JSON_C_TO_STRING_PLAIN);
+    size_t length = string::len(body);
+    if (c::fprintf(c::stdout, "Content-Length: %zu\r\n\r\n", length) >= 0) {
+        c::fwrite(body, 1, length, c::stdout);
+        c::fflush(c::stdout);
+    }
+    c::json_object_put(message);
+}
+
+static void lsp_reply(c::struct_json_object *id, c::struct_json_object *result, int code, const char *detail) {
+    c::struct_json_object *message = lsp_envelope();
+    c::json_object_object_add(message, "id", c::json_object_get(id));
+    if (code) {
+        c::struct_json_object *error = c::json_object_new_object();
+        c::json_object_object_add(error, "code", c::json_object_new_int(code));
+        c::json_object_object_add(error, "message", c::json_object_new_string(detail));
+        c::json_object_object_add(message, "error", error);
+    } else {
+        c::json_object_object_add(message, "result", result);
+    }
+    lsp_send(message);
+}
+
+static void lsp_publish(const char *uri, c::struct_json_object *version, c::struct_json_object *diagnostics) {
+    c::struct_json_object *message = lsp_envelope();
+    c::struct_json_object *params = c::json_object_new_object();
+    c::json_object_object_add(params, "uri", c::json_object_new_string(uri));
+    if (version) c::json_object_object_add(params, "version", c::json_object_get(version));
+    c::json_object_object_add(params, "diagnostics", diagnostics);
+    c::json_object_object_add(message, "params", params);
+    c::json_object_object_add(message, "method", c::json_object_new_string("textDocument/publishDiagnostics"));
+    lsp_send(message);
+}
+
+static int lsp_hex(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+static char *lsp_file_path(const char *uri) {
+    if (string::ncmp(uri, "file://", 7) != 0) return null;
+    uri += 7;
+    if (string::ncmp(uri, "localhost/", 10) == 0) uri += 9;
+    if (*uri != '/') return null;
+    char *path = (char *)z::malloc(string::len(uri) + 1);
+    if (!path) return null;
+    char *out = path;
+    while (*uri) {
+        char ch = *uri++;
+        if (ch == '%') {
+            if (!uri[0] || !uri[1]) break;
+            int hi = lsp_hex(uri[0]);
+            int lo = lsp_hex(uri[1]);
+            if (hi < 0 || lo < 0) break;
+            ch = (char)(hi * 16 + lo);
+            if (!ch) break;
+            uri += 2;
+        } else if (ch == '#' || ch == '?') {
+            z::free(path);
+            return null;
+        }
+        *out++ = ch;
+        if (!*uri) {
+            *out = 0;
+            return path;
+        }
+    }
+    z::free(path);
+    return null;
+}
+
+static c::struct_json_object *lsp_position(size_t line, size_t character) {
+    c::struct_json_object *position = c::json_object_new_object();
+    c::json_object_object_add(position, "line", c::json_object_new_int64(line));
+    c::json_object_object_add(position, "character", c::json_object_new_int64(character));
+    return position;
+}
+
+static void lsp_add_diagnostic(c::struct_json_object *diagnostics, const char *source,
+                               size_t line, size_t column, int severity, const char *message) {
+    size_t row = 0;
+    const char *p = source;
+    while (*p && row + 1 < line) {
+        const char *next = string::chr(p, '\n');
+        if (!next) break;
+        p = next + 1;
+        row++;
+    }
+    size_t character = 0;
+    size_t offset = 1;
+    while (offset < column && *p && *p != '\n' && *p != '\r') {
+        unsigned char byte = (unsigned char)*p++;
+        if (byte < 0x80 || byte >= 0xc0) character += byte >= 0xf0 ? 2 : 1;
+        offset++;
+    }
+    while (((unsigned char)*p & 0xc0) == 0x80) p++;
+    // Notes attached to translator errors are separated by \x1f; "@len" gives the span.
+    size_t span = 0;
+    char *text = diag::diag_plain_record(message, string::len(message), &span);
+    if (!span) span = 1;
+    size_t end = character;
+    for (size_t i = 0; i < span && *p && *p != '\n' && *p != '\r';) {
+        unsigned char byte = (unsigned char)*p;
+        size_t n = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1;
+        end += byte >= 0xf0 ? 2 : 1;
+        for (size_t k = 0; k < n && *p; k++) p++;
+        i += n;
+    }
+    c::struct_json_object *range = c::json_object_new_object();
+    c::json_object_object_add(range, "start", lsp_position(row, character));
+    c::json_object_object_add(range, "end", lsp_position(row, end));
+    c::struct_json_object *item = c::json_object_new_object();
+    c::json_object_object_add(item, "range", range);
+    c::json_object_object_add(item, "severity", c::json_object_new_int(severity));
+    c::json_object_object_add(item, "source", c::json_object_new_string("zc"));
+    c::json_object_object_add(item, "message", c::json_object_new_string(text ? text : message));
+    if (text) z::free(text);
+    c::json_object_array_add(diagnostics, item);
+}
+
+static void lsp_translation_record(c::struct_json_object *diagnostics, const char *path,
+                                   const char *source, const char *error) {
+    size_t path_len = string::len(path);
+    const char *entry = error;
+    while (entry) {
+        const char *location = entry;
+        if (string::strncmp(entry, path, path_len) == 0 && entry[path_len] == ':') {
+            location += path_len + 1;
+        } else if (entry != error) {
+            const char *next = string::chr(entry, '\n');
+            entry = next ? next + 1 : null;
+            continue;
+        }
+        size_t line, column;
+        if (lsp_decimal(&location, &line) && *location++ == ':' &&
+            lsp_decimal(&location, &column) && *location++ == ':') {
+            while (*location == ' ') location++;
+            const char *end = string::chr(location, '\n');
+            char *message = end ? string::ndup(location, (size_t)(end - location)) : null;
+            lsp_add_diagnostic(diagnostics, source, line, column, 1, message ? message : location);
+            z::free(message);
+            return;
+        }
+        const char *next = string::chr(entry, '\n');
+        entry = next ? next + 1 : null;
+    }
+    lsp_add_diagnostic(diagnostics, source, 1, 1, 1, error);
+}
+
+// Translator errors may hold several \x1e-separated records.
+static void lsp_translation_error(c::struct_json_object *diagnostics, const char *path,
+                                  const char *source, const char *error) {
+    const char *p = error;
+    while (p) {
+        const char *end = string::chr(p, '\x1e');
+        if (!end) {
+            lsp_translation_record(diagnostics, path, source, p);
+            return;
+        }
+        char *record = string::ndup(p, (size_t)(end - p));
+        if (record) {
+            lsp_translation_record(diagnostics, path, source, record);
+            z::free(record);
+        }
+        p = end + 1;
+    }
+}
+
+static void lsp_check_document(const LspCompiler *compiler, const LspDocument *doc, c::struct_json_object *version) {
+    c::struct_json_object *diagnostics = c::json_object_new_array();
+    char *path = lsp_file_path(doc->uri);
+    if (!path) {
+        lsp_add_diagnostic(diagnostics, doc->text, 1, 1, 1, "expected a local file URI");
+    } else {
+        result<zc::build::ProjectConfig *> config = load_source_project(path);
+        if (config.error) {
+            lsp_add_diagnostic(diagnostics, doc->text, 1, 1, 1, config.errmsg);
+        } else {
+            char *error = null;
+            char *generated = translate_document(path, doc->text, config.val, 0, &error);
+            if (error || !generated) {
+                lsp_translation_error(diagnostics, path, doc->text, error ? error : "translation produced no output");
+            }
+            z::free(error);
+            z::free(generated);
+            project_config_free(config.val);
+        }
+        z::free(path);
+    }
+    lsp_publish(doc->uri, version, diagnostics);
+}
+
+static c::struct_json_object *lsp_capabilities() {
+    c::struct_json_object *result = c::json_object_new_object();
+    c::struct_json_object *caps = c::json_object_new_object();
+    c::struct_json_object *sync = c::json_object_new_object();
+    c::struct_json_object *info = c::json_object_new_object();
+    c::json_object_object_add(sync, "openClose", c::json_object_new_boolean(1));
+    c::json_object_object_add(sync, "change", c::json_object_new_int(1));
+    c::json_object_object_add(sync, "save", c::json_object_new_boolean(1));
+    c::json_object_object_add(caps, "textDocumentSync", sync);
+    c::json_object_object_add(caps, "definitionProvider", c::json_object_new_boolean(1));
+    c::json_object_object_add(caps, "hoverProvider", c::json_object_new_boolean(1));
+    c::json_object_object_add(caps, "documentFormattingProvider", c::json_object_new_boolean(1));
+    c::struct_json_object *completion = c::json_object_new_object();
+    c::struct_json_object *triggers = c::json_object_new_array();
+    c::json_object_array_add(triggers, c::json_object_new_string("."));
+    c::json_object_array_add(triggers, c::json_object_new_string(":"));
+    c::json_object_array_add(triggers, c::json_object_new_string(">"));
+    c::json_object_object_add(completion, "triggerCharacters", triggers);
+    c::json_object_object_add(caps, "completionProvider", completion);
+    c::json_object_object_add(info, "name", c::json_object_new_string("zc"));
+    c::json_object_object_add(result, "capabilities", caps);
+    c::json_object_object_add(result, "serverInfo", info);
+    return result;
+}
+
+static int lsp_update_document(const LspCompiler *compiler, LspDocument **docs, const char *method,
+                               c::struct_json_object *params) {
+    c::struct_json_object *item = lsp_field(params, "textDocument");
+    const char *uri = lsp_string(lsp_field(item, "uri"));
+    if (!uri || !*uri) return 0;
+    while (*docs && string::cmp((*docs)->uri, uri) != 0) docs = &(*docs)->next;
+    LspDocument *doc = *docs;
+    if (string::cmp(method, "textDocument/didClose") == 0) {
+        if (doc) {
+            *docs = doc->next;
+            lsp_document_free(doc);
+        }
+        lsp_publish(uri, null, c::json_object_new_array());
+        return 1;
+    }
+    const char *text = null;
+    if (string::cmp(method, "textDocument/didOpen") == 0) {
+        text = lsp_string(lsp_field(item, "text"));
+        if (!text) return 0;
+    } else if (string::cmp(method, "textDocument/didChange") == 0) {
+        c::struct_json_object *changes = lsp_field(params, "contentChanges");
+        if (!doc || !c::json_object_is_type(changes, c::json_type_array)) return 0;
+        size_t count = c::json_object_array_length(changes);
+        if (!count) return 1;
+        c::struct_json_object *change = c::json_object_array_get_idx(changes, count - 1);
+        text = lsp_string(lsp_field(change, "text"));
+        if (!text || lsp_field(change, "range")) return 0;
+    } else {
+        if (!doc) return 0;
+        text = lsp_string(lsp_field(params, "text"));
+    }
+    if (text) {
+        char *copy = string::dup(text);
+        if (!copy) return 0;
+        if (!doc) {
+            doc = (LspDocument *)z::calloc(1, sizeof(LspDocument));
+            if (doc) doc->uri = string::dup(uri);
+            if (!doc || !doc->uri) {
+                z::free(doc);
+                z::free(copy);
+                return 0;
+            }
+            *docs = doc;
+        }
+        z::free(doc->text);
+        doc->text = copy;
+    }
+    lsp_check_document(compiler, doc, lsp_field(item, "version"));
+    return 1;
+}
+
+static char *lsp_file_uri(const char *path) {
+    mangle::StrBuf buf; buf.init();
+    buf.push("file://");
+    const char *hex = "0123456789ABCDEF";
+    for (const unsigned char *p = (const unsigned char *)path; *p; p++) {
+        unsigned char ch = *p;
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+            ch == '/' || ch == '-' || ch == '_' || ch == '.' || ch == '~') {
+            buf.push_char((char)ch);
+        } else {
+            buf.push_char('%');
+            buf.push_char(hex[ch >> 4]);
+            buf.push_char(hex[ch & 15]);
+        }
+    }
+    return buf.take();
+}
+
+// Byte offset of an LSP position (0-based line, UTF-16 character).
+static size_t lsp_offset(const char *text, size_t line, size_t character) {
+    size_t offset = 0;
+    for (size_t l = 0; l < line && text[offset]; offset++) {
+        if (text[offset] == '\n') l++;
+    }
+    size_t units = 0;
+    while (text[offset] && text[offset] != '\n' && units < character) {
+        unsigned char ch = (unsigned char)text[offset];
+        size_t width = ch >= 0xF0 ? 4 : ch >= 0xE0 ? 3 : ch >= 0xC0 ? 2 : 1;
+        units += width == 4 ? 2 : 1;
+        for (size_t i = 0; i < width && text[offset]; i++) offset++;
+    }
+    return offset;
+}
+
+// UTF-16 character index of a 1-based byte column on a 1-based line.
+static size_t lsp_character(const char *text, size_t line, size_t column) {
+    const char *p = text;
+    for (size_t l = 1; l < line && p; l++) {
+        p = string::chr(p, '\n');
+        if (p) p++;
+    }
+    if (!p) return column ? column - 1 : 0;
+    size_t units = 0;
+    for (size_t i = 0; i + 1 < column && p[i] && p[i] != '\n'; i++) {
+        unsigned char ch = (unsigned char)p[i];
+        if ((ch & 0xC0) == 0x80) continue;
+        units += ch >= 0xF0 ? 2 : 1;
+    }
+    return units;
+}
+
+static c::struct_json_object *lsp_json_position(size_t line, size_t character) {
+    c::struct_json_object *position = c::json_object_new_object();
+    c::json_object_object_add(position, "line", c::json_object_new_int64((long)line));
+    c::json_object_object_add(position, "character", c::json_object_new_int64((long)character));
+    return position;
+}
+
+// The open documents plus the text, path and project of a position request.
+struct LspQuery {
+    vec::Vec<const char *> open_paths;
+    vec::Vec<const char *> open_texts;
+    vec::Vec<char *> owned;
+    char *path;
+    const char *text;
+    char *disk;
+    ProjectConfig *cfg;
+    size_t offset;
+};
+
+static int lsp_query_begin(LspQuery *q, const LspDocument *docs, c::struct_json_object *params) {
+    q->open_paths = vec::Vec<const char *>::new();
+    q->open_texts = vec::Vec<const char *>::new();
+    q->owned = vec::Vec<char *>::new();
+    q->path = null;
+    q->text = null;
+    q->disk = null;
+    q->cfg = null;
+    const char *uri = lsp_string(lsp_field(lsp_field(params, "textDocument"), "uri"));
+    c::struct_json_object *position = lsp_field(params, "position");
+    c::struct_json_object *line_value = lsp_field(position, "line");
+    c::struct_json_object *character_value = lsp_field(position, "character");
+    if (!uri || !c::json_object_is_type(line_value, c::json_type_int) ||
+        !c::json_object_is_type(character_value, c::json_type_int)) return 0;
+    long line = c::json_object_get_int64(line_value);
+    long character = c::json_object_get_int64(character_value);
+    if (line < 0 || character < 0) return 0;
+    q->path = lsp_file_path(uri);
+    if (!q->path) return 0;
+    for (const LspDocument *doc = docs; doc; doc = doc->next) {
+        char *doc_path = lsp_file_path(doc->uri);
+        if (!doc_path) continue;
+        q->owned.push(doc_path);
+        q->open_paths.push(doc_path);
+        q->open_texts.push(doc->text);
+        if (string::cmp(doc->uri, uri) == 0) q->text = doc->text;
+    }
+    if (!q->text) q->text = q->disk = read_text_file(q->path);
+    if (!q->text) return 0;
+    result<zc::build::ProjectConfig *> config = load_source_project(q->path);
+    q->cfg = config.error ? null : config.val;
+    q->offset = lsp_offset(q->text, (size_t)line, (size_t)character);
+    return 1;
+}
+
+static void lsp_query_end(LspQuery *q) {
+    if (q->cfg) project_config_free(q->cfg);
+    if (q->disk) z::free(q->disk);
+    for (size_t i = 0; i < q->owned.length; i++) z::free(q->owned.data[i]);
+    q->owned.free();
+    q->open_paths.free();
+    q->open_texts.free();
+    if (q->path) z::free(q->path);
+}
+
+static c::struct_json_object *lsp_hover(const LspDocument *docs, c::struct_json_object *params) {
+    LspQuery q;
+    c::struct_json_object *hover = null;
+    if (lsp_query_begin(&q, docs, params)) {
+        char *markdown = find_hover(q.path, q.text, q.offset, q.cfg, q.open_paths.data, q.open_texts.data,
+                                    q.open_paths.length);
+        if (markdown) {
+            hover = c::json_object_new_object();
+            c::struct_json_object *contents = c::json_object_new_object();
+            c::json_object_object_add(contents, "kind", c::json_object_new_string("markdown"));
+            c::json_object_object_add(contents, "value", c::json_object_new_string(markdown));
+            c::json_object_object_add(hover, "contents", contents);
+            z::free(markdown);
+        }
+    }
+    lsp_query_end(&q);
+    return hover;
+}
+
+// `zc fmt` for the open document: one edit replacing the whole text, or none.
+static c::struct_json_object *lsp_formatting(const LspDocument *docs, c::struct_json_object *params) {
+    const char *uri = lsp_string(lsp_field(lsp_field(params, "textDocument"), "uri"));
+    c::struct_json_object *edits = c::json_object_new_array();
+    if (!uri) return edits;
+    const char *text = null;
+    char *disk = null;
+    for (const LspDocument *doc = docs; doc; doc = doc->next) {
+        if (string::cmp(doc->uri, uri) == 0) text = doc->text;
+    }
+    if (!text) {
+        char *path = lsp_file_path(uri);
+        if (path) text = disk = read_text_file(path);
+        if (path) z::free(path);
+    }
+    if (!text) return edits;
+    char *formatted = fmt::format_source(text);
+    if (string::cmp(formatted, text) != 0) {
+        size_t lines = 0;
+        for (const char *p = text; *p; p++) if (*p == '\n') lines++;
+        c::struct_json_object *start = c::json_object_new_object();
+        c::json_object_object_add(start, "line", c::json_object_new_int(0));
+        c::json_object_object_add(start, "character", c::json_object_new_int(0));
+        c::struct_json_object *end = c::json_object_new_object();
+        c::json_object_object_add(end, "line", c::json_object_new_int64((long)lines + 1));
+        c::json_object_object_add(end, "character", c::json_object_new_int(0));
+        c::struct_json_object *range = c::json_object_new_object();
+        c::json_object_object_add(range, "start", start);
+        c::json_object_object_add(range, "end", end);
+        c::struct_json_object *edit = c::json_object_new_object();
+        c::json_object_object_add(edit, "range", range);
+        c::json_object_object_add(edit, "newText", c::json_object_new_string(formatted));
+        c::json_object_array_add(edits, edit);
+    }
+    z::free(formatted);
+    if (disk) z::free(disk);
+    return edits;
+}
+
+static c::struct_json_object *lsp_completion(const LspDocument *docs, c::struct_json_object *params) {
+    LspQuery q;
+    c::struct_json_object *items = c::json_object_new_array();
+    if (lsp_query_begin(&q, docs, params)) {
+        DefItems list = find_completions(q.path, q.text, q.offset, q.cfg, q.open_paths.data, q.open_texts.data,
+                                         q.open_paths.length);
+        for (size_t i = 0; i < list.count; i++) {
+            c::struct_json_object *item = c::json_object_new_object();
+            c::json_object_object_add(item, "label", c::json_object_new_string(list.items[i].label));
+            c::json_object_object_add(item, "kind", c::json_object_new_int(list.items[i].kind));
+            if (list.items[i].detail) {
+                c::json_object_object_add(item, "detail", c::json_object_new_string(list.items[i].detail));
+            }
+            c::json_object_array_add(items, item);
+        }
+        def_items_free(&list);
+    }
+    lsp_query_end(&q);
+    return items;
+}
+
+static c::struct_json_object *lsp_definition(const LspDocument *docs, c::struct_json_object *params) {
+    const char *uri = lsp_string(lsp_field(lsp_field(params, "textDocument"), "uri"));
+    c::struct_json_object *position = lsp_field(params, "position");
+    c::struct_json_object *line_value = lsp_field(position, "line");
+    c::struct_json_object *character_value = lsp_field(position, "character");
+    if (!uri || !c::json_object_is_type(line_value, c::json_type_int) ||
+        !c::json_object_is_type(character_value, c::json_type_int)) return null;
+    long line = c::json_object_get_int64(line_value);
+    long character = c::json_object_get_int64(character_value);
+    if (line < 0 || character < 0) return null;
+    char *path = lsp_file_path(uri);
+    if (!path) return null;
+    vec::Vec<const char *> open_paths = vec::Vec<const char *>::new();
+    vec::Vec<const char *> open_texts = vec::Vec<const char *>::new();
+    vec::Vec<char *> owned = vec::Vec<char *>::new();
+    const char *text = null;
+    for (const LspDocument *doc = docs; doc; doc = doc->next) {
+        char *doc_path = lsp_file_path(doc->uri);
+        if (!doc_path) continue;
+        owned.push(doc_path);
+        open_paths.push(doc_path);
+        open_texts.push(doc->text);
+        if (string::cmp(doc->uri, uri) == 0) text = doc->text;
+    }
+    char *disk = text ? null : read_text_file(path);
+    if (!text) text = disk;
+    c::struct_json_object *location = null;
+    if (text) {
+        result<zc::build::ProjectConfig *> config = load_source_project(path);
+        ProjectConfig *cfg = config.error ? null : config.val;
+        DefLocation found;
+        if (find_definition(path, text, lsp_offset(text, (size_t)line, (size_t)character), cfg,
+                            open_paths.data, open_texts.data, open_paths.length, &found)) {
+            const char *target = null;
+            for (size_t i = 0; i < open_paths.length; i++) {
+                if (string::cmp(open_paths.data[i], found.path) == 0) target = open_texts.data[i];
+            }
+            char *target_disk = target ? null : read_text_file(found.path);
+            if (!target) target = target_disk;
+            size_t begin = target ? lsp_character(target, found.line, found.column) : found.column - 1;
+            size_t finish = target ? lsp_character(target, found.line, found.column + found.length) : begin;
+            char *target_uri = lsp_file_uri(found.path);
+            location = c::json_object_new_object();
+            c::json_object_object_add(location, "uri", c::json_object_new_string(target_uri));
+            c::struct_json_object *range = c::json_object_new_object();
+            c::json_object_object_add(range, "start", lsp_json_position(found.line - 1, begin));
+            c::json_object_object_add(range, "end", lsp_json_position(found.line - 1, finish));
+            c::json_object_object_add(location, "range", range);
+            z::free(target_uri);
+            if (target_disk) z::free(target_disk);
+            def_location_free(&found);
+        }
+        if (cfg) project_config_free(cfg);
+    }
+    if (disk) z::free(disk);
+    for (size_t i = 0; i < owned.length; i++) z::free(owned.data[i]);
+    owned.free();
+    open_paths.free();
+    open_texts.free();
+    z::free(path);
+    return location;
+}
+
+int run_lsp() {
+    LspCompiler compiler;
+    compiler.index = c::clang_createIndex(0, 0);
+    if (!compiler.index) {
+        io::eprintf("zc lsp: could not initialize C diagnostics\n");
+        return 1;
+    }
+    lsp_find_resource_dir(&compiler);
+    LspDocument *docs = null;
+    int initialized = 0, shutdown = 0, status = 1;
+    while (!c::ferror(c::stdout)) {
+        char *body = null;
+        size_t length;
+        int read_status = lsp_read(&body, &length);
+        if (read_status <= 0) {
+            if (read_status < 0) io::eprintf("zc lsp: invalid or incomplete message frame\n");
+            break;
+        }
+        c::struct_json_tokener *parser = c::json_tokener_new();
+        if (!parser) {
+            z::free(body);
+            io::eprintf("zc lsp: could not allocate JSON parser\n");
+            break;
+        }
+        c::json_tokener_set_flags(parser, c::JSON_TOKENER_STRICT | c::JSON_TOKENER_VALIDATE_UTF8);
+        c::struct_json_object *message = c::json_tokener_parse_ex(parser, body, (int)length + 1);
+        int parsed = c::json_tokener_get_error(parser) == c::json_tokener_success && string::len(body) == length;
+        c::json_tokener_free(parser);
+        z::free(body);
+        c::struct_json_object *id = null;
+        int request = c::json_object_object_get_ex(message, "id", &id);
+        const char *protocol = lsp_string(lsp_field(message, "jsonrpc"));
+        const char *method = lsp_string(lsp_field(message, "method"));
+        if (!parsed) {
+            lsp_reply(null, null, -32700, "Parse error");
+        } else if (!protocol || string::cmp(protocol, "2.0") != 0 || !method ||
+                   (id && !c::json_object_is_type(id, c::json_type_int) &&
+                    !c::json_object_is_type(id, c::json_type_string))) {
+            lsp_reply(null, null, -32600, "Invalid Request");
+        } else if (!request && string::cmp(method, "exit") == 0) {
+            status = shutdown ? 0 : 1;
+            c::json_object_put(message);
+            break;
+        } else if (!initialized && request && string::cmp(method, "initialize") == 0) {
+            initialized = 1;
+            lsp_reply(id, lsp_capabilities(), 0, null);
+        } else if (!initialized) {
+            if (request) lsp_reply(id, null, -32002, "Server not initialized");
+        } else if (shutdown) {
+            if (request) lsp_reply(id, null, -32600, "Server has shut down");
+        } else if (request && string::cmp(method, "shutdown") == 0) {
+            shutdown = 1;
+            lsp_reply(id, null, 0, null);
+        } else if (request && string::cmp(method, "textDocument/definition") == 0) {
+            lsp_reply(id, lsp_definition(docs, lsp_field(message, "params")), 0, null);
+        } else if (request && string::cmp(method, "textDocument/hover") == 0) {
+            lsp_reply(id, lsp_hover(docs, lsp_field(message, "params")), 0, null);
+        } else if (request && string::cmp(method, "textDocument/formatting") == 0) {
+            lsp_reply(id, lsp_formatting(docs, lsp_field(message, "params")), 0, null);
+        } else if (request && string::cmp(method, "textDocument/completion") == 0) {
+            lsp_reply(id, lsp_completion(docs, lsp_field(message, "params")), 0, null);
+        } else if (request) {
+            lsp_reply(id, null, -32601, "Method not found");
+        } else if (string::cmp(method, "textDocument/didOpen") == 0 ||
+                   string::cmp(method, "textDocument/didChange") == 0 ||
+                   string::cmp(method, "textDocument/didClose") == 0 ||
+                   string::cmp(method, "textDocument/didSave") == 0) {
+            if (!lsp_update_document(&compiler, &docs, method, lsp_field(message, "params"))) {
+                io::eprintf("zc lsp: could not apply %s\n", method);
+            }
+        }
+        c::json_object_put(message);
+    }
+    if (c::ferror(c::stdout)) io::eprintf("zc lsp: could not write response\n");
+    while (docs) {
+        LspDocument *next = docs->next;
+        lsp_document_free(docs);
+        docs = next;
+    }
+    c::clang_disposeIndex(compiler.index);
+    return status;
+}

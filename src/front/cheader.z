@@ -1,0 +1,576 @@
+ns zc::front::cheader;
+
+// C header context for the typed front end.
+//
+// Every `c::` name in a Z module refers to the C headers it includes (its own
+// `cdep`s and `#include`s, the cdeps re-exported by its imports, and the
+// implicit auto-includes). These are parsed once with libclang into a header
+// translation unit; this module indexes its top-level declarations, tags and
+// macros by name so the parser can tell type names apart and the checker can
+// type `c::` references.
+
+cdep "stdio.h";
+cdep "stdlib.h";
+cdep "string.h";
+cdep "unistd.h";
+export cdep "clang-c/Index.h";
+
+import z;
+import z::string;
+import z::fs;
+import zc::mangle as ::;
+import zc::front::ast as ::;
+import zc::front::parse as ::;
+
+using namespace z;
+using namespace zc;
+
+#define CH_DECL  1   // ordinary identifier: function, variable, typedef, enum constant
+#define CH_TAG   2   // struct/union/enum tag
+#define CH_MACRO 3
+
+struct CEntry {
+    char *name;
+    int space;
+    c::CXCursor cursor;
+};
+
+struct CMacro {
+    char *name;
+    int function_like;
+    char **params;
+    int nparams;
+    int variadic;
+    char *body;          // replacement list, tokens joined by single spaces
+    char **toks;         // the replacement list's tokens
+    int ntoks;
+};
+
+struct CHeader {
+    FArena *a;
+    void *index;
+    c::CXTranslationUnit tu;
+    char *triple;
+    CEntry *slots;
+    size_t cap;
+    size_t count;
+};
+
+void cheader_close(CHeader *h);
+static CHeader *cheader_index(CHeader *h);
+
+static char *ch_resource_dir() {
+    void *pipe = c::popen("clang -print-resource-dir 2>/dev/null", "r");
+    if (!pipe) return null;
+    char line[4096];
+    char *got = c::fgets(line, sizeof(line), pipe);
+    int status = c::pclose(pipe);
+    if (!got || status != 0) return null;
+    size_t n = c::strlen(line);
+    while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+    if (!n) return null;
+    return string::dup(line);
+}
+
+static char *ch_resource = null;
+static int ch_resource_known = 0;
+
+// clang's resource directory (builtin headers). Spawning clang costs more than
+// parsing a small header, so it is looked up once per process; the build warms
+// it before forking workers.
+const char *cheader_resource_dir() {
+    if (!ch_resource_known) {
+        ch_resource_known = 1;
+        ch_resource = ch_resource_dir();
+    }
+    return ch_resource;
+}
+
+static unsigned long long ch_hash(const char *s, int space) {
+    unsigned long long h = 1469598103934665603ULL ^ (unsigned long long)space;
+    for (; *s; s++) {
+        h ^= (unsigned char)*s;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static size_t ch_slot(CHeader *h, const char *name, int space) {
+    size_t slot = (size_t)(ch_hash(name, space) & (h->cap - 1));
+    while (h->slots[slot].name) {
+        if (h->slots[slot].space == space && c::strcmp(h->slots[slot].name, name) == 0) return slot;
+        slot = (slot + 1) & (h->cap - 1);
+    }
+    return slot;
+}
+
+static void ch_put(CHeader *h, const char *name, int space, c::CXCursor cursor, int replace) {
+    if (!name || !*name) return;
+    if ((h->count + 1) * 2 > h->cap) {
+        CEntry *old = h->slots;
+        size_t oldcap = h->cap;
+        h->cap = h->cap ? h->cap * 2 : 1024;
+        h->slots = (CEntry *)fa_alloc(h->a, h->cap * sizeof(CEntry));
+        for (size_t i = 0; i < oldcap; i++) {
+            if (old[i].name) h->slots[ch_slot(h, old[i].name, old[i].space)] = old[i];
+        }
+    }
+    size_t slot = ch_slot(h, name, space);
+    if (h->slots[slot].name) {
+        if (replace) h->slots[slot].cursor = cursor;
+        return;
+    }
+    h->slots[slot].name = fa_str(h->a, name);
+    h->slots[slot].space = space;
+    h->slots[slot].cursor = cursor;
+    h->count++;
+}
+
+static char *ch_spelling(CHeader *h, c::CXCursor cursor) {
+    c::CXString s = c::clang_getCursorSpelling(cursor);
+    const char *text = c::clang_getCString(s);
+    char *out = fa_str(h->a, text ? text : "");
+    c::clang_disposeString(s);
+    return out;
+}
+
+static c::enum_CXChildVisitResult c::zc_ch_index_visit(c::CXCursor cursor, c::CXCursor parent, void *data) {
+    CHeader *h = (CHeader *)data;
+    int kind = (int)c::clang_getCursorKind(cursor);
+    if (kind == c::CXCursor_StructDecl || kind == c::CXCursor_UnionDecl || kind == c::CXCursor_EnumDecl) {
+        char *name = ch_spelling(h, cursor);
+        if (!c::clang_Cursor_isAnonymous(cursor) && *name) {
+            // The definition wins over earlier forward declarations.
+            ch_put(h, name, CH_TAG, cursor, c::clang_isCursorDefinition(cursor) != 0);
+        }
+        if (kind == c::CXCursor_EnumDecl) c::clang_visitChildren(cursor, &c::zc_ch_index_visit, data);
+        return c::CXChildVisit_Continue;
+    }
+    if (kind == c::CXCursor_TypedefDecl || kind == c::CXCursor_FunctionDecl ||
+        kind == c::CXCursor_VarDecl || kind == c::CXCursor_EnumConstantDecl) {
+        int def = kind == c::CXCursor_FunctionDecl || kind == c::CXCursor_VarDecl
+                  ? c::clang_isCursorDefinition(cursor) != 0 : 0;
+        ch_put(h, ch_spelling(h, cursor), CH_DECL, cursor, def);
+        return c::CXChildVisit_Continue;
+    }
+    if (kind == c::CXCursor_MacroDefinition) {
+        if (!c::clang_Cursor_isMacroBuiltin(cursor)) ch_put(h, ch_spelling(h, cursor), CH_MACRO, cursor, 1);
+        return c::CXChildVisit_Continue;
+    }
+    return c::CXChildVisit_Continue;
+}
+
+// ---- Header AST cache ----
+//
+// Most modules include the same headers, and parsing them dominates the front
+// end. A parsed header context is saved as a clang AST file keyed by the header
+// text, the clang flags and the clang version; a `.deps` file next to it lists
+// every included file with its size and mtime, and any change invalidates it.
+
+static char *ch_cache_dir = null;
+
+void cheader_set_cache_dir(const char *dir) {
+    if (ch_cache_dir) z::free(ch_cache_dir);
+    ch_cache_dir = dir && *dir ? string::dup(dir) : null;
+}
+
+static unsigned long long ch_mix(unsigned long long h, const char *s) {
+    for (; s && *s; s++) {
+        h ^= (unsigned char)*s;
+        h *= 1099511628211ULL;
+    }
+    h ^= 0xff;
+    return h * 1099511628211ULL;
+}
+
+static char *ch_cache_base(const char *text, const char **args, int nargs, unsigned int options) {
+    unsigned long long h = ch_mix(1469598103934665603ULL, text);
+    for (int i = 0; i < nargs; i++) h = ch_mix(h, args[i]);
+    h = ch_mix(h, cheader_resource_dir());
+    c::CXString version = c::clang_getClangVersion();
+    h = ch_mix(h, c::clang_getCString(version));
+    c::clang_disposeString(version);
+    char tail[64];
+    c::snprintf(tail, sizeof(tail), "/%016llx-%x", h, options);
+    return string::concat(ch_cache_dir, tail);
+}
+
+// Whether every file listed in `deps` ("size sec nsec path" lines) is unchanged.
+static int ch_deps_fresh(const char *deps) {
+    size_t len = 0;
+    result<char *> r = fs::read(deps, &len);
+    if (r.error) return 0;
+    char *text = r.val;
+    int fresh = 1;
+    char *line = text;
+    while (fresh && *line) {
+        char *eol = string::chr(line, '\n');
+        if (eol) *eol = 0;
+        long long size = 0, sec = 0, nsec = 0;
+        int used = 0;
+        if (c::sscanf(line, "%lld %lld %lld %n", &size, &sec, &nsec, &used) != 3 || !used) {
+            fresh = 0;
+        } else {
+            result<fs::Info> info = fs::stat(line + used, 1);
+            fresh = !info.error && info.val.size == size && info.val.mtime_sec == sec && (long long)info.val.mtime_nsec == nsec;
+        }
+        if (!eol) break;
+        line = eol + 1;
+    }
+    z::free(text);
+    return fresh;
+}
+
+static void ch_record_dep(c::CXFile file, c::CXSourceLocation *stack, unsigned len, c::CXClientData data) {
+    if (!len) return; // the synthetic main file
+    StrBuf *out = (StrBuf *)data;
+    c::CXString name = c::clang_getFileName(file);
+    const char *path = c::clang_getCString(name);
+    if (path && *path) {
+        result<fs::Info> info = fs::stat(path, 1);
+        if (info.error) {
+            out->drop();
+            out->init();
+            out->push("!");
+        } else if (!out->len || out->as_str()[0] != '!') {
+            char head[96];
+            c::snprintf(head, sizeof(head), "%lld %lld %lld ", info.val.size, info.val.mtime_sec, (long long)info.val.mtime_nsec);
+            out->push(head);
+            out->push(path);
+            out->push("\n");
+        }
+    }
+    c::clang_disposeString(name);
+}
+
+static int ch_cache_load(CHeader *h, const char *base) {
+    char *deps = string::concat(base, ".deps");
+    char *ast = string::concat(base, ".ast");
+    int loaded = 0;
+    if (ch_deps_fresh(deps)) {
+        c::CXTranslationUnit tu = null;
+        if (c::clang_createTranslationUnit2(h->index, ast, &tu) == c::CXError_Success && tu) {
+            h->tu = tu;
+            loaded = 1;
+        }
+    }
+    z::free(deps);
+    z::free(ast);
+    return loaded;
+}
+
+// Written under temporary names and renamed, so parallel workers never see a
+// partial file; the .deps file goes last and marks the entry complete.
+static void ch_cache_store(CHeader *h, const char *base) {
+    StrBuf deps; deps.init();
+    c::clang_getInclusions(h->tu, &ch_record_dep, &deps);
+    if (deps.len && deps.as_str()[0] == '!') {
+        deps.drop();
+        return;
+    }
+    fs::mkdir_all(ch_cache_dir);
+    char suffix[48];
+    c::snprintf(suffix, sizeof(suffix), ".tmp%d", (int)c::getpid());
+    char *ast = string::concat(base, ".ast");
+    char *ast_tmp = string::concat(ast, suffix);
+    char *dep = string::concat(base, ".deps");
+    char *dep_tmp = string::concat(dep, suffix);
+    if (c::clang_saveTranslationUnit(h->tu, ast_tmp, c::clang_defaultSaveOptions(h->tu)) == 0 &&
+        !fs::rename(ast_tmp, ast).error &&
+        !fs::write(dep_tmp, deps.as_str()).error) {
+        fs::rename(dep_tmp, dep);
+    }
+    fs::remove(ast_tmp);
+    fs::remove(dep_tmp);
+    z::free(ast); z::free(ast_tmp); z::free(dep); z::free(dep_tmp);
+    deps.drop();
+}
+
+// ---- Derived-text cache ----
+//
+// Small results computed from headers (e.g. the typedef names the hoisted
+// includes declare) are cached as `<kind>-<hash>.txt` with the same `.deps`
+// validation as the AST cache. `key` must capture every input except the
+// header files themselves.
+
+static char *ch_text_base(const char *kind, const char *key) {
+    unsigned long long h = ch_mix(1469598103934665603ULL, kind);
+    h = ch_mix(h, key);
+    char tail[96];
+    c::snprintf(tail, sizeof(tail), "/%s-%016llx", kind, h);
+    return string::concat(ch_cache_dir, tail);
+}
+
+// The cached text, or null when absent or stale. Caller frees.
+char *cheader_text_cache_get(const char *kind, const char *key) {
+    if (!ch_cache_dir) return null;
+    char *base = ch_text_base(kind, key);
+    char *deps = string::concat(base, ".deps");
+    char *txt = string::concat(base, ".txt");
+    char *out = null;
+    if (ch_deps_fresh(deps)) {
+        size_t len = 0;
+        result<char *> r = fs::read(txt, &len);
+        if (!r.error) out = r.val;
+    }
+    z::free(base); z::free(deps); z::free(txt);
+    return out;
+}
+
+// Converts a make-style depfile (`target: dep dep \`) into `.deps` lines,
+// skipping `skip` (a temporary input). Null when any dependency is missing.
+static char *ch_deps_from_make(const char *depfile, const char *skip) {
+    size_t len = 0;
+    result<char *> r = fs::read(depfile, &len);
+    if (r.error) return null;
+    char *text = r.val;
+    char *p = string::chr(text, ':');
+    StrBuf out; out.init();
+    StrBuf path; path.init();
+    int ok = p != null;
+    if (p) p++;
+    while (ok && p && *p) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || (*p == '\\' && (p[1] == '\n' || p[1] == '\r'))) p++;
+        if (!*p) break;
+        path.drop(); path.init();
+        while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') {
+            if (*p == '\\' && p[1] == ' ') { path.push_char(' '); p += 2; continue; }
+            if (*p == '\\' && (p[1] == '\n' || p[1] == '\r')) break;
+            path.push_char(*p++);
+        }
+        if (!path.len || (skip && c::strcmp(path.as_str(), skip) == 0)) continue;
+        result<fs::Info> info = fs::stat(path.as_str(), 1);
+        if (info.error) { ok = 0; break; }
+        char head[96];
+        c::snprintf(head, sizeof(head), "%lld %lld %lld ", info.val.size, info.val.mtime_sec, (long long)info.val.mtime_nsec);
+        out.push(head);
+        out.push(path.as_str());
+        out.push("\n");
+    }
+    path.drop();
+    z::free(text);
+    if (!ok) { out.drop(); return null; }
+    return out.take();
+}
+
+// Stores `content` for (kind, key); `depfile` is the compiler's -MF output.
+void cheader_text_cache_put(const char *kind, const char *key, const char *content, const char *depfile, const char *skip) {
+    if (!ch_cache_dir) return;
+    char *deps = ch_deps_from_make(depfile, skip);
+    if (!deps) return;
+    fs::mkdir_all(ch_cache_dir);
+    char *base = ch_text_base(kind, key);
+    char suffix[48];
+    c::snprintf(suffix, sizeof(suffix), ".tmp%d", (int)c::getpid());
+    char *txt = string::concat(base, ".txt");
+    char *txt_tmp = string::concat(txt, suffix);
+    char *dep = string::concat(base, ".deps");
+    char *dep_tmp = string::concat(dep, suffix);
+    if (!fs::write(txt_tmp, content).error && !fs::rename(txt_tmp, txt).error &&
+        !fs::write(dep_tmp, deps).error) {
+        fs::rename(dep_tmp, dep);
+    }
+    fs::remove(txt_tmp);
+    fs::remove(dep_tmp);
+    z::free(base); z::free(txt); z::free(txt_tmp); z::free(dep); z::free(dep_tmp); z::free(deps);
+}
+
+// Parses `text` (a C source made of #include lines) as the header context.
+// `args` are extra clang flags (-I, -D, --target). Returns null and sets
+// *error on failure.
+CHeader *cheader_open(FArena *a, const char *text, const char **args, int nargs, char **error) {
+    *error = null;
+    CHeader *h = (CHeader *)fa_alloc(a, sizeof(CHeader));
+    h->a = a;
+    const char **argv = (const char **)fa_alloc(a, sizeof(char *) * (size_t)(nargs + 6));
+    int argc = 0;
+    const char *resource = cheader_resource_dir();
+    if (resource) {
+        argv[argc++] = "-resource-dir";
+        argv[argc++] = resource;
+    }
+    argv[argc++] = "-x";
+    argv[argc++] = "c";
+    for (int i = 0; i < nargs; i++) argv[argc++] = args[i];
+    c::struct_CXUnsavedFile unsaved;
+    unsaved.Filename = "<zc:headers>.c";
+    unsaved.Contents = text;
+    unsaved.Length = (unsigned long)c::strlen(text);
+    h->index = c::clang_createIndex(0, 0);
+    unsigned int options = c::CXTranslationUnit_DetailedPreprocessingRecord |
+                           c::CXTranslationUnit_SkipFunctionBodies;
+    char *cache = null;
+    if (ch_cache_dir) {
+        options |= c::CXTranslationUnit_ForSerialization;
+        cache = ch_cache_base(text, args, nargs, options);
+        if (ch_cache_load(h, cache)) {
+            z::free(cache);
+            return cheader_index(h);
+        }
+    }
+    int status = c::clang_parseTranslationUnit2(h->index, "<zc:headers>.c", argv, argc,
+                                                &unsaved, 1, options, &h->tu);
+    if (status != 0 || !h->tu) {
+        *error = fa_fmt(a, "libclang failed to parse the C headers (error %d)", status);
+        c::clang_disposeIndex(h->index);
+        if (cache) z::free(cache);
+        return null;
+    }
+    unsigned int n = c::clang_getNumDiagnostics(h->tu);
+    for (unsigned int i = 0; i < n && !*error; i++) {
+        c::CXDiagnostic d = c::clang_getDiagnostic(h->tu, i);
+        if ((int)c::clang_getDiagnosticSeverity(d) >= c::CXDiagnostic_Error) {
+            c::CXString msg = c::clang_formatDiagnostic(d, c::clang_defaultDiagnosticDisplayOptions());
+            *error = fa_str(a, c::clang_getCString(msg));
+            c::clang_disposeString(msg);
+        }
+        c::clang_disposeDiagnostic(d);
+    }
+    if (*error) {
+        cheader_close(h);
+        if (cache) z::free(cache);
+        return null;
+    }
+    if (cache) {
+        ch_cache_store(h, cache);
+        z::free(cache);
+    }
+    return cheader_index(h);
+}
+
+static CHeader *cheader_index(CHeader *h) {
+    FArena *a = h->a;
+    c::CXTargetInfo target = c::clang_getTranslationUnitTargetInfo(h->tu);
+    c::CXString triple = c::clang_TargetInfo_getTriple(target);
+    h->triple = fa_str(a, c::clang_getCString(triple));
+    c::clang_disposeString(triple);
+    c::clang_TargetInfo_dispose(target);
+    c::clang_visitChildren(c::clang_getTranslationUnitCursor(h->tu), &c::zc_ch_index_visit, h);
+    return h;
+}
+
+void cheader_close(CHeader *h) {
+    if (!h) return;
+    if (h->tu) c::clang_disposeTranslationUnit(h->tu);
+    if (h->index) c::clang_disposeIndex(h->index);
+    h->tu = null;
+    h->index = null;
+}
+
+static int ch_find(CHeader *h, const char *name, int space, c::CXCursor *out) {
+    if (!h || !h->cap || !name) return 0;
+    size_t slot = ch_slot(h, name, space);
+    if (!h->slots[slot].name) return 0;
+    if (out) *out = h->slots[slot].cursor;
+    return 1;
+}
+
+// Ordinary identifiers: functions, variables, typedefs, enumerators.
+int cheader_lookup(CHeader *h, const char *name, c::CXCursor *out) {
+    return ch_find(h, name, CH_DECL, out);
+}
+
+// Whether the ordinary identifier `name` is defined in the headers with no
+// external definition elsewhere (a static/inline function or a static
+// variable), so its body must be lowered into the using module.
+int cheader_needs_body(CHeader *h, const char *name) {
+    c::CXCursor cur;
+    if (!ch_find(h, name, CH_DECL, &cur)) return 0;
+    int kind = (int)c::clang_getCursorKind(cur);
+    if (kind != c::CXCursor_FunctionDecl && kind != c::CXCursor_VarDecl) return 0;
+    // Function bodies are skipped here, so judge by linkage alone; the body
+    // lowering pass checks that a definition really exists.
+    if (c::clang_getCursorLinkage(cur) == c::CXLinkage_Internal) return 1;
+    return kind == c::CXCursor_FunctionDecl && c::clang_Cursor_isFunctionInlined(cur) != 0;
+}
+
+int cheader_lookup_tag(CHeader *h, const char *name, c::CXCursor *out) {
+    return ch_find(h, name, CH_TAG, out);
+}
+
+int cheader_has_macro(CHeader *h, const char *name) {
+    return ch_find(h, name, CH_MACRO, null);
+}
+
+// Decodes a macro definition. Returns null when `name` is not a macro.
+CMacro *cheader_macro(CHeader *h, const char *name) {
+    c::CXCursor cursor;
+    if (!ch_find(h, name, CH_MACRO, &cursor)) return null;
+    CMacro *m = (CMacro *)fa_alloc(h->a, sizeof(CMacro));
+    m->name = fa_str(h->a, name);
+    m->function_like = c::clang_Cursor_isMacroFunctionLike(cursor) != 0;
+    c::CXToken *tokens = null;
+    unsigned int ntok = 0;
+    c::clang_tokenize(h->tu, c::clang_getCursorExtent(cursor), &tokens, &ntok);
+    unsigned int i = 1;  // tokens[0] is the macro name
+    StrBuf body; body.init();
+    if (m->function_like && i < ntok) {
+        i++;  // `(`
+        m->params = (char **)fa_alloc(h->a, sizeof(char *) * (size_t)(ntok + 1));
+        int after_name = 0;
+        while (i < ntok) {
+            c::CXString s = c::clang_getTokenSpelling(h->tu, tokens[i]);
+            const char *t = c::clang_getCString(s);
+            i++;
+            if (c::strcmp(t, ")") == 0) { c::clang_disposeString(s); break; }
+            if (c::strcmp(t, ",") == 0) { after_name = 0; c::clang_disposeString(s); continue; }
+            if (c::strcmp(t, "...") == 0) {
+                m->variadic = 1;
+                // GNU `args...` names the variadic parameter.
+                if (!after_name) m->params[m->nparams++] = fa_str(h->a, "__VA_ARGS__");
+            } else {
+                m->params[m->nparams++] = fa_str(h->a, t);
+                after_name = 1;
+            }
+            c::clang_disposeString(s);
+        }
+    }
+    m->toks = (char **)fa_alloc(h->a, sizeof(char *) * (size_t)(ntok + 1));
+    for (; i < ntok; i++) {
+        c::CXString s = c::clang_getTokenSpelling(h->tu, tokens[i]);
+        if (body.len) body.push_char(' ');
+        body.push(c::clang_getCString(s));
+        m->toks[m->ntoks++] = fa_str(h->a, c::clang_getCString(s));
+        c::clang_disposeString(s);
+    }
+    if (tokens) c::clang_disposeTokens(h->tu, tokens, ntok);
+    m->body = fa_str(h->a, body.as_str());
+    body.drop();
+    return m;
+}
+
+// Registers every C type spelling the parser must recognize: `c::X` for
+// typedefs and `c::struct_X`, `c::union_X`, `c::enum_X` for tags.
+void cheader_add_type_names(CHeader *h, FNameSet *types) {
+    for (size_t i = 0; h && i < h->cap; i++) {
+        CEntry *e = &h->slots[i];
+        if (!e->name) continue;
+        int kind = (int)c::clang_getCursorKind(e->cursor);
+        if (e->space == CH_DECL && kind == c::CXCursor_TypedefDecl) {
+            nameset_add(types, fa_fmt(h->a, "c::%s", e->name));
+        } else if (e->space == CH_TAG) {
+            const char *prefix = kind == c::CXCursor_StructDecl ? "struct_" :
+                                 kind == c::CXCursor_UnionDecl ? "union_" : "enum_";
+            nameset_add(types, fa_fmt(h->a, "c::%s%s", prefix, e->name));
+        }
+    }
+}
+
+// Plain (unprefixed) C typedef names, for parsing header macro bodies.
+void cheader_add_plain_type_names(CHeader *h, FNameSet *types) {
+    for (size_t i = 0; h && i < h->cap; i++) {
+        CEntry *e = &h->slots[i];
+        if (!e->name) continue;
+        if (e->space == CH_DECL && (int)c::clang_getCursorKind(e->cursor) == c::CXCursor_TypedefDecl) {
+            nameset_add(types, e->name);
+        }
+    }
+}
+
+const char *cheader_triple(CHeader *h) {
+    return h ? h->triple : null;
+}
+
+c::CXTranslationUnit cheader_tu(CHeader *h) {
+    return h ? h->tu : null;
+}

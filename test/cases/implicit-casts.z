@@ -1,0 +1,82 @@
+// @backends: llvm c native
+// @implicit_casts
+import z;
+import z::io;
+import z::string;
+import z::cstring;
+
+struct Meters { double v; };
+
+implicit Meters meters(double v) { Meters m = {v}; return m; }
+implicit double meters_value(Meters m) { return m.v; }
+
+double twice(double x) { return x * 2; }
+
+void greet(str name) {
+    io::println("hello, {}! ({} chars)", name, name.len);
+}
+
+void kind(int x) { io::println("int {}", x); }
+void kind(str s) { io::println("str {}", s); }
+
+size_t c_len(const char *s) { return cstring::strlen(s); }
+
+str pick(int x) {
+    if (x) return "yes";
+    return "no";
+}
+
+int c::main() {
+    Meters m = 1.5;
+    io::println("{}", twice(m));
+
+    // str: a view, never a copy
+    str v = "  literal  ";
+    io::println("[{}] [{}] {}", v, v.trim(), v.trim().slice(1, 4));
+    greet("bob");
+    kind("text");
+    kind(3);
+    io::println("{} {}", v.trim() == "literal", v.contains("ter"));
+
+    char buf[] = "buffer";
+    str w = buf;
+    buf[0] = 'B';
+    io::println("{} {}", w, w.ptr == buf);
+    const char *cp = "from c";
+    str fc = cp;
+    io::println("{} {}", fc, fc.len);
+
+    // String: owns its text, only ever a copy
+    string::String s = string::String::from(buf);
+    defer s.free();
+    buf[1] = 'U';
+    io::println("{} {} {}", buf, s, c_len(s));
+    greet(s);
+    str sv = s;
+    io::println("{} {}", sv.len, sv.ptr == s.data);
+
+    string::String o = string::String::new();
+    defer o.free();
+    o.push("abc");
+    o += "def";
+    o += 'g';
+    o += w.slice(0, 2);
+    o[0] = 'A';
+    io::println("{} {} {}", o, o == "AbcdefgBU", o != w);
+    char *raw = o.cstr();
+    raw[1] = 'B';
+    o.replace("BU", "!");
+    io::println("{} {}", o, o.as_str().starts_with("AB"));
+
+    string::String c = o.clone();
+    defer c.free();
+    string::String t = string::String::from(v.trim());
+    defer t.free();
+    io::println("{} {} {:?} {:?}", c == o, pick(0), pick(1), t);
+
+    char *owned = string::to_cstr(v.trim());
+    defer z::free(owned);
+    char small[4];
+    io::println("{} {}", c_len(owned), v.trim().copy_to(small, sizeof(small)));
+    return 0;
+}

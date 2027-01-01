@@ -1,0 +1,91 @@
+ns ::;
+cdep "stdio.h";
+import mylib::math as math;
+import mylib::strings as strs;
+
+int test1(int x) {
+    return x * 2;
+}
+
+float test1(float x) {
+    return x * 2.0f;
+}
+
+int c::main() {
+    int x = test1(5);
+    float y = test1(3.14f);
+    strs::print_int("test1(5) (should be 10)", x);
+    c::printf("test1(3.14f) (should be 6.28) = %f\n", y);
+    strs::println("=== math tests ===");
+
+    math::print_sum(3, 4);
+    math::print_result("10 - 3", math::sub(10, 3));
+    math::print_result("6 * 7", math::mul(6, 7));
+    math::print_result("max(5, 9)", math::max_val(5, 9));
+    math::print_result("clamp(15, 0, 10)", math::clamp(15, 0, 10));
+
+    strs::println("=== string tests ===");
+
+    strs::print_int("len(\"hello\")", strs::str_len("hello"));
+    strs::print_int("str_eq(abc,abc)", strs::str_eq("abc", "abc"));
+    strs::print_int("str_eq(abc,xyz)", strs::str_eq("abc", "xyz"));
+
+    strs::println("=== struct tests ===");
+    strs::addthing(1, 2);
+
+    strs::StringView v = strs::make_view("hello world", 11);
+    strs::print_view(&v);
+
+    strs::StringView v2 = strs::make_view("zc lang", 7);
+    strs::print_view(&v2);
+
+    strs::println("=== array tests ===");
+
+    int arr[5];
+    arr[0] = 1;
+    arr[1] = 2;
+    arr[2] = 3;
+    arr[3] = 4;
+    arr[4] = 5;
+
+    math::print_array(arr, 5);
+    c::printf(" sum = %d\n", math::sum_array(arr, 5));
+
+    strs::println("=== result tests ===");
+
+    result<int> d1 = math::safe_div(10, 3);
+    if (d1.error) {
+        c::printf("safe_div(10, 3): error: %s\n", d1.errmsg);
+    } else {
+        c::printf("safe_div(10, 3): %d\n", d1.val);
+    }
+
+    result<int> d2 = math::safe_div(5, 0);
+    if (d2.error) {
+        c::printf("safe_div(5, 0): error: %s\n", d2.errmsg);
+    } else {
+        c::printf("safe_div(5, 0): %d\n", d2.val);
+    }
+
+    result<int> s1 = math::checked_sqrt(16);
+    if (s1.error) {
+        c::printf("sqrt(16): error: %s\n", s1.errmsg);
+    } else {
+        c::printf("sqrt(16): %d\n", s1.val);
+    }
+
+    result<int> s2 = math::checked_sqrt(-4);
+    if (s2.error) {
+        c::printf("sqrt(-4): error: %s\n", s2.errmsg);
+    } else {
+        c::printf("sqrt(-4): %d\n", s2.val);
+    }
+
+    strs::println("=== global tests ===");
+    math::counters[0] += 1;
+    int bumped = math::bump_counter();
+    c::printf("bump: %d, counters: %d %d %d %d\n", bumped, math::counters[0], math::counters[1],
+              math::counters[2], math::counters[3]);
+
+    return 0;
+}

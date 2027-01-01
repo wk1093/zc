@@ -1,0 +1,20 @@
+import z::io;
+cdep "m.h";
+int c::main() {
+    int arr[7];
+    int x = 3, y = 4;
+    c::SWAP(x, y);
+    c::LOG("x=%d y=%d", x, y);
+    c::LOG("plain");
+    c::LOG2("%d %d\n", (int)c::ARRAY_SIZE(arr), c::MAX(x, y));
+    io::printf("%s %s %u %.2f %d %d %d\n", c::STR(hello), c::VERSION, c::FLAGS, c::PI, c::NEG, (int)c::CASTED, c::SQ(5));
+    io::printf("%d %d %d\n", c::INT_MAX, c::EOF, c::errno);
+    c::assert(x == 4);
+    io::printf("%d %d %lu\n", c::isdigit('5') != 0, c::SIGINT, (unsigned long)c::UINT64_MAX);
+    c::fprintf(c::stdout, "stdout ok\n");
+    c::struct_stat st;
+    io::printf("%d %d\n", c::S_ISDIR(0040000), c::CAT(INT_, MAX) == c::INT_MAX);
+    c::enum_CMode mode = c::C_ACTIVE;
+    io::printf("%d %d\n", mode + 1, c::C_LOCAL_ENUM());
+    return 0;
+}

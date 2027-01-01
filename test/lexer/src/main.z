@@ -1,0 +1,23 @@
+ns ::;
+cdep "stdio.h";
+cdep "string.h";
+
+#define STEP 1 /*
+*/ + 1
+
+int c::main() {
+    int/**/value = 7;
+    int/\
+**/spliced = 2;
+    const char *text = "/* string */ // string";
+    char slash = '/';
+    /* A multiline comment must not join
+       the tokens surrounding it. */
+    value = value/* comment */+ 1;
+    value += STEP;
+    // This comment continues on the next line. \
+    this is not a declaration;
+    if (slash != '/' || value != 10 || spliced != 2 || c::strcmp(text, "/* string */ // string")) return 1;
+    c::printf("%s\n", text);
+    return/* separate tokens */0;
+}

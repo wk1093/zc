@@ -1,0 +1,29 @@
+import z::io;
+
+struct Counter { int n; };
+void Counter::add(int by) { self->n += by; }
+void Counter::add(double by) { self->n += (int)(by * 10); }
+int Counter::get() { return self->n; }
+Counter *Counter::chain(int by) { self->add(by); return self; }
+
+struct Stack { int items[8]; int len; };
+void Stack::push(int v) { self->items[self->len++] = v; }
+int Stack::pop() { return self->items[--self->len]; }
+bool Stack::empty() { return self->len == 0; }
+
+int c::main() {
+    Counter c = { 0 };
+    c.add(5);
+    c.add(0.5);
+    Counter *p = &c;
+    p.add(1);
+    p->add(1);
+    Counter::add(&c, 2);
+    c.chain(1)->chain(1);
+    io::println("{}", c.get());
+    Stack s = { { 0 }, 0 };
+    for (int i = 1; i <= 3; i++) s.push(i * i);
+    while (!s.empty()) io::printf("%d ", s.pop());
+    io::printf("\n");
+    return 0;
+}

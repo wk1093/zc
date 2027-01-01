@@ -1,0 +1,20 @@
+import z::io;
+
+#define SQUARE(x) ((x) * (x))
+#define NAME "zc"
+#define DEBUG 1
+#Xdefine MAX(a, b) ((a) > (b) ? (a) : (b))
+#Xdefine LOG(fmt, ...) io::printf("[log] " fmt "\n", __VA_ARGS__)
+
+int c::main() {
+#if DEBUG
+    io::printf("%d %s %d\n", SQUARE(7), NAME, MAX(3, 9));
+#else
+    io::printf("unreachable\n");
+#endif
+#ifdef UNDEFINED_THING
+    io::printf("unreachable\n");
+#endif
+    LOG("%d-%s", 5, "five");
+    return 0;
+}

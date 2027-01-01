@@ -1,0 +1,1147 @@
+ns zc::clib;
+
+// C libraries declared in `[clib.NAME]` sections: fetched (git, url or a
+// local path), built as static position-independent archives with the
+// project's C toolchain, and linked into the project. A library project
+// bundles them: its .a gets their members, its .so exports them, and its
+// .sym files record their headers (`CINCLUDE`) and system libraries
+// (`CLINK`), so installing the Z library installs the C library with it.
+// `system = prefer` uses an installed copy (found with pkg-config) when there
+// is one; `system = only` never builds. See docs/build-system.md.
+
+cdep "string.h";
+cdep "stdlib.h";
+
+import z;
+import z::io;
+import z::vec;
+import z::fs;
+import z::string;
+import z::reflect;
+import z::hash;
+import zc::build as ::;
+import zc::llvmobj;
+
+using namespace z;
+using namespace zc;
+
+// Bumped when the build recipes change, so cached builds are redone.
+#define CLIB_FORMAT 1
+
+static char *fmt_str(const char *fmt, ...args) {
+    return reflect::sformat(fmt, args);
+}
+
+static void sq_push(string::String *s, const char *arg) {
+    s->push_char('\'');
+    for (const char *p = arg; *p; p++) {
+        if (*p == '\'') s->push("'\\''");
+        else s->push_char(*p);
+    }
+    s->push_char('\'');
+}
+
+static char *sq(const char *arg) {
+    string::String s = string::new();
+    sq_push(&s, arg);
+    return s.take();
+}
+
+// Runs a shell command; `args` are single-quoted into each `{}` of `fmt`.
+static int sh(const char *fmt, ...args) {
+    string::String cmd = string::new();
+    size_t ai = 0;
+    for (const char *p = fmt; *p; p++) {
+        if (p[0] == '{' && p[1] == '}' && ai < args.count) {
+            const char **v = (const char **)args.items[ai++].data;
+            sq_push(&cmd, *v);
+            p++;
+        } else {
+            cmd.push_char(*p);
+        }
+    }
+    int rc = io::run(cmd.cstr());
+    cmd.free();
+    return rc;
+}
+
+// Everything a shell command prints, trimmed (null on failure).
+static char *sh_out(const char *cmd) {
+    void *p = io::popen(cmd, "r");
+    if (!p) return null;
+    string::String out = string::new();
+    char buf[1024];
+    while (io::readline(p, buf, sizeof(buf)) > 0) out.push(buf);
+    int rc = io::pclose(p);
+    char *text = out.take();
+    if (!text) text = string::dup("");
+    if (rc != 0) { z::free(text); return null; }
+    size_t n = string::len(text);
+    while (n > 0 && (text[n - 1] == '\n' || text[n - 1] == '\r' || text[n - 1] == ' ')) text[--n] = '\0';
+    return text;
+}
+
+static char *join(const char *a, const char *b) {
+    return fmt_str("{}/{}", a, b);
+}
+
+static int has_program(const char *name) {
+    return sh("command -v {} >/dev/null 2>&1", name) == 0;
+}
+
+static char *trim_dup(const char *s, size_t n) {
+    while (n > 0 && (*s == ' ' || *s == '\t')) { s++; n--; }
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r')) n--;
+    if (n >= 2 && s[0] == '"' && s[n - 1] == '"') { s++; n -= 2; }
+    char *out = (char *)z::malloc(n + 1);
+    string::copy_n(out, s, n);
+    out[n] = '\0';
+    return out;
+}
+
+static void push_words(vec::Vec<char *> *out, const char *text) {
+    const char *p = text;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\n') p++;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\n') p++;
+        out->push(trim_dup(start, (size_t)(p - start)));
+    }
+}
+
+static void free_strings(vec::Vec<char *> *list) {
+    for (size_t i = 0; i < list->length; i++) z::free(list->data[i]);
+    list->free();
+}
+
+static char *cache_root() {
+    const char *env = io::env("ZC_CACHE");
+    if (env && *env) return string::dup(env);
+    const char *xdg = io::env("XDG_CACHE_HOME");
+    if (xdg && *xdg) return fmt_str("{}/z", xdg);
+    const char *home = io::env("HOME");
+    return fmt_str("{}/.cache/z", home ? home : "/tmp");
+}
+
+static char *hash16(const char *text) {
+    char *h = hash::sha256_hex(text, string::len(text));
+    h[16] = '\0';
+    return h;
+}
+
+static char *relative(const ProjectConfig *cfg, const char *path) {
+    size_t n = string::len(cfg->base_dir);
+    if (string::ncmp(path, cfg->base_dir, n) == 0 && path[n] == '/') return string::dup(path + n + 1);
+    char *cwd = fs::cwd();
+    defer z::free(cwd);
+    n = cwd ? string::len(cwd) : 0;
+    if (n && string::ncmp(path, cwd, n) == 0 && path[n] == '/') return string::dup(path + n + 1);
+    return string::dup(path);
+}
+
+// ---- zc.lock: [[clib]] blocks pin git sources to a commit ----
+
+// Splits lock text into blocks, each starting at a `[[kind]]` line; text
+// before the first block is the header.
+static void lock_blocks(const char *text, string::String *header, vec::Vec<char *> *blocks) {
+    string::String cur = string::new();
+    int in_block = 0;
+    const char *p = text;
+    while (*p) {
+        const char *nl = string::chr(p, '\n');
+        size_t n = nl ? (size_t)(nl - p + 1) : string::len(p);
+        if (string::ncmp(p, "[[", 2) == 0) {
+            if (in_block) {
+                char *b = cur.take();
+                blocks->push(b ? b : string::dup(""));
+                cur = string::new();
+            }
+            in_block = 1;
+        }
+        string::String *dst = in_block ? &cur : header;
+        for (size_t i = 0; i < n; i++) dst->push_char(p[i]);
+        if (!nl) { if (n && p[n - 1] != '\n') dst->push_char('\n'); break; }
+        p = nl + 1;
+    }
+    if (in_block) {
+        char *b = cur.take();
+        blocks->push(b ? b : string::dup(""));
+    } else {
+        cur.free();
+    }
+}
+
+static int block_is_clib(const char *block) {
+    return string::ncmp(block, "[[clib]]", 8) == 0;
+}
+
+static char *block_field(const char *block, const char *key) {
+    const char *p = block;
+    size_t klen = string::len(key);
+    while (*p) {
+        const char *nl = string::chr(p, '\n');
+        size_t n = nl ? (size_t)(nl - p) : string::len(p);
+        char *line = trim_dup(p, n);
+        if (string::ncmp(line, key, klen) == 0) {
+            const char *rest = line + klen;
+            while (*rest == ' ') rest++;
+            if (*rest == '=') {
+                char *value = trim_dup(rest + 1, string::len(rest + 1));
+                z::free(line);
+                return value;
+            }
+        }
+        z::free(line);
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return null;
+}
+
+// The `[[clib]]` blocks of a zc.lock, for the package lock writer to keep.
+char *lock_clib_blocks(const char *lock_text) {
+    string::String header = string::new();
+    vec::Vec<char *> blocks = vec::Vec<char *>::new();
+    lock_blocks(lock_text, &header, &blocks);
+    header.free();
+    string::String out = string::new();
+    for (size_t i = 0; i < blocks.length; i++) {
+        if (!block_is_clib(blocks.data[i])) continue;
+        out.push("\n");
+        const char *b = blocks.data[i];
+        size_t n = string::len(b);
+        while (n > 0 && (b[n - 1] == '\n')) n--;
+        for (size_t k = 0; k < n; k++) out.push_char(b[k]);
+        out.push("\n");
+    }
+    free_strings(&blocks);
+    char *text = out.take();
+    return text ? text : string::dup("");
+}
+
+struct Ctx {
+    ProjectConfig *cfg;
+    char *triple;
+    int native;
+    char *cc;
+    char *cflags;
+    char *cache;
+    char *lock_path;
+    vec::Vec<char *> locked;   // name, source pairs from zc.lock
+    vec::Vec<char *> pinned;   // name, source pairs to write
+    const char **unlock;
+    int num_unlock;
+    int update_all;
+    int jobs;
+};
+
+static void lock_load(Ctx *x) {
+    size_t len = 0;
+    result<char *> r = fs::read(x->lock_path, &len);
+    if (r.error) return;
+    string::String header = string::new();
+    vec::Vec<char *> blocks = vec::Vec<char *>::new();
+    lock_blocks(r.val, &header, &blocks);
+    header.free();
+    z::free(r.val);
+    for (size_t i = 0; i < blocks.length; i++) {
+        if (!block_is_clib(blocks.data[i])) continue;
+        char *name = block_field(blocks.data[i], "name");
+        char *source = block_field(blocks.data[i], "source");
+        if (name && source) { x->locked.push(name); x->locked.push(source); }
+        else { if (name) z::free(name); if (source) z::free(source); }
+    }
+    free_strings(&blocks);
+}
+
+static const char *lock_find(Ctx *x, const char *name) {
+    if (x->update_all) return null;
+    for (int i = 0; i < x->num_unlock; i++) {
+        if (string::cmp(x->unlock[i], name) == 0) return null;
+    }
+    for (size_t i = 0; i + 1 < x->locked.length; i += 2) {
+        if (string::cmp(x->locked.data[i], name) == 0) return x->locked.data[i + 1];
+    }
+    return null;
+}
+
+// Rewrites the [[clib]] blocks of zc.lock, keeping everything else.
+static void lock_save(Ctx *x) {
+    size_t len = 0;
+    result<char *> r = fs::read(x->lock_path, &len);
+    if (r.error && !x->pinned.length) return;
+    string::String header = string::new();
+    vec::Vec<char *> blocks = vec::Vec<char *>::new();
+    if (!r.error) lock_blocks(r.val, &header, &blocks);
+    string::String out = string::new();
+    char *head = header.take();
+    if (head && *head) out.push(head);
+    else out.push("# zc.lock: the exact dependency versions zc resolved. Commit this file;\n# `zc update` rewrites it.\n");
+    if (head) z::free(head);
+    for (size_t i = 0; i < blocks.length; i++) {
+        if (!block_is_clib(blocks.data[i])) out.push(blocks.data[i]);
+    }
+    for (size_t i = 0; i + 1 < x->pinned.length; i += 2) {
+        out.pushf("\n[[clib]]\nname = \"{}\"\nsource = \"{}\"\n", x->pinned.data[i], x->pinned.data[i + 1]);
+    }
+    char *text = out.take();
+    if (!text) text = string::dup("");
+    if (r.error || string::cmp(r.val, text) != 0) fs::write(x->lock_path, text);
+    z::free(text);
+    if (!r.error) z::free(r.val);
+    free_strings(&blocks);
+}
+
+// ---- Fetching ----
+
+static void say(Ctx *x, const char *name, const char *what) {
+    io::printf("  clib       %s: %s\n", name, what);
+    io::flush();
+}
+
+// Resolves a git source to a commit, cloning or fetching the mirror only
+// when zc.lock has no usable pin.
+static result<char *> git_commit(Ctx *x, const CLibSpec *spec, char **out_mirror) {
+    char *key = hash16(spec->git);
+    char *mirror = fmt_str("{}/git/clib-{}-{}", x->cache, spec->name, key);
+    z::free(key);
+    *out_mirror = mirror;
+    const char *locked = lock_find(x, spec->name);
+    char *want = null;
+    if (locked) {
+        char *prefix = fmt_str("git+{}#", spec->git);
+        if (string::ncmp(locked, prefix, string::len(prefix)) == 0) want = string::dup(locked + string::len(prefix));
+        z::free(prefix);
+    }
+    if (!fs::is_dir(mirror)) {
+        fs::mkdir_all(x->cache);
+        char *parent = join(x->cache, "git");
+        fs::mkdir_all(parent);
+        z::free(parent);
+        char *msg = fmt_str("cloning {}", spec->git);
+        say(x, spec->name, msg);
+        z::free(msg);
+        if (sh("git clone --quiet --bare {} {}", spec->git, mirror) != 0) {
+            if (want) z::free(want);
+            return err(fmt_str("[clib.{}]: git clone of {} failed", spec->name, spec->git));
+        }
+    }
+    int have = 0;
+    if (want) {
+        char *probe = fmt_str("{}^{{commit}}", want);
+        have = sh("git --git-dir={} cat-file -e {} 2>/dev/null", mirror, probe) == 0;
+        z::free(probe);
+    }
+    if (!have) {
+        sh("git --git-dir={} fetch --quiet --tags --force origin '+refs/heads/*:refs/heads/*' 2>/dev/null", mirror);
+    }
+    const char *rev = want ? want : (spec->rev ? spec->rev : "HEAD");
+    char *probe = fmt_str("{}^{{commit}}", rev);
+    string::String cmd = string::new();
+    // The mirror is bare: name it with --git-dir (safe.bareRepository=explicit).
+    cmd.push("git --git-dir=");
+    sq_push(&cmd, mirror);
+    cmd.push(" rev-parse --verify --quiet ");
+    sq_push(&cmd, probe);
+    char *commit = sh_out(cmd.cstr());
+    cmd.free();
+    z::free(probe);
+    if (!commit || !*commit) {
+        char *msg = fmt_str("[clib.{}]: {} has no revision `{}`", spec->name, spec->git, rev);
+        if (want) z::free(want);
+        if (commit) z::free(commit);
+        return err(msg);
+    }
+    if (want) z::free(want);
+    return ok(commit);
+}
+
+static result<int> git_checkout(const CLibSpec *spec, const char *mirror, const char *commit, const char *dest) {
+    if (sh("git clone --quiet --shared --no-checkout {} {}", mirror, dest) != 0 ||
+        sh("git -C {} checkout --quiet --detach {}", dest, commit) != 0) {
+        return err(fmt_str("[clib.{}]: cannot check out {}", spec->name, commit));
+    }
+    char *gitmodules = join(dest, ".gitmodules");
+    int has_modules = fs::is_file(gitmodules);
+    z::free(gitmodules);
+    if (has_modules) {
+        // Relative submodule URLs are relative to the real repository.
+        sh("git -C {} remote set-url origin {}", dest, spec->git);
+        if (sh("git -C {} submodule update --quiet --init --recursive", dest) != 0) {
+            return err(fmt_str("[clib.{}]: git submodule update failed", spec->name));
+        }
+    }
+    return ok(1);
+}
+
+static char *file_sha256(const char *path) {
+    size_t len = 0;
+    result<char *> r = fs::read(path, &len);
+    if (r.error) return null;
+    char *h = hash::sha256_hex(r.val, len);
+    z::free(r.val);
+    return h;
+}
+
+static result<char *> download(Ctx *x, const CLibSpec *spec) {
+    const char *base = string::rchr(spec->url, '/');
+    base = base ? base + 1 : spec->url;
+    char *dir = join(x->cache, "dl");
+    fs::mkdir_all(dir);
+    char *key = hash16(spec->url);
+    char *file = fmt_str("{}/{}-{}", dir, key, base);
+    z::free(key);
+    z::free(dir);
+    if (!fs::is_file(file)) {
+        char *msg = fmt_str("downloading {}", spec->url);
+        say(x, spec->name, msg);
+        z::free(msg);
+        char *part = fmt_str("{}.part", file);
+        int rc = has_program("curl") ? sh("curl -fsSL -o {} {}", part, spec->url)
+                                     : sh("wget -q -O {} {}", part, spec->url);
+        if (rc != 0 || fs::rename(part, file).error) {
+            fs::remove(part);
+            z::free(part);
+            z::free(file);
+            return err(fmt_str("[clib.{}]: download of {} failed", spec->name, spec->url));
+        }
+        z::free(part);
+    }
+    char *actual = file_sha256(file);
+    if (!actual) { z::free(file); return err(fmt_str("[clib.{}]: cannot read the download", spec->name)); }
+    if (!spec->sha256) {
+        char *msg = fmt_str("[clib.{}]: url sources need a checksum; add `sha256 = {}`", spec->name, actual);
+        z::free(actual); z::free(file);
+        return err(msg);
+    }
+    if (string::cmp(actual, spec->sha256) != 0) {
+        char *msg = fmt_str("[clib.{}]: checksum mismatch for {}: expected {}, got {}", spec->name, spec->url,
+                            spec->sha256, actual);
+        z::free(actual);
+        fs::remove(file);
+        z::free(file);
+        return err(msg);
+    }
+    z::free(actual);
+    return ok(file);
+}
+
+// Unpacks an archive into `dest`; a single top-level directory is stripped.
+static result<int> unpack(const CLibSpec *spec, const char *archive, const char *dest) {
+    char *tmp = fmt_str("{}.unpack", dest);
+    fs::remove_all(tmp);
+    fs::mkdir_all(tmp);
+    int rc = string::find(archive, ".zip") ? sh("unzip -q {} -d {}", archive, tmp) : sh("tar -xf {} -C {}", archive, tmp);
+    if (rc != 0) {
+        fs::remove_all(tmp);
+        z::free(tmp);
+        return err(fmt_str("[clib.{}]: cannot unpack {}", spec->name, archive));
+    }
+    result<vec::Vec<char *>> names = fs::list(tmp);
+    char *root = null;
+    if (!names.error && names.val.length == 1) {
+        char *only = join(tmp, names.val.data[0]);
+        if (fs::is_dir(only)) root = only;
+        else z::free(only);
+    }
+    if (!names.error) fs::free_list(&names.val);
+    result<int> moved = fs::rename(root ? root : tmp, dest);
+    if (root) z::free(root);
+    fs::remove_all(tmp);
+    z::free(tmp);
+    if (moved.error) return err(fmt_str("[clib.{}]: cannot move the sources into place", spec->name));
+    return ok(1);
+}
+
+// ---- Building ----
+
+static const char *build_system(const CLibSpec *spec, const char *src) {
+    if (spec->build) return spec->build;
+    const char *markers[5] = {"CMakeLists.txt", "meson.build", "configure", "configure.ac", "Makefile"};
+    const char *systems[5] = {"cmake", "meson", "autotools", "autotools", "make"};
+    for (int i = 0; i < 5; i++) {
+        char *p = join(src, markers[i]);
+        int found = fs::is_file(p);
+        z::free(p);
+        if (found) return systems[i];
+    }
+    return null;
+}
+
+static const char *triple_system(const char *triple) {
+    if (string::find(triple, "mingw") || string::find(triple, "windows")) return "windows";
+    if (string::find(triple, "darwin") || string::find(triple, "apple")) return "darwin";
+    if (string::find(triple, "freebsd")) return "freebsd";
+    return "linux";
+}
+
+static char *triple_arch(const char *triple) {
+    const char *dash = string::chr(triple, '-');
+    return trim_dup(triple, dash ? (size_t)(dash - triple) : string::len(triple));
+}
+
+// `CC=... CFLAGS=...` for the command line of a build tool.
+static void push_toolchain_env(Ctx *x, string::String *cmd) {
+    cmd->push("CC=");
+    sq_push(cmd, x->cc);
+    cmd->push(" CFLAGS=");
+    sq_push(cmd, x->cflags);
+    cmd->push(" ");
+}
+
+static int run_logged(const char *cmd, const char *log) {
+    string::String full = string::new();
+    full.push("( ");
+    full.push(cmd);
+    full.push(" ) >> ");
+    sq_push(&full, log);
+    full.push(" 2>&1");
+    int rc = io::run(full.cstr());
+    full.free();
+    return rc;
+}
+
+static result<int> build_cmake(Ctx *x, const CLibSpec *spec, const char *src, const char *bdir, const char *prefix,
+                               const char *log) {
+    string::String cmd = string::new();
+    push_toolchain_env(x, &cmd);
+    cmd.push("cmake -S ");
+    sq_push(&cmd, src);
+    cmd.push(" -B ");
+    sq_push(&cmd, bdir);
+    if (has_program("ninja")) cmd.push(" -G Ninja");
+    cmd.push(" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON");
+    cmd.push(" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_PREFIX=");
+    sq_push(&cmd, prefix);
+    if (!x->native) {
+        char *arch = triple_arch(x->triple);
+        const char *sys = triple_system(x->triple);
+        const char *name = string::cmp(sys, "windows") == 0 ? "Windows"
+                         : string::cmp(sys, "darwin") == 0 ? "Darwin"
+                         : string::cmp(sys, "freebsd") == 0 ? "FreeBSD" : "Linux";
+        cmd.pushf(" -DCMAKE_SYSTEM_NAME={} -DCMAKE_SYSTEM_PROCESSOR={}", name, arch);
+        z::free(arch);
+    }
+    for (size_t i = 0; i < spec->options.length; i++) {
+        cmd.push(" ");
+        sq_push(&cmd, spec->options.data[i]);
+    }
+    int rc = run_logged(cmd.cstr(), log);
+    cmd.free();
+    if (rc != 0) return err("cmake configure failed");
+    char *quoted_b = sq(bdir);
+    char *build = fmt_str("cmake --build {} --parallel {}", quoted_b, x->jobs);
+    rc = run_logged(build, log);
+    z::free(build);
+    if (rc != 0) { z::free(quoted_b); return err("cmake build failed"); }
+    char *install = fmt_str("cmake --install {}", quoted_b);
+    z::free(quoted_b);
+    rc = run_logged(install, log);
+    z::free(install);
+    if (rc != 0) return err("cmake install failed");
+    return ok(1);
+}
+
+static result<int> build_meson(Ctx *x, const CLibSpec *spec, const char *src, const char *bdir, const char *prefix,
+                               const char *log) {
+    char *cross = null;
+    if (!x->native) {
+        cross = fmt_str("{}.cross", bdir);
+        char *arch = triple_arch(x->triple);
+        vec::Vec<char *> words = vec::Vec<char *>::new();
+        push_words(&words, x->cc);
+        string::String text = string::new();
+        text.push("[binaries]\nc = [");
+        for (size_t i = 0; i < words.length; i++) text.pushf("{}'{}'", i ? ", " : "", words.data[i]);
+        if (string::find(x->cflags, "--target=")) {
+            text.pushf(", '--target={}'", x->triple);
+        }
+        text.pushf("]\nar = '{}-ar'\nstrip = '{}-strip'\n", x->triple, x->triple);
+        text.pushf("[host_machine]\nsystem = '{}'\ncpu_family = '{}'\ncpu = '{}'\nendian = 'little'\n",
+                   triple_system(x->triple), arch, arch);
+        fs::write(cross, text.cstr());
+        text.free();
+        free_strings(&words);
+        z::free(arch);
+    }
+    string::String cmd = string::new();
+    if (x->native) push_toolchain_env(x, &cmd);
+    cmd.push("meson setup --reconfigure ");
+    sq_push(&cmd, bdir);
+    cmd.push(" ");
+    sq_push(&cmd, src);
+    cmd.push(" --buildtype=release --default-library=static -Db_staticpic=true --libdir=lib --prefix=");
+    sq_push(&cmd, prefix);
+    if (cross) {
+        cmd.push(" --cross-file=");
+        sq_push(&cmd, cross);
+        z::free(cross);
+    }
+    for (size_t i = 0; i < spec->options.length; i++) {
+        cmd.push(" ");
+        sq_push(&cmd, spec->options.data[i]);
+    }
+    int rc = run_logged(cmd.cstr(), log);
+    cmd.free();
+    if (rc != 0) return err("meson setup failed");
+    char *q = sq(bdir);
+    char *build = fmt_str("meson compile -C {} -j {} && meson install -C {}", q, x->jobs, q);
+    z::free(q);
+    rc = run_logged(build, log);
+    z::free(build);
+    if (rc != 0) return err("meson build failed");
+    return ok(1);
+}
+
+static result<int> build_autotools(Ctx *x, const CLibSpec *spec, const char *src, const char *bdir,
+                                   const char *prefix, const char *log) {
+    char *configure = join(src, "configure");
+    if (!fs::is_file(configure)) {
+        char *q = sq(src);
+        char *gen = fmt_str("cd {} && autoreconf -fi", q);
+        z::free(q);
+        int rc = run_logged(gen, log);
+        z::free(gen);
+        if (rc != 0) { z::free(configure); return err("autoreconf failed"); }
+    }
+    string::String cmd = string::new();
+    cmd.push("cd ");
+    sq_push(&cmd, bdir);
+    cmd.push(" && ");
+    sq_push(&cmd, configure);
+    z::free(configure);
+    cmd.push(" --disable-shared --enable-static --with-pic --prefix=");
+    sq_push(&cmd, prefix);
+    cmd.push(" --libdir=");
+    char *libdir = join(prefix, "lib");
+    sq_push(&cmd, libdir);
+    z::free(libdir);
+    if (!x->native) cmd.pushf(" --host={}", x->triple);
+    cmd.push(" CC=");
+    sq_push(&cmd, x->cc);
+    cmd.push(" CFLAGS=");
+    sq_push(&cmd, x->cflags);
+    for (size_t i = 0; i < spec->options.length; i++) {
+        cmd.push(" ");
+        sq_push(&cmd, spec->options.data[i]);
+    }
+    cmd.pushf(" && make -j{} && make install", x->jobs);
+    int rc = run_logged(cmd.cstr(), log);
+    cmd.free();
+    if (rc != 0) return err("autotools build failed");
+    return ok(1);
+}
+
+static result<int> build_make(Ctx *x, const CLibSpec *spec, const char *src, const char *prefix, const char *log) {
+    string::String vars = string::new();
+    vars.push(" CC=");
+    sq_push(&vars, x->cc);
+    vars.push(" CFLAGS=");
+    sq_push(&vars, x->cflags);
+    if (!x->native) vars.pushf(" AR={}-ar RANLIB={}-ranlib", x->triple, x->triple);
+    vars.push(" PREFIX=");
+    sq_push(&vars, prefix);
+    vars.push(" prefix=");
+    sq_push(&vars, prefix);
+    for (size_t i = 0; i < spec->options.length; i++) {
+        vars.push(" ");
+        sq_push(&vars, spec->options.data[i]);
+    }
+    char *q = sq(src);
+    char *cmd = fmt_str("make -C {} -j{}{} && make -C {} install{}", q, x->jobs, vars.cstr(), q, vars.cstr());
+    z::free(q);
+    vars.free();
+    int rc = run_logged(cmd, log);
+    z::free(cmd);
+    if (rc != 0) return err("make failed");
+    return ok(1);
+}
+
+static char *absolute(const char *path);
+
+static result<int> build_commands(Ctx *x, const CLibSpec *spec, const char *src, const char *bdir,
+                                  const char *prefix, const char *log) {
+    char *proj_dir = x->cfg->base_dir ? absolute(x->cfg->base_dir) : string::dup("");
+    char *proj_src = x->cfg->num_src_dirs > 0 ? absolute(x->cfg->src_dirs[0]) : string::dup("");
+    char *proj_build = x->cfg->out_dir ? absolute(x->cfg->out_dir) : string::dup("");
+    for (size_t i = 0; i < spec->commands.length; i++) {
+        string::String cmd = string::new();
+        cmd.push("cd ");
+        sq_push(&cmd, src);
+        cmd.push(" && ZC_SRC=");
+        sq_push(&cmd, src);
+        cmd.push(" ZC_BUILD=");
+        sq_push(&cmd, bdir);
+        cmd.push(" ZC_PREFIX=");
+        sq_push(&cmd, prefix);
+        cmd.push(" ZC_PROJDIR=");
+        sq_push(&cmd, proj_dir);
+        cmd.push(" ZC_PROJSRC=");
+        sq_push(&cmd, proj_src);
+        cmd.push(" ZC_PROJBUILD=");
+        sq_push(&cmd, proj_build);
+        cmd.push(" ZC_TRIPLE=");
+        sq_push(&cmd, x->triple);
+        cmd.pushf(" ZC_JOBS={} ", x->jobs);
+        push_toolchain_env(x, &cmd);
+        cmd.push("sh -c ");
+        sq_push(&cmd, spec->commands.data[i]);
+        int rc = run_logged(cmd.cstr(), log);
+        cmd.free();
+        if (rc != 0) {
+            z::free(proj_dir);
+            z::free(proj_src);
+            z::free(proj_build);
+            return err(fmt_str("command failed: {}", spec->commands.data[i]));
+        }
+    }
+    z::free(proj_dir);
+    z::free(proj_src);
+    z::free(proj_build);
+    return ok(1);
+}
+
+static void show_log_tail(const char *log) {
+    char *q = sq(log);
+    char *cmd = fmt_str("tail -n 25 {} >&2", q);
+    z::free(q);
+    io::run(cmd);
+    z::free(cmd);
+}
+
+// Static archives in the install prefix: the `libs` names, or all of them.
+static result<int> collect_archives(Ctx *x, const CLibSpec *spec, const char *prefix, vec::Vec<char *> *out) {
+    const char *subdirs[2] = {"lib", "lib64"};
+    if (spec->libs.length) {
+        for (size_t i = 0; i < spec->libs.length; i++) {
+            const char *name = spec->libs.data[i];
+            char *found = null;
+            for (int d = 0; d < 2 && !found; d++) {
+                char *candidates[3] = {fmt_str("{}/{}/lib{}.a", prefix, subdirs[d], name),
+                                       fmt_str("{}/{}/{}.a", prefix, subdirs[d], name),
+                                       fmt_str("{}/{}/{}", prefix, subdirs[d], name)};
+                for (int c = 0; c < 3; c++) {
+                    if (!found && fs::is_file(candidates[c])) found = candidates[c];
+                    else z::free(candidates[c]);
+                }
+            }
+            if (!found) return err(fmt_str("[clib.{}]: no static library `{}` in {}/lib", spec->name, name, prefix));
+            out->push(found);
+        }
+        return ok(1);
+    }
+    for (int d = 0; d < 2; d++) {
+        char *dir = join(prefix, subdirs[d]);
+        result<vec::Vec<char *>> names = fs::list(dir);
+        if (!names.error) {
+            // Sorted, so the link order is stable.
+            for (size_t i = 0; i < names.val.length; i++) {
+                for (size_t j = i + 1; j < names.val.length; j++) {
+                    if (string::cmp(names.val.data[j], names.val.data[i]) < 0) {
+                        char *t = names.val.data[i]; names.val.data[i] = names.val.data[j]; names.val.data[j] = t;
+                    }
+                }
+            }
+            for (size_t i = 0; i < names.val.length; i++) {
+                const char *n = names.val.data[i];
+                size_t len = string::len(n);
+                if (len > 2 && string::cmp(n + len - 2, ".a") == 0) out->push(join(dir, n));
+            }
+            fs::free_list(&names.val);
+        }
+        z::free(dir);
+    }
+    if (!out->length) {
+        return err(fmt_str("[clib.{}]: the build installed no static library into {}/lib; name them with `libs =`",
+                           spec->name, prefix));
+    }
+    return ok(1);
+}
+
+static char *absolute(const char *path) {
+    result<char *> c = fs::canonical(path);
+    return c.error ? string::dup(path) : c.val;
+}
+
+static void use_include(Ctx *x, const char *path) {
+    char *dir = absolute(path);
+    defer z::free(dir);
+    project_add_include_dir(x->cfg, dir);
+    for (size_t i = 0; i < x->cfg->c_includes.length; i++) {
+        if (string::cmp(x->cfg->c_includes.data[i], dir) == 0) return;
+    }
+    x->cfg->c_includes.push(string::dup(dir));
+}
+
+static void use_link(Ctx *x, const char *flag) {
+    project_add_c_lib(x->cfg, flag);
+    for (size_t i = 0; i < x->cfg->c_links.length; i++) {
+        if (string::cmp(x->cfg->c_links.data[i], flag) == 0) return;
+    }
+    x->cfg->c_links.push(string::dup(flag));
+}
+
+// Uses an installed copy through pkg-config. Returns 0 when there is none.
+static int use_system(Ctx *x, const CLibSpec *spec) {
+    char *pc = x->native ? string::dup("pkg-config") : fmt_str("{}-pkg-config", x->triple);
+    if (!has_program(pc)) { z::free(pc); return 0; }
+    const char *module = spec->pkgconfig ? spec->pkgconfig : spec->name;
+    if (sh("{} --exists {}", pc, module) != 0) { z::free(pc); return 0; }
+    string::String cmd = string::new();
+    sq_push(&cmd, pc);
+    cmd.push(" --modversion ");
+    sq_push(&cmd, module);
+    char *version = sh_out(cmd.cstr());
+    cmd.free();
+    cmd = string::new();
+    sq_push(&cmd, pc);
+    cmd.push(" --cflags-only-I ");
+    sq_push(&cmd, module);
+    char *cflags = sh_out(cmd.cstr());
+    cmd.free();
+    cmd = string::new();
+    sq_push(&cmd, pc);
+    cmd.push(" --libs ");
+    if (link_mode_static(x->cfg->link_mode)) cmd.push("--static ");
+    sq_push(&cmd, module);
+    char *libs = sh_out(cmd.cstr());
+    cmd.free();
+    z::free(pc);
+    vec::Vec<char *> words = vec::Vec<char *>::new();
+    if (cflags) push_words(&words, cflags);
+    for (size_t i = 0; i < words.length; i++) {
+        if (string::ncmp(words.data[i], "-I", 2) == 0 && words.data[i][2]) use_include(x, words.data[i] + 2);
+    }
+    free_strings(&words);
+    words = vec::Vec<char *>::new();
+    if (libs) push_words(&words, libs);
+    for (size_t i = 0; i < words.length; i++) use_link(x, words.data[i]);
+    free_strings(&words);
+    char *msg = fmt_str("system {} {}", module, version ? version : "");
+    say(x, spec->name, msg);
+    z::free(msg);
+    if (version) z::free(version);
+    if (cflags) z::free(cflags);
+    if (libs) z::free(libs);
+    return 1;
+}
+
+// Removes builds of `name` made with other settings or sources.
+static void prune_builds(const char *root, const char *name, const char *keep) {
+    result<vec::Vec<char *>> names = fs::list(root);
+    if (names.error) return;
+    size_t n = string::len(name);
+    for (size_t i = 0; i < names.val.length; i++) {
+        const char *entry = names.val.data[i];
+        if (string::ncmp(entry, name, n) != 0 || entry[n] != '-' || string::len(entry + n + 1) != 16) continue;
+        if (string::cmp(entry, keep) == 0) continue;
+        char *path = join(root, entry);
+        fs::remove_all(path);
+        z::free(path);
+    }
+    fs::free_list(&names.val);
+}
+
+static int source_changed(const char *src, const char *stamp) {
+    char *qs = sq(src);
+    char *qd = sq(stamp);
+    char *cmd = fmt_str("find {} -name .git -prune -o -type f -newer {} -print 2>/dev/null | head -n 1", qs, qd);
+    z::free(qs);
+    z::free(qd);
+    char *out = sh_out(cmd);
+    z::free(cmd);
+    int changed = !out || out[0] != 0;
+    if (out) z::free(out);
+    return changed;
+}
+
+static result<int> prepare_one(Ctx *x, const CLibSpec *spec) {
+    const char *system = spec->system ? spec->system : "never";
+    if (string::cmp(system, "never") != 0) {
+        if (use_system(x, spec)) return ok(1);
+        if (string::cmp(system, "only") == 0) {
+            return err(fmt_str("[clib.{}]: not installed (pkg-config cannot find `{}`)", spec->name,
+                               spec->pkgconfig ? spec->pkgconfig : spec->name));
+        }
+    }
+
+    // What the build depends on, so a change rebuilds it in a fresh directory.
+    char *mirror = null;
+    char *commit = null;
+    string::String id = string::new();
+    id.pushf("format={}\nname={}\n", CLIB_FORMAT, spec->name);
+    if (spec->git) {
+        result<char *> cr = git_commit(x, spec, &mirror);
+        if (cr.error) { if (mirror) z::free(mirror); id.free(); return err(cr.errmsg); }
+        commit = cr.val;
+        id.pushf("git={}#{}\n", spec->git, commit);
+        x->pinned.push(string::dup(spec->name));
+        x->pinned.push(fmt_str("git+{}#{}", spec->git, commit));
+    } else if (spec->url) {
+        id.pushf("url={}\nsha256={}\n", spec->url, spec->sha256 ? spec->sha256 : "");
+    } else {
+        id.pushf("path={}\n", spec->path);
+    }
+    id.pushf("build={}\nsubdir={}\ninclude={}\ncc={}\ncflags={}\ntriple={}\n", spec->build ? spec->build : "",
+             spec->subdir ? spec->subdir : "", spec->include ? spec->include : "", x->cc, x->cflags, x->triple);
+    for (size_t i = 0; i < spec->options.length; i++) id.pushf("option={}\n", spec->options.data[i]);
+    for (size_t i = 0; i < spec->commands.length; i++) id.pushf("command={}\n", spec->commands.data[i]);
+    char *key = hash16(id.cstr());
+    id.free();
+
+    // Absolute, because recipes run from inside the source tree.
+    char *root = null;
+    if (x->cfg->out_dir[0] == '/') root = join(x->cfg->out_dir, "clib");
+    else {
+        char *cwd = fs::cwd();
+        const char *rel = x->cfg->out_dir;
+        while (rel[0] == '.' && rel[1] == '/') rel += 2;
+        char *out = join(cwd ? cwd : ".", rel);
+        root = join(out, "clib");
+        z::free(out);
+        z::free(cwd);
+    }
+    char *dir_name = spec->path ? string::dup(spec->name) : fmt_str("{}-{}", spec->name, key);
+    char *dir = join(root, dir_name);
+    char *src_dir = spec->path ? string::dup(spec->path) : join(dir, "src");
+    char *bdir = join(dir, "build");
+    char *prefix = join(dir, "prefix");
+    char *done = join(dir, ".done");
+    char *log = join(dir, "build.log");
+
+    char *old_key = null;
+    size_t old_len = 0;
+    result<char *> stamp = fs::read(done, &old_len);
+    if (!stamp.error) old_key = stamp.val;
+    int fresh = old_key && string::cmp(old_key, key) == 0;
+    if (old_key) z::free(old_key);
+    // A local source is rebuilt when a file in it changed since the last
+    // build, but not by `zc install`, which may run as another user.
+    int rebuild = !fresh || (spec->path && !build_install_mode() && source_changed(src_dir, done));
+
+    result<int> status = ok(1);
+    if (rebuild) {
+        if (!spec->path) fs::remove_all(dir);
+        else if (!fresh) { fs::remove_all(bdir); fs::remove_all(prefix); }
+        fs::remove(done);
+        fs::mkdir_all(bdir);
+        fs::mkdir_all(prefix);
+        fs::write(log, "");
+        if (spec->git) {
+            status = git_checkout(spec, mirror, commit, src_dir);
+        } else if (spec->url) {
+            result<char *> dl = download(x, spec);
+            if (dl.error) status = err(dl.errmsg);
+            else {
+                status = unpack(spec, dl.val, src_dir);
+                z::free(dl.val);
+            }
+        }
+        char *build_src = spec->subdir ? join(src_dir, spec->subdir) : string::dup(src_dir);
+        const char *kind = status.error ? null : build_system(spec, build_src);
+        if (!status.error && !kind) {
+            status = err(fmt_str("[clib.{}]: cannot tell how to build {}; set `build =`", spec->name, build_src));
+        }
+        if (!status.error) {
+            char *rel = relative(x->cfg, prefix);
+            char *msg = fmt_str("building ({}) -> {}", kind, rel);
+            say(x, spec->name, msg);
+            z::free(msg);
+            z::free(rel);
+            result<int> br = ok(1);
+            if (string::cmp(kind, "cmake") == 0) br = build_cmake(x, spec, build_src, bdir, prefix, log);
+            else if (string::cmp(kind, "meson") == 0) br = build_meson(x, spec, build_src, bdir, prefix, log);
+            else if (string::cmp(kind, "autotools") == 0) br = build_autotools(x, spec, build_src, bdir, prefix, log);
+            else if (string::cmp(kind, "make") == 0) br = build_make(x, spec, build_src, prefix, log);
+            else br = build_commands(x, spec, build_src, bdir, prefix, log);
+            if (br.error) {
+                show_log_tail(log);
+                char *rel_log = relative(x->cfg, log);
+                status = err(fmt_str("[clib.{}]: {} (full log: {})", spec->name, br.errmsg, rel_log));
+                z::free(rel_log);
+            }
+        }
+        z::free(build_src);
+    }
+
+    if (!status.error) {
+        vec::Vec<char *> archives = vec::Vec<char *>::new();
+        status = collect_archives(x, spec, prefix, &archives);
+        if (!status.error) {
+            for (size_t i = 0; i < archives.length; i++) {
+                x->cfg->clib_archives.push(absolute(archives.data[i]));
+            }
+            char *inc = join(prefix, spec->include ? spec->include : "include");
+            if (fs::is_dir(inc)) use_include(x, inc);
+            z::free(inc);
+            for (size_t i = 0; i < spec->link.length; i++) use_link(x, spec->link.data[i]);
+            if (rebuild) fs::write(done, key);
+            if (!spec->path) prune_builds(root, spec->name, dir_name);
+        }
+        free_strings(&archives);
+    }
+
+    if (mirror) z::free(mirror);
+    if (commit) z::free(commit);
+    z::free(key); z::free(root); z::free(dir_name); z::free(dir); z::free(src_dir);
+    z::free(bdir); z::free(prefix); z::free(done); z::free(log);
+    return status;
+}
+
+static int cpu_count() {
+    char *n = sh_out("getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null");
+    int jobs = n ? (int)c::atoi(n) : 0;
+    if (n) z::free(n);
+    return jobs > 0 ? jobs : 4;
+}
+
+// Makes every [clib.NAME] of `cfg` available: archives in cfg->clib_archives,
+// headers in its include dirs and system libraries in its libs. Pins git
+// sources in zc.lock; `names` (or `update_all`) re-resolve their pins.
+static result<int> prepare_tracked(ProjectConfig *cfg, const char **names, int count, int update_all,
+                                   const char *track, vec::Vec<char *> *track_dirs) {
+    if (!cfg->clibs.length) return ok(0);
+    Ctx x;
+    c::memset(&x, 0, sizeof(Ctx));
+    x.cfg = cfg;
+    char *target_flag = null;
+    x.cc = project_cc(cfg, &target_flag);
+    if (!x.cc) {
+        if (target_flag) z::free(target_flag);
+        return err(fmt_str("no C toolchain for target '{}' to build [clib] libraries", cfg->triple));
+    }
+    x.triple = cfg->triple ? string::dup(cfg->triple) : llvmobj::host_triple();
+    x.native = project_target_native(cfg);
+    x.cflags = target_flag ? fmt_str("-O2 -fPIC {}", target_flag) : string::dup("-O2 -fPIC");
+    if (target_flag) z::free(target_flag);
+    x.cache = cache_root();
+    x.lock_path = join(cfg->base_dir, "zc.lock");
+    x.locked = vec::Vec<char *>::new();
+    x.pinned = vec::Vec<char *>::new();
+    x.unlock = names;
+    x.num_unlock = count;
+    x.update_all = update_all;
+    x.jobs = cpu_count();
+    lock_load(&x);
+
+    result<int> r = ok((int)cfg->clibs.length);
+    for (size_t i = 0; i < cfg->clibs.length && !r.error; i++) {
+        size_t before = cfg->c_includes.length;
+        result<int> one = prepare_one(&x, &cfg->clibs.data[i]);
+        if (one.error) r = err(one.errmsg);
+        if (track && string::cmp(track, cfg->clibs.data[i].name) == 0) {
+            for (size_t k = before; k < cfg->c_includes.length; k++) track_dirs->push(string::dup(cfg->c_includes.data[k]));
+        }
+    }
+    // Pins of libraries that were not resolved this time (e.g. a system copy
+    // was used) stay, so switching back does not move the source.
+    for (size_t i = 0; i + 1 < x.locked.length; i += 2) {
+        int pinned = 0, declared = 0;
+        for (size_t k = 0; k + 1 < x.pinned.length; k += 2) {
+            if (string::cmp(x.pinned.data[k], x.locked.data[i]) == 0) pinned = 1;
+        }
+        for (size_t k = 0; k < cfg->clibs.length; k++) {
+            if (string::cmp(cfg->clibs.data[k].name, x.locked.data[i]) == 0 && cfg->clibs.data[k].git) declared = 1;
+        }
+        if (!pinned && declared) {
+            x.pinned.push(string::dup(x.locked.data[i]));
+            x.pinned.push(string::dup(x.locked.data[i + 1]));
+        }
+    }
+    if (!r.error) lock_save(&x);
+
+    z::free(x.cc); z::free(x.triple); z::free(x.cflags); z::free(x.cache); z::free(x.lock_path);
+    free_strings(&x.locked);
+    free_strings(&x.pinned);
+    return r;
+}
+
+result<int> prepare(ProjectConfig *cfg, const char **names, int count, int update_all) {
+    return prepare_tracked(cfg, names, count, update_all, null, null);
+}
+
+// ---- zc add-c ----
+
+// Appends a `[clib.NAME]` section with `lines` to the project file. Returns
+// the previous file text so a failed `add-c` can restore it.
+result<char *> add_section(ProjectConfig *cfg, const char *name, const vec::Vec<char *> *lines) {
+    size_t len = 0;
+    result<char *> r = fs::read(cfg->config_path, &len);
+    if (r.error) return err(fmt_str("cannot read {}", cfg->config_path));
+    for (size_t i = 0; i < cfg->clibs.length; i++) {
+        if (string::cmp(cfg->clibs.data[i].name, name) == 0) {
+            z::free(r.val);
+            return err(fmt_str("[clib.{}] is already declared in {}", name, cfg->config_path));
+        }
+    }
+    string::String out = string::new();
+    out.push(r.val);
+    if (len && r.val[len - 1] != '\n') out.push("\n");
+    if (len) out.push("\n");
+    out.pushf("[clib.{}]\n", name);
+    for (size_t i = 0; i < lines->length; i++) out.pushf("{}\n", lines->data[i]);
+    result<size_t> wr = fs::write(cfg->config_path, out.cstr());
+    out.free();
+    if (wr.error) { z::free(r.val); return err(fmt_str("cannot write {}", cfg->config_path)); }
+    return ok(r.val);
+}
+
+// Top-level headers of `dir`, else those one directory down (as `sub/x.h`).
+static void find_headers(const char *dir, vec::Vec<char *> *out) {
+    char *q = sq(dir);
+    char *cmd = fmt_str("cd {} 2>/dev/null && (ls *.h 2>/dev/null || ls */*.h 2>/dev/null) | sort", q);
+    z::free(q);
+    char *list = sh_out(cmd);
+    z::free(cmd);
+    if (!list) return;
+    for (char *p = list; *p;) {
+        char *nl = string::chr(p, '\n');
+        if (nl) *nl = 0;
+        if (*p) {
+            int seen = 0;
+            for (size_t i = 0; i < out->length; i++) if (string::cmp(out->data[i], p) == 0) seen = 1;
+            if (!seen) out->push(string::dup(p));
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    z::free(list);
+}
+
+// Builds (or finds) the newly declared [clib.NAME] and writes
+// <src>/NAME.zgen binding its headers (`headers`, else every header it
+// installed) as module <project>::NAME. Returns the .zgen path.
+result<char *> add_bindings(ProjectConfig *cfg, const char *name, const char **headers, size_t num_headers) {
+    vec::Vec<char *> dirs = vec::Vec<char *>::new();
+    result<int> r = prepare_tracked(cfg, null, 0, 0, name, &dirs);
+    if (r.error) { free_strings(&dirs); return err(r.errmsg); }
+    vec::Vec<char *> found = vec::Vec<char *>::new();
+    for (size_t i = 0; i < num_headers; i++) found.push(string::dup(headers[i]));
+    for (size_t i = 0; !num_headers && i < dirs.length; i++) find_headers(dirs.data[i], &found);
+    free_strings(&dirs);
+    if (!found.length) {
+        free_strings(&found);
+        return err(fmt_str("[clib.{}]: no headers found to bind; name them with --header=", name));
+    }
+    if (!cfg->num_src_dirs) { free_strings(&found); return err(string::dup("the project has no source directory")); }
+    char *file = fmt_str("{}.zgen", name);
+    char *zgen = join(cfg->src_dirs[0], file);
+    z::free(file);
+    if (fs::exists(zgen)) {
+        free_strings(&found);
+        return err(fmt_str("{} already exists", zgen));
+    }
+    string::String text = string::new();
+    text.pushf("[bindgen]\nmodule = {}::{}\nheaders = ", cfg->name, name);
+    for (size_t i = 0; i < found.length; i++) {
+        if (i) text.push(", ");
+        text.push(found.data[i]);
+    }
+    text.push("\n");
+    free_strings(&found);
+    result<size_t> wr = fs::write(zgen, text.cstr());
+    text.free();
+    if (wr.error) { char *msg = fmt_str("cannot write {}", zgen); z::free(zgen); return err(msg); }
+    return ok(zgen);
+}

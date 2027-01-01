@@ -1,0 +1,8 @@
+[project]
+name = semanticabi
+target = stlib
+output = semanticabi
+
+[build]
+src = src
+out = build

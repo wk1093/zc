@@ -1,0 +1,278 @@
+ns z::io;
+import z;
+import z::string;
+import z::reflect;
+import cstdio;
+export cdep "stdio.h";
+export cdep "stdlib.h";
+
+// Printing. `print`/`println` format with typed placeholders (`{}`, `{:?}`,
+// `{:>8}`, ... see docs/variadics.md); `printf` and friends take C format
+// strings for code that prefers them.
+
+static void write_to(cstdio::FILE *f, const char *fmt, reflect::Args args, int newline) {
+    char small[512];
+    size_t n = reflect::format(small, sizeof(small), fmt, args);
+    if (n < sizeof(small)) {
+        cstdio::fwrite(small, 1, n, f);
+    } else {
+        char *big = reflect::sformat(fmt, args);
+        if (big) {
+            cstdio::fwrite(big, 1, n, f);
+            z::free(big);
+        }
+    }
+    if (newline) cstdio::fputc('\n', f);
+}
+
+/// @brief Write formatted text to standard output without a trailing newline.
+/// @param fmt Format string with typed placeholders such as `{}`.
+/// @param args Values for the placeholders.
+void print(const char *fmt, ...args) {
+    write_to(c::stdout, fmt, args, 0);
+}
+
+/// @brief Write formatted text and a newline to standard output.
+/// @param fmt Format string with typed placeholders such as `{}`.
+/// @param args Values for the placeholders.
+void println(const char *fmt, ...args) {
+    write_to(c::stdout, fmt, args, 1);
+}
+
+void eprint(const char *fmt, ...args) {
+    write_to(c::stderr, fmt, args, 0);
+}
+
+/// @brief Write formatted text and a newline to standard error.
+void eprintln(const char *fmt, ...args) {
+    write_to(c::stderr, fmt, args, 1);
+}
+
+// To an open file (`c::stderr`, `io::open_write(...)`); a null file is ignored.
+void print(cstdio::FILE *f, const char *fmt, ...args) {
+    if (f) write_to(f, fmt, args, 0);
+}
+
+void println(cstdio::FILE *f, const char *fmt, ...args) {
+    if (f) write_to(f, fmt, args, 1);
+}
+
+// Single values, printed as-is (`io::println(42)`, `io::println(c::stderr, x)`).
+#define _def_print_func(tstr, fmt) \
+    void print(tstr val) { cstdio::printf("%" fmt, val); } \
+    void println(tstr val) { cstdio::printf("%" fmt "\n", val); } \
+    void print(cstdio::FILE* f, tstr val) { cstdio::fprintf(f, "%" fmt, val); } \
+    void println(cstdio::FILE* f, tstr val) { cstdio::fprintf(f, "%" fmt "\n", val); }
+
+_def_print_func(int, "d")
+_def_print_func(unsigned int, "u")
+_def_print_func(long, "ld")
+_def_print_func(unsigned long, "lu")
+_def_print_func(float, "f")
+_def_print_func(double, "lf")
+_def_print_func(char, "c")
+_def_print_func(const char*, "s")
+_def_print_func(void*, "p")
+
+/// @brief Write to standard output using C `printf` format specifiers, not `{}` placeholders.
+void printf(const char* fmt, ...) {
+    c::va_list args;
+    c::va_start(args, fmt);
+    cstdio::vprintf(fmt, args);
+    c::va_end(args);
+}
+
+void readline(char *buffer, size_t size) {
+    int n = size;
+    cstdio::fgets(buffer, n, c::stdin);
+}
+
+size_t read(char *buffer, size_t size) {
+    return cstdio::fread(buffer, 1, size, c::stdin);
+}
+
+size_t readline(cstdio::FILE* f, char *buffer, size_t size) {
+    int n = size;
+    return cstdio::fgets(buffer, n, f) != 0 ? string::len(buffer) : 0;
+}
+
+size_t read(cstdio::FILE* f, char *buffer, size_t size) {
+    return cstdio::fread(buffer, 1, size, f);
+}
+
+size_t read(const char *filename, char *buffer, size_t size) {
+    cstdio::FILE *f = cstdio::fopen(filename, "r");
+    if (!f) {
+        return 0;
+    }
+    size_t bytesRead = cstdio::fread(buffer, 1, size, f);
+    cstdio::fclose(f);
+    return bytesRead;
+}
+
+size_t readline(const char *filename, char *buffer, size_t size) {
+    cstdio::FILE *f = cstdio::fopen(filename, "r");
+    if (!f) {
+        return 0;
+    }
+    int n = size;
+    size_t bytesRead = cstdio::fgets(buffer, n, f) != 0 ? string::len(buffer) : 0;
+    cstdio::fclose(f);
+    return bytesRead;
+}
+
+void write(const char *buffer, size_t size) {
+    cstdio::fwrite(buffer, 1, size, c::stdout);
+}
+
+void write(cstdio::FILE* f, const char *buffer, size_t size) {
+    cstdio::fwrite(buffer, 1, size, f);
+}
+
+void write(void *f, const char *buffer, size_t size) {
+    if (!f || !buffer || size == 0) {
+        return;
+    }
+    cstdio::fwrite(buffer, 1, size, (cstdio::FILE *)f);
+}
+
+void write(const char *filename, const char *buffer, size_t size) {
+    cstdio::FILE *f = cstdio::fopen(filename, "w");
+    if (!f) {
+        return;
+    }
+    cstdio::fwrite(buffer, 1, size, f);
+    cstdio::fclose(f);
+}
+
+void flush() {
+    cstdio::fflush(c::stdout);
+}
+
+void flush(cstdio::FILE* f) {
+    cstdio::fflush(f);
+}
+
+void append(const char *filename, const char *buffer, size_t size) {
+    cstdio::FILE *f = cstdio::fopen(filename, "a");
+    if (!f) {
+        return;
+    }
+    cstdio::fwrite(buffer, 1, size, f);
+    cstdio::fclose(f);
+}
+
+void *open_read(const char *filename) {
+    return (void *)cstdio::fopen(filename, "r");
+}
+
+void *open_write(const char *filename) {
+    return (void *)cstdio::fopen(filename, "w");
+}
+
+void *open_append(const char *filename) {
+    return (void *)cstdio::fopen(filename, "a");
+}
+
+int close(void *f) {
+    if (!f) return -1;
+    return cstdio::fclose((cstdio::FILE *)f);
+}
+
+size_t readline(void *f, char *buffer, size_t size) {
+    if (!f || !buffer || size == 0) return 0;
+    int n = size;
+    return cstdio::fgets(buffer, n, (cstdio::FILE *)f) != 0 ? string::len(buffer) : 0;
+}
+
+size_t read(void *f, char *buffer, size_t size) {
+    if (!f || !buffer || size == 0) return 0;
+    return cstdio::fread(buffer, 1, size, (cstdio::FILE *)f);
+}
+
+int eprintf(const char *fmt, ...) {
+    c::va_list args;
+    c::va_start(args, fmt);
+    int out = cstdio::vfprintf(c::stderr, fmt, args);
+    c::va_end(args);
+    return out;
+}
+
+int format(char *buffer, size_t size, const char *fmt, ...) {
+    c::va_list args;
+    c::va_start(args, fmt);
+    int written = cstdio::vsnprintf(buffer, size, fmt, args);
+    c::va_end(args);
+    return written;
+}
+
+void *popen(const char *cmd, const char *mode) {
+#ifdef _WIN32
+    return (void *)c::_popen(cmd, mode);
+#else
+    return (void *)c::popen(cmd, mode);
+#endif
+}
+
+int pclose(void *pipe) {
+    if (!pipe) return -1;
+#ifdef _WIN32
+    return c::_pclose((c::FILE *)pipe);
+#else
+    return c::pclose((c::FILE *)pipe);
+#endif
+}
+
+int run(const char *cmd) {
+    return c::system(cmd);
+}
+
+const char *env(const char *name) {
+    return c::getenv(name);
+}
+
+void *fopen(const char *filename, const char *mode) {
+    return (void *)cstdio::fopen(filename, mode);
+}
+
+int fclose(void *f) {
+    if (!f) return -1;
+    return cstdio::fclose((cstdio::FILE *)f);
+}
+
+char *fgets(char *buffer, size_t size, void *f) {
+    if (!f || !buffer || size == 0) return null;
+    int n = size;
+    return cstdio::fgets(buffer, n, (cstdio::FILE *)f);
+}
+
+int fprintf(void *f, const char *fmt, ...) {
+    if (!f) return -1;
+    c::va_list args;
+    c::va_start(args, fmt);
+    int out = cstdio::vfprintf((cstdio::FILE *)f, fmt, args);
+    c::va_end(args);
+    return out;
+}
+
+// The same as `fprintf` (C format letters), kept under its original name.
+int fprint(void *f, const char *fmt, ...) {
+    if (!f) return -1;
+    c::va_list args;
+    c::va_start(args, fmt);
+    int out = cstdio::vfprintf((cstdio::FILE *)f, fmt, args);
+    c::va_end(args);
+    return out;
+}
+
+int snprintf(char *buffer, size_t size, const char *fmt, ...) {
+    c::va_list args;
+    c::va_start(args, fmt);
+    int written = cstdio::vsnprintf(buffer, size, fmt, args);
+    c::va_end(args);
+    return written;
+}
+
+void *stderr_handle() {
+    return (void *)c::stderr;
+}

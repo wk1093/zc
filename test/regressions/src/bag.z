@@ -1,0 +1,9 @@
+import z::vec;
+import regressions::colors;
+// A public Vec<colors::Token> instance: importers of bag need not import colors.
+int bag_sum(int a, int b) {
+    vec::Vec<colors::Token> tokens = vec::Vec<colors::Token>::new();
+    colors::Token t; t.value = a; tokens.push(t);
+    t.value = b; tokens.push(t);
+    return tokens.data[0].value + tokens.data[1].value;
+}

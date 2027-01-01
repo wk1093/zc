@@ -1,0 +1,22 @@
+[project]
+name = rust_crates
+target = exe
+
+[build]
+lib_dirs = ../../zstd/build
+
+[deps]
+md = cargo:pulldown-cmark
+regex = cargo:regex
+b64 = cargo:base64
+
+# Generic Rust items are bridged only for the concrete types listed here:
+# `ITEM = TYPES | TYPES ...`, one type per generic parameter.
+[rust.md]
+html::push_html = Parser
+
+[rust.regex]
+Regex::replace_all = fn(&Captures) -> String
+
+[rust.b64]
+engine::GeneralPurpose::encode = &str

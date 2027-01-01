@@ -1,0 +1,15 @@
+3
+[  literal  ] [literal] ite
+hello, bob! (3 chars)
+str text
+int 3
+true true
+Buffer 1
+from c 6
+BUffer Buffer 6
+hello, Buffer! (6 chars)
+6 1
+AbcdefgBU true 1
+ABcdefg! true
+true no "yes" "literal"
+7 lit

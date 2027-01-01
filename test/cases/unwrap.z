@@ -1,0 +1,58 @@
+// @backends: llvm c native
+// @exit: 1
+import z::io;
+
+result<int> parse_digit(char ch) {
+    if (ch < '0' || ch > '9') return err("not a digit");
+    return ok(ch - '0');
+}
+
+result<int> parse_number(const char *s) {
+    const char *start = s;
+    defer io::printf("  leave parse_number(%s)\n", start);
+    int value = 0;
+    for (; *s; s++) value = value * 10 + parse_digit(*s).unwrap();
+    return value;
+}
+
+result<void> check_even(int x) {
+    if (x % 2) return err("odd");
+    return ok();
+}
+
+result<void> check_both(int a, int b) {
+    check_even(a).unwrap();
+    check_even(b).unwrap();
+    return ok();
+}
+
+struct Point { int x; int y; };
+result<Point> point(const char *x, const char *y) {
+    return ok((Point){ parse_number(x).unwrap(), parse_number(y).unwrap() });
+}
+
+static int calls = 0;
+static result<int> counted() { calls++; return ok(7); }
+
+// Not a result-returning function: warns, and aborts on error.
+static int force(const char *s) {
+    return parse_number(s).unwrap();
+}
+
+int c::main() {
+    result<int> a = parse_number("123");
+    result<int> b = parse_number("1x3");
+    io::printf("%d %d | %d %s\n", a.error, a.val, b.error, b.errmsg);
+    result<void> c = check_both(2, 4);
+    result<void> d = check_both(2, 3);
+    io::printf("%d | %d %s\n", c.error, d.error, d.errmsg);
+    result<Point> p = point("12", "34");
+    result<Point> q = point("12", "?");
+    io::printf("%d %d %d | %d %s\n", p.error, p.val.x, p.val.y, q.error, q.errmsg);
+    int n = counted().unwrap() + counted().unwrap();
+    io::printf("%d %d %d\n", n, calls, force("42"));
+    defer io::printf("main defer\n");
+    int bad = parse_number("9z").unwrap();
+    io::printf("not reached %d\n", bad);
+    return 0;
+}

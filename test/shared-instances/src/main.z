@@ -1,0 +1,16 @@
+import z::io;
+import z::vec;
+import z::fs;
+import m;
+
+int c::main() {
+    vec::Vec<char *> t = m::things();
+    t.push("pushed");
+    result<vec::Vec<char *>> r = m::maybe_things(0);
+    result<vec::Vec<char *>> names = fs::list(".");
+    names = r;
+    io::printf("%d %s %s %d\n", (int)t.length, t.data[0], t.data[1], (int)names.val.length);
+    io::printf("%s\n", m::maybe_things(1).errmsg);
+    t.free();
+    return 0;
+}

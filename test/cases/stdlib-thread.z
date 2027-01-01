@@ -1,0 +1,130 @@
+import z::io;
+import z::thread;
+import z::atomic;
+import z::time;
+
+static int init_runs = 0;
+static thread::Once once;
+
+void init_once() { init_runs++; }
+
+result<int> run() {
+    // spawn + join, closure captures by value and by reference
+    int base = 40;
+    int out = 0;
+    thread::Thread t = thread::spawn(fn[&out]() { out = base + 2; }).unwrap();
+    t.join();
+    io::println("spawn {}", out);
+
+    // mutex-protected counter from 4 threads
+    thread::Mutex mu = thread::Mutex::new();
+    long counter = 0;
+    thread::Thread ts[4];
+    for (int i = 0; i < 4; i++) {
+        ts[i] = thread::spawn(fn[&mu, &counter]() {
+            for (int k = 0; k < 10000; k++) {
+                mu.lock();
+                counter++;
+                mu.unlock();
+            }
+        }).unwrap();
+    }
+    for (int i = 0; i < 4; i++) ts[i].join();
+    mu.free();
+    io::println("mutex {}", counter);
+
+    // atomics
+    atomic::Atomic<long> hits = {0};
+    thread::Thread as[3];
+    for (int i = 0; i < 3; i++) as[i] = thread::spawn(fn[&hits]() { for (int k = 0; k < 5000; k++) hits.inc(); }).unwrap();
+    for (int i = 0; i < 3; i++) as[i].join();
+    io::println("atomic {}", hits.load());
+
+    // channel: producer/consumer, iterate until closed
+    thread::Channel<int> ch = thread::Channel<int>::new(4);
+    thread::Thread prod = thread::spawn(fn[&ch]() {
+        for (int i = 1; i <= 10; i++) ch.send(i * i);
+        ch.close();
+    }).unwrap();
+    long sum = 0;
+    int n = 0;
+    for (int x in &ch) { sum += x; n++; }
+    prod.join();
+    io::println("channel n={} sum={} send-after-close={}", n, sum, ch.send(1));
+    ch.free();
+
+    // unbounded channel grows
+    thread::Channel<long> big = thread::Channel<long>::new(0);
+    for (long i = 0; i < 100; i++) big.send(i);
+    io::println("unbounded len {}", big.len());
+    option<long> first = big.try_recv();
+    io::println("first {}", first.has ? first.val : -1);
+    big.free();
+
+    // parallel_for
+    int squares[1000];
+    thread::parallel_for(1000, fn[&squares](size_t i) { squares[i] = (int)(i * i); });
+    long total = 0;
+    for (int s in squares) total += s;
+    io::println("parallel_for {}", total);
+
+    // wait group with detached threads
+    thread::WaitGroup wg = thread::WaitGroup::new();
+    atomic::Atomic<int> done = {0};
+    wg.add(5);
+    for (int i = 0; i < 5; i++) {
+        thread::spawn(fn[&wg, &done]() {
+            done.inc();
+            wg.done();
+        }).unwrap().detach();
+    }
+    wg.wait();
+    wg.free();
+    io::println("waitgroup {}", done.load());
+
+    // once
+    thread::Thread os[4];
+    for (int i = 0; i < 4; i++) os[i] = thread::spawn(fn() { once.call(init_once); }).unwrap();
+    for (int i = 0; i < 4; i++) os[i].join();
+    io::println("once runs={} done={}", init_runs, once.done());
+
+    // condvar timeout and signal
+    thread::Mutex m2 = thread::Mutex::new();
+    thread::CondVar cv = thread::CondVar::new();
+    m2.lock();
+    bool got = cv.wait_for(&m2, time::Duration::millis(20));
+    m2.unlock();
+    io::println("timed out {}", got ? "no" : "yes");
+    bool ready = false;
+    thread::Thread sig = thread::spawn(fn[&m2, &cv, &ready]() {
+        m2.lock();
+        ready = true;
+        cv.signal();
+        m2.unlock();
+    }).unwrap();
+    m2.lock();
+    while (!ready) cv.wait(&m2);
+    m2.unlock();
+    sig.join();
+    io::println("signaled {}", ready);
+    cv.free();
+    m2.free();
+
+    // rwlock
+    thread::RwLock rw = thread::RwLock::new();
+    int shared = 0;
+    thread::Thread ws[2];
+    for (int i = 0; i < 2; i++) ws[i] = thread::spawn(fn[&rw, &shared]() {
+        for (int k = 0; k < 1000; k++) { rw.write(); shared++; rw.unlock_write(); }
+    }).unwrap();
+    for (int i = 0; i < 2; i++) ws[i].join();
+    rw.read();
+    io::println("rwlock {}", shared);
+    rw.unlock_read();
+    rw.free();
+    return ok(0);
+}
+
+int c::main() {
+    return run().unwrap();
+}

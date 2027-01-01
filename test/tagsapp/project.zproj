@@ -1,0 +1,9 @@
+[project]
+name   = tagsapp
+target = exe
+output = tagsapp
+
+[build]
+src      = src
+out      = build
+lib_dirs = ../tagslib/build, ../../zstd/build

@@ -1,0 +1,5 @@
+[bindgen]
+module = hdrinline::bindings
+headers = mathx.h
+include_dirs = include
+allow = mx_bool

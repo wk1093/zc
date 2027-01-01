@@ -1,0 +1,39 @@
+// @cflags: -O2
+// A value defined in a do-while body and used after an exit taken from the
+// loop condition must survive the condition's own calls (the loop is laid
+// out with the condition first, so the exit comes before the definition).
+import z::io;
+
+static int calls = 0;
+static int errv = 0;
+
+static long fake_write(long n) {
+    calls++;
+    if (calls < 3) {
+        errv = 4;
+        return -1;
+    }
+    errv = 9;
+    return -n;
+}
+
+static int get_err() { return errv; }
+static int noise() { return 7; }
+
+static long (*wfn)(long) = fake_write;
+static int (*efn)() = get_err;
+static int (*nfn)() = noise;
+
+static long write_retry(long n) {
+    long w;
+    int pre = nfn();
+    do w = wfn(n);
+    while (w < 0 && efn() + nfn() == 11);
+    nfn();
+    return w + (long)pre - 7;
+}
+
+int c::main() {
+    io::println("{}", write_retry(5));
+    return 0;
+}

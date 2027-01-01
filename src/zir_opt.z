@@ -1,0 +1,1018 @@
+ns zc::zir_opt;
+
+// ZIR optimizer, run on every module before any backend.
+//
+// The typed front end lowers C-like code naively: every local lives in an
+// alloca, conditions go through `cmp; zext; cmp ne 0`, `a ? b : c` and
+// friends allocate empty blocks, and constant expressions are left for later.
+// LLVM cleans that up itself, but the C and native backends would not, so a
+// few cheap passes make the ZIR good enough for a simple code generator:
+//
+//   * constant folding and algebraic simplification of integer operations,
+//     including i1 condition chains and pointer offset chains;
+//   * forwarding of stored and loaded values through non-escaping scalar
+//     allocas within extended basic blocks (a block whose only predecessor
+//     is the block laid out before it continues that block's state);
+//   * dead store elimination for those allocas and dead code elimination;
+//   * CFG cleanup: constant branches, jump threading through empty blocks,
+//     unreachable block removal and merging of straight-line blocks.
+//
+// Every pass is linear in the size of the function. ZIR stays phi free: a
+// replaced temporary is always defined before (and dominates) its uses.
+// Afterwards `ZAlloca.promo` marks allocas whose address never escapes and
+// that are only accessed as one scalar type, so a backend can keep them in
+// registers.
+
+cdep "stdio.h";
+cdep "stdlib.h";
+cdep "string.h";
+
+import z;
+import zc::zir as ::;
+
+using namespace z;
+using namespace zc;
+
+#define DEAD -1
+#define ROUNDS 3
+
+struct Opt {
+    ZMod *m;
+    ZFunc *f;
+    ZSig *sig;
+    int ptr;
+    int i1;
+    int i64;                  // pointer-sized integer (PTRADD offsets)
+    int changed;
+    int again;                // a change that can enable more work in another round
+    int merged;
+    int rounds;
+    // per temp
+    ZV *rep;
+    int *def;
+    int *uses;
+    // per alloca
+    unsigned char *promo;
+    int *acc_ty;
+    ZV *avail;
+    unsigned int *avail_gen;
+    int *last_store;
+    unsigned int *store_gen;
+    int *loads;
+    int *nstores;
+    int *entry_store;   // the alloca's store in the entry block, or -1
+    unsigned int gen;
+    unsigned int sgen;
+    // per label
+    int *npred;
+    int *pred_blk;
+    int *fwd;
+    int *term_at;
+    unsigned char *reach;
+    int *stack;
+};
+
+// Same-module copy of zir_is_term, so hot loops can inline it.
+static int is_term(int op) {
+    return (unsigned int)(op - ZI_BR) <= (unsigned int)(ZI_UNREACHABLE - ZI_BR);
+}
+
+static void *zcalloc(size_t n, size_t size) {
+    void *p = c::calloc(n ? n : 1, size);
+    if (!p) {
+        c::fprintf(c::stderr, "zc: out of memory\n");
+        c::abort();
+    }
+    return p;
+}
+
+// ---- Values ----
+
+static int vty(Opt *o, ZV v) {
+    if (v.k == ZV_TMP) return o->f->temp_ty[v.n];
+    if (v.k == ZV_PARAM) return zt_is_agg(o->m, o->sig->params[v.n]) ? o->ptr : o->sig->params[v.n];
+    if (v.k == ZV_ALLOCA || v.k == ZV_GLOBAL || v.k == ZV_NULL) return o->ptr;
+    return v.ty;
+}
+
+// Integer types the folder handles (i128 constants do not fit a ZV).
+static int small_int(Opt *o, int ty) {
+    return o->m->types[ty].kind == ZT_INT && o->m->types[ty].bits <= 64;
+}
+
+static ZV res(Opt *o, ZV v) {
+    while (v.k == ZV_TMP && o->rep[v.n].k != ZV_NONE) v = o->rep[v.n];
+    return v;
+}
+
+static int same_tmp(ZV a, ZV b) {
+    return a.k == ZV_TMP && b.k == ZV_TMP && a.n == b.n;
+}
+
+static unsigned long long umask(int bits) {
+    return bits >= 64 ? ~0ULL : (1ULL << bits) - 1;
+}
+
+// ZV_INT stores values sign extended, except i1 which is 0 or 1.
+static long long sval(long long n, int bits) {
+    return bits == 1 ? -(n & 1) : n;
+}
+
+static unsigned long long uval(long long n, int bits) {
+    return (unsigned long long)n & umask(bits);
+}
+
+static ZInst *def_of(Opt *o, ZV v) {
+    if (v.k != ZV_TMP || o->def[v.n] < 0) return null;
+    return &o->f->insts[o->def[v.n]];
+}
+
+// Replaces the result of `in` by `v` everywhere and deletes `in`.
+static void replace(Opt *o, ZInst *in, ZV v) {
+    o->rep[in->dst] = v;
+    in->op = DEAD;
+    o->changed = 1;
+}
+
+static void replace_int(Opt *o, ZInst *in, long long n) {
+    replace(o, in, zv_int(o->m, in->ty, n));
+}
+
+// ---- Instruction simplification ----
+
+static int fold_bin(int op, int bits, long long a, long long b, long long *out) {
+    unsigned long long ua = uval(a, bits);
+    unsigned long long ub = uval(b, bits);
+    long long sa = sval(a, bits);
+    long long sb = sval(b, bits);
+    long long smin = bits >= 64 ? (long long)(1ULL << 63) : -(1LL << (bits - 1));
+    unsigned long long r = 0;
+    switch (op) {
+    case ZB_ADD: r = ua + ub; break;
+    case ZB_SUB: r = ua - ub; break;
+    case ZB_MUL: r = ua * ub; break;
+    case ZB_SDIV:
+        if (sb == 0 || (sb == -1 && sa == smin)) return 0;
+        r = (unsigned long long)(sa / sb);
+        break;
+    case ZB_SREM:
+        if (sb == 0 || (sb == -1 && sa == smin)) return 0;
+        r = (unsigned long long)(sa % sb);
+        break;
+    case ZB_UDIV:
+        if (ub == 0) return 0;
+        r = ua / ub;
+        break;
+    case ZB_UREM:
+        if (ub == 0) return 0;
+        r = ua % ub;
+        break;
+    case ZB_SHL:
+        if (ub >= (unsigned long long)bits) return 0;
+        r = ua << ub;
+        break;
+    case ZB_LSHR:
+        if (ub >= (unsigned long long)bits) return 0;
+        r = ua >> ub;
+        break;
+    case ZB_ASHR:
+        if (ub >= (unsigned long long)bits) return 0;
+        r = (unsigned long long)(sa >> ub);
+        break;
+    case ZB_AND: r = ua & ub; break;
+    case ZB_OR: r = ua | ub; break;
+    case ZB_XOR: r = ua ^ ub; break;
+    default: return 0;
+    }
+    *out = zir_wrap((long long)r, bits);
+    return 1;
+}
+
+static int fold_cmp(int op, int bits, long long a, long long b) {
+    unsigned long long ua = uval(a, bits);
+    unsigned long long ub = uval(b, bits);
+    long long sa = sval(a, bits);
+    long long sb = sval(b, bits);
+    switch (op) {
+    case ZC_EQ: return ua == ub;
+    case ZC_NE: return ua != ub;
+    case ZC_SLT: return sa < sb;
+    case ZC_SLE: return sa <= sb;
+    case ZC_SGT: return sa > sb;
+    case ZC_SGE: return sa >= sb;
+    case ZC_ULT: return ua < ub;
+    case ZC_ULE: return ua <= ub;
+    case ZC_UGT: return ua > ub;
+    case ZC_UGE: return ua >= ub;
+    }
+    return 0;
+}
+
+static int swapped_pred(int op) {
+    switch (op) {
+    case ZC_SLT: return ZC_SGT;
+    case ZC_SLE: return ZC_SGE;
+    case ZC_SGT: return ZC_SLT;
+    case ZC_SGE: return ZC_SLE;
+    case ZC_ULT: return ZC_UGT;
+    case ZC_ULE: return ZC_UGE;
+    case ZC_UGT: return ZC_ULT;
+    case ZC_UGE: return ZC_ULE;
+    }
+    return op;
+}
+
+static int log2_exact(unsigned long long u) {
+    if (u < 2 || (u & (u - 1))) return -1;
+    int k = 0;
+    while (!(u & 1)) {
+        u >>= 1;
+        k++;
+    }
+    return k;
+}
+
+static double fold_fbin(int op, double a, double b) {
+    if (op == ZB_FADD) return a + b;
+    if (op == ZB_FSUB) return a - b;
+    if (op == ZB_FMUL) return a * b;
+    return a / b;
+}
+
+static int neg_zero(double x) {
+    return x == 0.0 && 1.0 / x < 0.0;
+}
+
+// f32/f64 arithmetic: constant folding (rounded like the target would) and
+// the identities that hold for every input, signed zeros and NaNs included.
+static void simplify_fbin(Opt *o, ZInst *in) {
+    int bits = o->m->types[in->ty].bits;
+    if (bits != 32 && bits != 64) return;
+    int op = in->sub;
+    if (in->a.k == ZV_FLT && in->b.k == ZV_FLT) {
+        double r;
+        if (bits == 32) {
+            float fa = (float)in->a.f;
+            float fb = (float)in->b.f;
+            float fr = op == ZB_FADD ? fa + fb : op == ZB_FSUB ? fa - fb : op == ZB_FMUL ? fa * fb : fa / fb;
+            r = (double)fr;
+        } else {
+            r = fold_fbin(op, in->a.f, in->b.f);
+        }
+        replace(o, in, zv_flt(in->ty, r));
+        return;
+    }
+    if (op == ZB_FMUL && in->a.k == ZV_FLT) {
+        ZV t = in->a;
+        in->a = in->b;
+        in->b = t;
+    }
+    if (in->b.k != ZV_FLT) return;
+    double b = in->b.f;
+    if (((op == ZB_FMUL || op == ZB_FDIV) && b == 1.0) || (op == ZB_FSUB && b == 0.0 && !neg_zero(b)) ||
+        (op == ZB_FADD && neg_zero(b))) {
+        replace(o, in, in->a);
+    }
+}
+
+static void simplify_bin(Opt *o, ZInst *in) {
+    if (o->m->types[in->ty].kind == ZT_FLOAT) {
+        simplify_fbin(o, in);
+        return;
+    }
+    if (!small_int(o, in->ty)) return;
+    int bits = o->m->types[in->ty].bits;
+    int op = in->sub;
+    if (in->a.k == ZV_INT && in->b.k == ZV_INT) {
+        long long r = 0;
+        if (fold_bin(op, bits, in->a.n, in->b.n, &r)) replace_int(o, in, r);
+        return;
+    }
+    int comm = op == ZB_ADD || op == ZB_MUL || op == ZB_AND || op == ZB_OR || op == ZB_XOR;
+    if (comm && in->a.k == ZV_INT) {
+        ZV t = in->a;
+        in->a = in->b;
+        in->b = t;
+    }
+    if (same_tmp(in->a, in->b)) {
+        if (op == ZB_SUB || op == ZB_XOR) replace_int(o, in, 0);
+        else if (op == ZB_AND || op == ZB_OR) replace(o, in, in->a);
+        return;
+    }
+    if (in->b.k != ZV_INT) return;
+    unsigned long long u = uval(in->b.n, bits);
+    if (u == 0) {
+        if (op == ZB_ADD || op == ZB_SUB || op == ZB_OR || op == ZB_XOR || op == ZB_SHL || op == ZB_LSHR ||
+            op == ZB_ASHR) {
+            replace(o, in, in->a);
+        } else if (op == ZB_MUL || op == ZB_AND) {
+            replace_int(o, in, 0);
+        }
+        return;
+    }
+    if (u == umask(bits)) {
+        if (op == ZB_AND) replace(o, in, in->a);
+        else if (op == ZB_OR) replace_int(o, in, in->b.n);
+        if (op == ZB_AND || op == ZB_OR) return;
+    }
+    if (u == 1 && bits > 1) {
+        if (op == ZB_MUL || op == ZB_SDIV || op == ZB_UDIV) replace(o, in, in->a);
+        else if (op == ZB_SREM || op == ZB_UREM) replace_int(o, in, 0);
+        return;
+    }
+    int k = log2_exact(u);
+    if (k < 0) return;
+    if (op == ZB_MUL) {
+        in->sub = ZB_SHL;
+        in->b = zv_int(o->m, in->ty, k);
+        o->changed = 1;
+    } else if (op == ZB_UDIV) {
+        in->sub = ZB_LSHR;
+        in->b = zv_int(o->m, in->ty, k);
+        o->changed = 1;
+    } else if (op == ZB_UREM) {
+        in->sub = ZB_AND;
+        in->b = zv_int(o->m, in->ty, (long long)(u - 1));
+        o->changed = 1;
+    }
+}
+
+// Rewrites `in` (an i1 result) into `x` or `!x`.
+static void set_bool(Opt *o, ZInst *in, ZV x, int negate) {
+    if (!negate) {
+        replace(o, in, x);
+        return;
+    }
+    ZInst *d = def_of(o, x);
+    if (d && d->op == ZI_BIN && d->sub == ZB_XOR && d->ty == o->i1 && d->b.k == ZV_INT && d->b.n == 1) {
+        replace(o, in, d->a);
+        return;
+    }
+    in->op = ZI_BIN;
+    in->sub = ZB_XOR;
+    in->ty = o->i1;
+    in->a = x;
+    in->b = zv_int(o->m, o->i1, 1);
+    o->changed = 1;
+}
+
+static void simplify_cmp(Opt *o, ZInst *in) {
+    int op = in->sub;
+    if (op >= ZC_OEQ) return;
+    int ty = vty(o, in->a);
+    ZType *t = &o->m->types[ty];
+    if (t->kind == ZT_PTR) {
+        int a_null = in->a.k == ZV_NULL;
+        int b_null = in->b.k == ZV_NULL;
+        // An alloca is never null.
+        if ((op == ZC_EQ || op == ZC_NE) &&
+            ((a_null && b_null) || (a_null && in->b.k == ZV_ALLOCA) || (b_null && in->a.k == ZV_ALLOCA))) {
+            int eq = a_null && b_null;
+            replace_int(o, in, op == ZC_EQ ? eq : !eq);
+        }
+        return;
+    }
+    if (t->kind != ZT_INT || t->bits > 64) return;
+    int bits = t->bits;
+    if (in->a.k == ZV_INT && in->b.k == ZV_INT) {
+        replace_int(o, in, fold_cmp(op, bits, in->a.n, in->b.n));
+        return;
+    }
+    if (same_tmp(in->a, in->b)) {
+        replace_int(o, in, op == ZC_EQ || op == ZC_SLE || op == ZC_SGE || op == ZC_ULE || op == ZC_UGE);
+        return;
+    }
+    if (in->a.k == ZV_INT) {
+        ZV tmp = in->a;
+        in->a = in->b;
+        in->b = tmp;
+        in->sub = op = swapped_pred(op);
+    }
+    if (in->b.k != ZV_INT || (op != ZC_EQ && op != ZC_NE)) return;
+    long long n = in->b.n;
+    ZInst *d = def_of(o, in->a);
+    if (d && d->op == ZI_CAST && (d->sub == ZK_ZEXT || d->sub == ZK_SEXT) && vty(o, d->a) == o->i1) {
+        // The operand is 0 or 1 (zext) / -1 (sext).
+        long long one = d->sub == ZK_ZEXT ? 1 : zir_wrap(-1, bits);
+        if (n == 0) set_bool(o, in, d->a, op == ZC_EQ);
+        else if (n == one) set_bool(o, in, d->a, op == ZC_NE);
+        else replace_int(o, in, op == ZC_NE);
+        return;
+    }
+    if (bits == 1) {
+        int is_true = (n & 1) != 0;
+        set_bool(o, in, in->a, (op == ZC_EQ) != is_true);
+    }
+}
+
+static void simplify_cast(Opt *o, ZInst *in) {
+    int op = in->sub;
+    ZV a = in->a;
+    if (op == ZK_PTRTOINT && a.k == ZV_NULL && small_int(o, in->ty)) {
+        replace_int(o, in, 0);
+        return;
+    }
+    if (op == ZK_INTTOPTR && a.k == ZV_INT && a.n == 0) {
+        replace(o, in, zv_make(ZV_NULL, o->ptr, 0));
+        return;
+    }
+    if ((op == ZK_SITOFP || op == ZK_UITOFP) && a.k == ZV_INT && small_int(o, vty(o, a)) &&
+        o->m->types[in->ty].kind == ZT_FLOAT) {
+        // only values every float type holds exactly (f32 has a 24-bit significand)
+        int ab = o->m->types[vty(o, a)].bits;
+        long long v = op == ZK_SITOFP ? sval(a.n, ab) : (long long)uval(a.n, ab);
+        if ((op == ZK_SITOFP || ab < 64 || a.n >= 0) && v >= -(1LL << 24) && v <= (1LL << 24)) {
+            replace(o, in, zv_flt(in->ty, (double)v));
+        }
+        return;
+    }
+    if (op != ZK_TRUNC && op != ZK_ZEXT && op != ZK_SEXT) return;
+    int from = vty(o, a);
+    if (!small_int(o, from) || !small_int(o, in->ty)) return;
+    int fb = o->m->types[from].bits;
+    if (a.k == ZV_INT) {
+        if (op == ZK_TRUNC) replace_int(o, in, a.n);
+        else if (op == ZK_ZEXT) replace_int(o, in, (long long)uval(a.n, fb));
+        else replace_int(o, in, sval(a.n, fb));
+        return;
+    }
+    ZInst *d = def_of(o, a);
+    if (!d || d->op != ZI_CAST) return;
+    if (op == ZK_TRUNC && (d->sub == ZK_ZEXT || d->sub == ZK_SEXT || d->sub == ZK_TRUNC) && vty(o, d->a) == in->ty) {
+        replace(o, in, d->a);
+    } else if ((op == ZK_ZEXT && d->sub == ZK_ZEXT) || (op == ZK_SEXT && (d->sub == ZK_SEXT || d->sub == ZK_ZEXT))) {
+        // ext(ext x) == ext x with the inner kind (a zext result is non-negative).
+        in->sub = d->sub;
+        in->a = d->a;
+        o->changed = 1;
+    }
+}
+
+static void simplify_ptradd(Opt *o, ZInst *in) {
+    if (in->b.k != ZV_INT) return;
+    long long off = (long long)((unsigned long long)in->b.n * (unsigned long long)in->imm);
+    ZInst *d = def_of(o, in->a);
+    if (d && d->op == ZI_PTRADD && d->b.k == ZV_INT) {
+        off = (long long)((unsigned long long)off + (unsigned long long)d->b.n * (unsigned long long)d->imm);
+        in->a = d->a;
+        o->changed = 1;
+    }
+    if (off == 0) {
+        replace(o, in, in->a);
+        return;
+    }
+    if (in->imm != 1 || in->b.n != off) {
+        in->b = zv_int(o->m, o->i64, off);
+        in->imm = 1;
+        o->changed = 1;
+    }
+}
+
+static void simplify_condbr(Opt *o, ZInst *in) {
+    if (in->a.k == ZV_INT || in->t1 == in->t2) {
+        if (in->a.k == ZV_INT && !(in->a.n & 1)) in->t1 = in->t2;
+        in->op = ZI_BR;
+        in->a = zv_none();
+        in->imm = 0;
+        o->changed = 1;
+        return;
+    }
+    ZInst *d = def_of(o, in->a);
+    if (d && d->op == ZI_BIN && d->sub == ZB_XOR && d->ty == o->i1 && d->b.k == ZV_INT && d->b.n == 1) {
+        in->a = d->a;
+        int t = in->t1;
+        in->t1 = in->t2;
+        in->t2 = t;
+        if (in->imm) in->imm = 3 - in->imm;   // the native optimizer's cold-target hint follows its target
+        o->changed = 1;
+    }
+}
+
+static void simplify_switch(Opt *o, ZInst *in) {
+    if (in->a.k != ZV_INT && in->ncases > 0) return;
+    int target = in->t1;
+    if (in->a.k == ZV_INT) {
+        int bits = o->m->types[vty(o, in->a)].bits;
+        for (int i = 0; i < in->ncases; i++) {
+            if (uval(in->case_vals[i], bits) == uval(in->a.n, bits)) {
+                target = in->case_blocks[i];
+                break;
+            }
+        }
+    }
+    in->op = ZI_BR;
+    in->t1 = target;
+    in->a = zv_none();
+    in->ncases = 0;
+    o->changed = 1;
+}
+
+// ---- Alloca promotion ----
+
+static void mark_access(Opt *o, ZV v, int is_addr, int ty) {
+    if (v.k != ZV_ALLOCA) return;
+    int a = (int)v.n;
+    if (!is_addr) {
+        o->promo[a] = 0;
+    } else if (o->acc_ty[a] < 0) {
+        o->acc_ty[a] = ty;
+    } else if (o->acc_ty[a] != ty) {
+        o->promo[a] = 0;
+    }
+}
+
+// An alloca is promotable when it is only the address of non-volatile scalar
+// loads and stores of a single type.
+static void find_promotable(Opt *o) {
+    ZFunc *f = o->f;
+    for (int a = 0; a < f->nallocas; a++) {
+        o->promo[a] = 1;
+        o->acc_ty[a] = -1;
+        o->nstores[a] = 0;
+        o->entry_store[a] = -1;
+    }
+    int labels = 0;
+    for (size_t k = 0; k < f->n; k++) {
+        ZInst *in = &f->insts[k];
+        if (in->op == ZI_LABEL) labels++;
+        if (in->op == DEAD || in->op == ZI_LABEL) continue;
+        if (in->op == ZI_STORE && in->a.k == ZV_ALLOCA) {
+            o->nstores[in->a.n]++;
+            if (labels == 1) o->entry_store[in->a.n] = (int)k;
+        }
+        int access = (in->op == ZI_LOAD || in->op == ZI_STORE) && !in->vol &&
+                     (zt_is_scalar(o->m, in->ty) || o->m->types[in->ty].kind == ZT_VEC);
+        mark_access(o, in->a, access, in->ty);
+        mark_access(o, in->b, 0, 0);
+        mark_access(o, in->c, 0, 0);
+        for (int i = 0; i < in->nargs; i++) mark_access(o, in->args[i], 0, 0);
+    }
+}
+
+static int promoted(Opt *o, ZInst *in) {
+    return !in->vol && in->a.k == ZV_ALLOCA && o->promo[in->a.n];
+}
+
+// A load from a constant offset of a defined read-only global becomes the
+// stored value (little-endian targets only).
+static int const_load(Opt *o, ZInst *in) {
+    if (in->vol || in->ty < 0) return 0;
+    ZV a = in->a;
+    long long off = 0;
+    ZInst *d = def_of(o, a);
+    if (d && d->op == ZI_PTRADD && d->b.k == ZV_INT) {
+        off = d->b.n * d->imm;
+        a = d->a;
+    }
+    if (a.k != ZV_GLOBAL) return 0;
+    ZSym *s = &o->m->syms[a.n];
+    ZType *t = &o->m->types[in->ty];
+    if (!s->is_const || !s->defined || s->is_func || s->tls || !s->bytes) return 0;
+    if (t->kind != ZT_INT && t->kind != ZT_FLOAT && t->kind != ZT_PTR) return 0;
+    long long n = t->size;
+    if (n < 1 || n > 8 || off < 0 || off + n > s->size) return 0;
+    for (int i = 0; i < s->nrel; i++) {
+        ZReloc *r = &s->relocs[i];
+        if (r->off + o->m->types[o->ptr].size <= off || r->off >= off + n) continue;
+        if (t->kind == ZT_PTR && r->off == off && r->addend == 0) {
+            replace(o, in, zv_make(ZV_GLOBAL, in->ty, r->sym));
+            return 1;
+        }
+        return 0;
+    }
+    unsigned long long u = 0;
+    for (long long i = n - 1; i >= 0; i--) u = (u << 8) | s->bytes[off + i];
+    if (t->kind == ZT_FLOAT) {
+        double f;
+        if (n == 4) {
+            float x;
+            c::memcpy(&x, &u, 4);
+            f = (double)x;
+        } else if (n == 8) {
+            c::memcpy(&f, &u, 8);
+        } else {
+            return 0;
+        }
+        replace(o, in, zv_flt(in->ty, f));
+    } else if (t->kind == ZT_PTR) {
+        if (u != 0) return 0;
+        replace(o, in, zv_make(ZV_NULL, in->ty, 0));
+    } else {
+        replace(o, in, zv_int(o->m, in->ty, (long long)u));
+    }
+    return 1;
+}
+
+static void forward_load(Opt *o, ZInst *in, size_t k) {
+    if (const_load(o, in)) return;
+    if (!promoted(o, in)) return;
+    int a = (int)in->a.n;
+    // The entry block dominates every block, so a single store there reaches
+    // every later load.
+    if (o->nstores[a] == 1 && o->entry_store[a] >= 0 && k > (size_t)o->entry_store[a]) {
+        replace(o, in, res(o, o->f->insts[o->entry_store[a]].b));
+        return;
+    }
+    if (o->avail_gen[a] == o->gen) {
+        replace(o, in, o->avail[a]);
+        return;
+    }
+    o->avail[a] = zv_make(ZV_TMP, in->ty, in->dst);
+    o->avail_gen[a] = o->gen;
+    o->store_gen[a] = 0;
+}
+
+static void track_store(Opt *o, ZInst *in, size_t k) {
+    if (!promoted(o, in)) return;
+    int a = (int)in->a.n;
+    if (o->store_gen[a] == o->sgen) {
+        o->f->insts[o->last_store[a]].op = DEAD;
+        o->changed = 1;
+        o->again = 1;
+    }
+    o->last_store[a] = (int)k;
+    o->store_gen[a] = o->sgen;
+    o->avail[a] = in->b;
+    o->avail_gen[a] = o->gen;
+}
+
+// ---- Passes ----
+
+static int is_branch(int op) {
+    return op == ZI_BR || op == ZI_CONDBR || op == ZI_SWITCH;
+}
+
+static void add_edge(Opt *o, int from, int to) {
+    o->npred[to]++;
+    o->pred_blk[to] = from;
+}
+
+static void count_preds(Opt *o) {
+    ZFunc *f = o->f;
+    for (int l = 0; l <= f->nblocks; l++) o->npred[l] = 0;
+    int blk = 0;
+    for (size_t k = 0; k < f->n; k++) {
+        ZInst *in = &f->insts[k];
+        if (in->op == DEAD) continue;
+        if (in->op == ZI_LABEL) {
+            blk = in->t1;
+        } else if (in->op == ZI_BR) {
+            add_edge(o, blk, in->t1);
+        } else if (in->op == ZI_CONDBR) {
+            add_edge(o, blk, in->t1);
+            add_edge(o, blk, in->t2);
+        } else if (in->op == ZI_SWITCH) {
+            add_edge(o, blk, in->t1);
+            for (int i = 0; i < in->ncases; i++) add_edge(o, blk, in->case_blocks[i]);
+        }
+    }
+}
+
+static void resolve_operands(Opt *o, ZInst *in) {
+    in->a = res(o, in->a);
+    in->b = res(o, in->b);
+    in->c = res(o, in->c);
+    for (int i = 0; i < in->nargs; i++) in->args[i] = res(o, in->args[i]);
+}
+
+static void simplify(Opt *o) {
+    ZFunc *f = o->f;
+    for (int t = 0; t < f->ntemps; t++) o->def[t] = -1;
+    int blk = 0;
+    for (size_t k = 0; k < f->n; k++) {
+        ZInst *in = &f->insts[k];
+        if (in->op == DEAD) continue;
+        if (in->op == ZI_LABEL) {
+            int l = in->t1;
+            // Values stay available into a block whose only predecessor is
+            // the block just before it (that block dominates it).
+            if (!(blk != 0 && o->npred[l] == 1 && o->pred_blk[l] == blk)) o->gen++;
+            o->sgen++;
+            blk = l;
+            continue;
+        }
+        resolve_operands(o, in);
+        if (in->dst >= 0) o->def[in->dst] = (int)k;
+        int vec = in->ty >= 0 && o->m->types[in->ty].kind == ZT_VEC;
+        switch (in->op) {
+        case ZI_BIN: if (!vec) simplify_bin(o, in); break;
+        case ZI_CMP: simplify_cmp(o, in); break;
+        case ZI_CAST: if (!vec) simplify_cast(o, in); break;
+        case ZI_PTRADD: simplify_ptradd(o, in); break;
+        case ZI_LOAD: forward_load(o, in, k); break;
+        case ZI_STORE: track_store(o, in, k); break;
+        case ZI_CONDBR: simplify_condbr(o, in); break;
+        case ZI_SWITCH: simplify_switch(o, in); break;
+        }
+    }
+}
+
+static int is_pure(ZInst *in) {
+    switch (in->op) {
+    case ZI_BIN: case ZI_FNEG: case ZI_CMP: case ZI_CAST: case ZI_PTRADD:
+        return 1;
+    case ZI_LOAD:
+        return !in->vol;
+    case ZI_INTRIN:
+        return in->sub == ZN_BSWAP || in->sub == ZN_CTLZ || in->sub == ZN_CTTZ || in->sub == ZN_CTPOP ||
+               in->sub == ZN_STACKSAVE;
+    }
+    return 0;
+}
+
+static void use(Opt *o, ZV v, int delta) {
+    if (v.k == ZV_TMP) o->uses[v.n] += delta;
+}
+
+static void count_uses(Opt *o, ZInst *in, int delta) {
+    use(o, in->a, delta);
+    use(o, in->b, delta);
+    use(o, in->c, delta);
+    for (int i = 0; i < in->nargs; i++) use(o, in->args[i], delta);
+    if (in->op == ZI_LOAD && promoted(o, in)) o->loads[in->a.n] += delta;
+}
+
+// Whether deleting `in` can make an alloca promotable: it uses an alloca's
+// address other than as the address of a load or store. (The allocas of
+// deleted stores have no loads left to forward to.)
+static int dce_enables(ZInst *in) {
+    if (in->op == ZI_STORE) return in->b.k == ZV_ALLOCA;
+    if (in->a.k == ZV_ALLOCA && in->op != ZI_LOAD) return 1;
+    if (in->b.k == ZV_ALLOCA || in->c.k == ZV_ALLOCA) return 1;
+    for (int i = 0; i < in->nargs; i++) {
+        if (in->args[i].k == ZV_ALLOCA) return 1;
+    }
+    return 0;
+}
+
+// Deletes unused pure instructions and stores to promoted allocas that are
+// never loaded. Operands are defined before their uses, so one backward sweep
+// also removes the chains feeding a dead instruction.
+static void dce(Opt *o) {
+    ZFunc *f = o->f;
+    for (int t = 0; t < f->ntemps; t++) o->uses[t] = 0;
+    for (int a = 0; a < f->nallocas; a++) o->loads[a] = 0;
+    for (size_t k = 0; k < f->n; k++) {
+        ZInst *in = &f->insts[k];
+        if (in->op != DEAD && in->op != ZI_LABEL) count_uses(o, in, 1);
+    }
+    for (size_t k = f->n; k-- > 0;) {
+        ZInst *in = &f->insts[k];
+        int dead = 0;
+        if (in->op == DEAD || in->op == ZI_LABEL) continue;
+        if (in->dst >= 0 && o->uses[in->dst] == 0 && is_pure(in)) dead = 1;
+        else if (in->op == ZI_STORE && promoted(o, in) && o->loads[in->a.n] == 0) dead = 1;
+        if (dead) {
+            count_uses(o, in, -1);
+            if (dce_enables(in)) o->again = 1;
+            in->op = DEAD;
+            o->changed = 1;
+        }
+    }
+}
+
+static int thread(Opt *o, int l) {
+    int t = l;
+    for (int steps = 0; steps < 32 && o->fwd[t] != t; steps++) t = o->fwd[t];
+    return o->fwd[t] == t ? t : l;
+}
+
+static void retarget(Opt *o, ZInst *in) {
+    if (in->op == ZI_BR || in->op == ZI_CONDBR || in->op == ZI_SWITCH) {
+        int t = thread(o, in->t1);
+        if (t != in->t1) o->changed = 1;
+        in->t1 = t;
+    }
+    if (in->op == ZI_CONDBR) {
+        int t = thread(o, in->t2);
+        if (t != in->t2) o->changed = 1;
+        in->t2 = t;
+    }
+    if (in->op == ZI_SWITCH) {
+        for (int i = 0; i < in->ncases; i++) {
+            int t = thread(o, in->case_blocks[i]);
+            if (t != in->case_blocks[i]) o->changed = 1;
+            in->case_blocks[i] = t;
+        }
+    }
+}
+
+static void push_block(Opt *o, int *sp, int l) {
+    if (o->reach[l]) return;
+    o->reach[l] = 1;
+    o->stack[(*sp)++] = l;
+}
+
+static void simplify_cfg_body(Opt *o);
+
+// Jump threading, unreachable block removal and block merging.
+static void simplify_cfg(Opt *o) {
+    int before = o->changed;
+    o->changed = 0;
+    simplify_cfg_body(o);
+    // Merging alone changes no edges, so it does not need another round.
+    if (o->changed) o->again = 1;
+    o->changed |= before | o->merged;
+    o->merged = 0;
+}
+
+static void simplify_cfg_body(Opt *o) {
+    ZFunc *f = o->f;
+    int nb = f->nblocks;
+    for (int l = 0; l <= nb; l++) {
+        o->fwd[l] = l;
+        o->term_at[l] = -1;
+        o->reach[l] = 0;
+    }
+    int entry = 0;
+    int blk = 0;
+    int first = 0;
+    for (size_t k = 0; k < f->n; k++) {
+        ZInst *in = &f->insts[k];
+        if (in->op == DEAD) continue;
+        if (in->op == ZI_LABEL) {
+            blk = in->t1;
+            if (!entry) entry = blk;
+            first = 1;
+            continue;
+        }
+        if (first && in->op == ZI_BR && in->t1 != blk && blk != entry) o->fwd[blk] = in->t1;
+        first = 0;
+        if (is_term(in->op)) o->term_at[blk] = (int)k;
+    }
+    if (!entry) return;
+    for (size_t k = 0; k < f->n; k++) {
+        ZInst *in = &f->insts[k];
+        if (in->op != DEAD && is_branch(in->op)) retarget(o, in);
+    }
+    int sp = 0;
+    push_block(o, &sp, entry);
+    while (sp > 0) {
+        int l = o->stack[--sp];
+        if (o->term_at[l] < 0) continue;
+        ZInst *t = &f->insts[o->term_at[l]];
+        if (t->op == ZI_BR || t->op == ZI_CONDBR || t->op == ZI_SWITCH) push_block(o, &sp, t->t1);
+        if (t->op == ZI_CONDBR) push_block(o, &sp, t->t2);
+        if (t->op == ZI_SWITCH) {
+            for (int i = 0; i < t->ncases; i++) push_block(o, &sp, t->case_blocks[i]);
+        }
+    }
+    int live = 1;
+    for (size_t k = 0; k < f->n; k++) {
+        ZInst *in = &f->insts[k];
+        if (in->op == ZI_LABEL) live = o->reach[in->t1];
+        if (!live && in->op != DEAD) {
+            in->op = DEAD;
+            o->changed = 1;
+        }
+    }
+    // Merge a block into the block before it when that block falls into it
+    // with an unconditional branch and is its only predecessor.
+    count_preds(o);
+    int prev = -1;
+    for (size_t k = 0; k < f->n; k++) {
+        ZInst *in = &f->insts[k];
+        if (in->op == DEAD) continue;
+        if (in->op == ZI_LABEL && in->t1 != entry && prev >= 0 && o->npred[in->t1] == 1) {
+            ZInst *p = &f->insts[prev];
+            if (p->op == ZI_BR && p->t1 == in->t1) {
+                p->op = DEAD;
+                in->op = DEAD;
+                o->merged = 1;
+                prev = -1;
+                continue;
+            }
+        }
+        prev = (int)k;
+    }
+}
+
+static void compact(ZFunc *f) {
+    size_t out = 0;
+    for (size_t k = 0; k < f->n; k++) {
+        if (f->insts[k].op == DEAD) continue;
+        if (out != k) f->insts[out] = f->insts[k];
+        out++;
+    }
+    f->n = out;
+}
+
+static unsigned char *opt_slab = null;
+static size_t opt_slab_cap = 0;
+
+static size_t opt_align(size_t n) { return (n + 15) & ~(size_t)15; }
+
+static void optimize_function(Opt *o, ZSym *s) {
+    ZFunc *f = s->fn;
+    o->f = f;
+    o->sig = &o->m->sigs[s->sig];
+    size_t nt = (size_t)f->ntemps + 1;
+    size_t na = (size_t)f->nallocas + 1;
+    size_t nb = (size_t)f->nblocks + 2;
+    // One slab, kept between calls, holds every per-function array. Only the
+    // first three need clearing (no replacement yet, no current generation);
+    // the passes initialize the rest before reading them.
+    size_t sizes[18];
+    sizes[0] = opt_align(nt * sizeof(ZV));
+    sizes[1] = opt_align(na * sizeof(unsigned int));
+    sizes[2] = opt_align(na * sizeof(unsigned int));
+    sizes[3] = opt_align(nt * sizeof(int));
+    sizes[4] = opt_align(nt * sizeof(int));
+    sizes[5] = opt_align(na * sizeof(unsigned char));
+    sizes[6] = opt_align(na * sizeof(int));
+    sizes[7] = opt_align(na * sizeof(ZV));
+    sizes[8] = opt_align(na * sizeof(int));
+    sizes[9] = opt_align(na * sizeof(int));
+    sizes[10] = opt_align(na * sizeof(int));
+    sizes[11] = opt_align(na * sizeof(int));
+    sizes[12] = opt_align(nb * sizeof(int));
+    sizes[13] = opt_align(nb * sizeof(int));
+    sizes[14] = opt_align(nb * sizeof(int));
+    sizes[15] = opt_align(nb * sizeof(int));
+    sizes[16] = opt_align(nb * sizeof(unsigned char));
+    sizes[17] = opt_align(nb * sizeof(int));
+    size_t total = 0;
+    for (int i = 0; i < 18; i++) total += sizes[i];
+    if (total > opt_slab_cap) {
+        c::free(opt_slab);
+        opt_slab_cap = total * 2;
+        opt_slab = (unsigned char *)zcalloc(opt_slab_cap, 1);
+    } else {
+        c::memset(opt_slab, 0, sizes[0] + sizes[1] + sizes[2]);
+    }
+    unsigned char *at = opt_slab;
+    o->rep = (ZV *)at; at += sizes[0];
+    o->avail_gen = (unsigned int *)at; at += sizes[1];
+    o->store_gen = (unsigned int *)at; at += sizes[2];
+    o->def = (int *)at; at += sizes[3];
+    o->uses = (int *)at; at += sizes[4];
+    o->promo = (unsigned char *)at; at += sizes[5];
+    o->acc_ty = (int *)at; at += sizes[6];
+    o->avail = (ZV *)at; at += sizes[7];
+    o->last_store = (int *)at; at += sizes[8];
+    o->loads = (int *)at; at += sizes[9];
+    o->nstores = (int *)at; at += sizes[10];
+    o->entry_store = (int *)at; at += sizes[11];
+    o->npred = (int *)at; at += sizes[12];
+    o->pred_blk = (int *)at; at += sizes[13];
+    o->fwd = (int *)at; at += sizes[14];
+    o->term_at = (int *)at; at += sizes[15];
+    o->reach = (unsigned char *)at; at += sizes[16];
+    o->stack = (int *)at; at += sizes[17];
+    o->gen = 1;
+    o->sgen = 1;
+    // A round whose changes cannot enable more (folds and forwarding reach
+    // every later use within the round) ends the loop without a confirming
+    // round. After an unchanged round, the promotable set is still current.
+    int stale = 1;
+    for (int round = 0; round < o->rounds; round++) {
+        o->changed = 0;
+        o->again = 0;
+        count_preds(o);
+        find_promotable(o);
+        simplify(o);
+        dce(o);
+        simplify_cfg(o);
+        compact(f);
+        stale = o->changed;
+        if (!o->again) break;
+    }
+    if (stale) find_promotable(o);
+    for (int a = 0; a < f->nallocas; a++) f->allocas[a].promo = o->promo[a];
+}
+
+// Optimizes every function of `m` in place. Returns null, or (only when the
+// ZC_ZIR_VERIFY environment variable is set and the result is malformed) a
+// heap allocated verifier message.
+char *zir_optimize(ZMod *m) {
+    const char *off = c::getenv("ZC_NO_ZIR_OPT");
+    if (off && *off) return null;
+    Opt o;
+    c::memset(&o, 0, sizeof(Opt));
+    o.m = m;
+    o.ptr = zt_ptr(m);
+    o.i1 = zt_int(m, 1);
+    o.i64 = zt_iptr(m);
+    o.rounds = ROUNDS;
+    for (int i = 0; i < m->norder; i++) {
+        ZSym *s = &m->syms[m->order[i]];
+        if (s->is_func && s->defined && s->fn && s->fn->n > 0) optimize_function(&o, s);
+    }
+    const char *check = c::getenv("ZC_ZIR_VERIFY");
+    if (check && *check) return zir_verify(m);
+    return null;
+}
+
+// Re-optimizes one function until nothing changes (at most `rounds` rounds);
+// the native optimizer runs it after transformations that expose more work.
+void zir_optimize_fn(ZMod *m, ZSym *s, int rounds) {
+    if (!s->is_func || !s->defined || !s->fn || s->fn->n == 0) return;
+    Opt o;
+    c::memset(&o, 0, sizeof(Opt));
+    o.m = m;
+    o.ptr = zt_ptr(m);
+    o.i1 = zt_int(m, 1);
+    o.i64 = zt_iptr(m);
+    o.rounds = rounds;
+    optimize_function(&o, s);
+}

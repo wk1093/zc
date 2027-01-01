@@ -1,0 +1,10 @@
+{
+  "name": "ZC",
+  "scopeName": "source.zc",
+  "comment": "C grammar plus the Z additions in zc.injection.tmLanguage.json, which is injected everywhere in source.zc (including inside C blocks and function bodies).",
+  "patterns": [
+    {
+      "include": "source.c"
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+// From docs/c-interop.md, example 1.
+cdep "stdio.h";
+cdep "string.h";
+cdep "time.h";
+cdep "unistd.h";
+cdep "stdlib.h";
+
+extern int c::optind;                     // declare a C global
+
+int c::main() {
+    c::FILE *out = c::stdout;             // C types, globals, functions
+    c::fprintf(out, "%zu\n", c::strlen("hello"));
+    c::struct_tm when;                    // struct tm
+    c::memset(&when, 0, sizeof(when));
+    when.tm_year = 124;
+    c::printf("%d %d\n", when.tm_year + 1900, c::optind);
+    return 0;
+}

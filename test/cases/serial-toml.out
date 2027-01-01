@@ -1,0 +1,54 @@
+TOML "Example" | Tom Preston-Werner 1979-05-27T07:32:00-08:00 | alpha 2 | 1.0005 | 3 8001 | 1
+---
+title = "TOML \"Example\""
+ratio = 1.0005
+ports = [8000, 8001, 8002]
+enabled = 1
+
+[owner]
+name = "Tom Preston-Werner"
+dob = "1979-05-27T07:32:00-08:00"
+
+[[servers]]
+host = "alpha"
+port = 1
+
+[[servers]]
+host = "beta"
+port = 2
+---
+1
+title = "TOML \"Example\""
+ratio = 1.0005
+ports = [8000, 8001, 8002]
+enabled = 1
+
+[owner]
+name = "Tom Preston-Werner"
+dob = "1979-05-27T07:32:00-08:00"
+
+[[servers]]
+host = "alpha"
+port = 1
+
+[[servers]]
+host = "beta"
+port = 2
+
+[a]
+d = "multiline"
+
+[a.b]
+c = 1
+
+[x]
+z = inf
+
+[x.y]
+p = 1
+
+[x.y.q]
+r = [1, "two"]
+0 toml: duplicate key on line 2
+0 toml: expected a value on line 1
+0 toml: key is already defined as a value, not a table on line 3

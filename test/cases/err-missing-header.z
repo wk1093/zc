@@ -1,0 +1,4 @@
+// @error
+cdep "stdio.h";
+cdep "zc_no_such_header.h";
+int c::main() { return 0; }

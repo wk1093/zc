@@ -1,0 +1,10 @@
+// @error
+import z::string;
+
+void edit(char *text) { text[0] = 'x'; }
+
+int c::main() {
+    string::String s = string::String::from("abc");
+    edit(s);
+    return 0;
+}

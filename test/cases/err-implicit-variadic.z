@@ -1,0 +1,9 @@
+// @error
+import z::io;
+import z::string;
+
+int c::main() {
+    string::String s = string::String::from("abc");
+    io::printf("%s\n", s);
+    return 0;
+}

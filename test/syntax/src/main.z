@@ -1,0 +1,365 @@
+ns ::;
+
+import z;
+import z::io;
+import z::string;
+import zc::syntax as ::;
+
+static int expect(SyntaxLexer *lexer, int kind, size_t line, size_t column, size_t length) {
+    SyntaxToken token;
+    syntax_lexer_next(lexer, &token);
+    if (token.kind != kind || token.line != line || token.column != column || token.length != length) {
+        io::eprintf("unexpected token: kind=%d line=%zu column=%zu length=%zu\n",
+                    token.kind, token.line, token.column, token.length);
+        return 0;
+    }
+    return 1;
+}
+
+int c::main() {
+    SyntaxLexer lexer;
+    syntax_lexer_init(&lexer, "int/**/x;");
+    if (!expect(&lexer, 3, 1, 1, 3)) return 1;
+    if (!expect(&lexer, 2, 1, 4, 4)) return 1;
+    if (!expect(&lexer, 3, 1, 8, 1)) return 1;
+    if (!expect(&lexer, 7, 1, 9, 1)) return 1;
+    if (!expect(&lexer, 0, 1, 10, 0)) return 1;
+
+    syntax_lexer_init(&lexer, "/\\\n* c *\\\n/int");
+    if (!expect(&lexer, 2, 1, 1, 11)) return 1;
+    if (!expect(&lexer, 3, 3, 2, 3)) return 1;
+
+    syntax_lexer_init(&lexer, "L\"/*\" u8\"//\" '\\''");
+    if (!expect(&lexer, 5, 1, 1, 5)) return 1;
+    if (!expect(&lexer, 1, 1, 6, 1)) return 1;
+    if (!expect(&lexer, 5, 1, 7, 6)) return 1;
+    if (!expect(&lexer, 1, 1, 13, 1)) return 1;
+    if (!expect(&lexer, 6, 1, 14, 4)) return 1;
+
+    syntax_lexer_init(&lexer, "name\\\nmore 0x1.fp+2 %:%: ...");
+    if (!expect(&lexer, 3, 1, 1, 10)) return 1;
+    if (!expect(&lexer, 1, 2, 5, 1)) return 1;
+    if (!expect(&lexer, 4, 2, 6, 8)) return 1;
+    if (!expect(&lexer, 1, 2, 14, 1)) return 1;
+    if (!expect(&lexer, 7, 2, 15, 4)) return 1;
+    if (!expect(&lexer, 1, 2, 19, 1)) return 1;
+    if (!expect(&lexer, 7, 2, 20, 3)) return 1;
+
+    syntax_lexer_init(&lexer, "/* unfinished");
+    if (!expect(&lexer, 8, 1, 1, 13)) return 1;
+
+    syntax_lexer_init(&lexer, "@embed");
+    if (!expect(&lexer, 7, 1, 1, 1)) return 1;
+    if (!expect(&lexer, 3, 1, 2, 5)) return 1;
+
+    syntax_lexer_init(&lexer, "\x01");
+    if (!expect(&lexer, 10, 1, 1, 1)) return 1;
+
+    syntax_lexer_init(&lexer, "#include <sys//types.h>\nx");
+    if (!expect(&lexer, 7, 1, 1, 1)) return 1;
+    if (!expect(&lexer, 3, 1, 2, 7)) return 1;
+    if (!expect(&lexer, 1, 1, 9, 1)) return 1;
+    if (!expect(&lexer, 9, 1, 10, 14)) return 1;
+    if (!expect(&lexer, 1, 1, 24, 1)) return 1;
+    if (!expect(&lexer, 3, 2, 1, 1)) return 1;
+
+    syntax_lexer_init(&lexer, "#include /*\n*/ <sys//types.h>");
+    if (!expect(&lexer, 7, 1, 1, 1)) return 1;
+    if (!expect(&lexer, 3, 1, 2, 7)) return 1;
+    if (!expect(&lexer, 1, 1, 9, 1)) return 1;
+    if (!expect(&lexer, 2, 1, 10, 5)) return 1;
+    if (!expect(&lexer, 1, 2, 3, 1)) return 1;
+    if (!expect(&lexer, 9, 2, 4, 14)) return 1;
+
+    SyntaxParser parser;
+    syntax_parser_init(&parser, "1 + 2 * 3");
+    SyntaxExpr *expr = syntax_parse_expression(&parser);
+    if (!expr || expr->kind != 4 || expr->token.start != 2 ||
+        !expr->right || expr->right->kind != 4 || expr->right->token.start != 6) return 1;
+    syntax_expr_free(expr);
+
+    syntax_parser_init(&parser, "a = b = c");
+    expr = syntax_parse_expression(&parser);
+    if (!expr || expr->kind != 4 || expr->token.start != 2 ||
+        !expr->right || expr->right->kind != 4 || expr->right->token.start != 6) return 1;
+    syntax_expr_free(expr);
+
+    syntax_parser_init(&parser, "lib::f(1, g(2, 3), x[1+2])");
+    expr = syntax_parse_expression(&parser);
+    if (!expr || expr->kind != 6 || !expr->right || !expr->right->next ||
+        !expr->right->next->next || expr->right->next->next->next ||
+        expr->start != 0 || expr->end != string::len(parser.lexer.source)) return 1;
+    if (expr->left->operator_token.length != 2 ||
+        string::ncmp(parser.lexer.source + expr->left->operator_token.start, "::", 2) != 0) return 1;
+    syntax_expr_free(expr);
+
+    syntax_parser_init(&parser, "foo(1,\n )");
+    expr = syntax_parse_expression(&parser);
+    if (expr || !parser.error || parser.error_line != 2 || parser.error_column != 2) return 1;
+
+    syntax_parser_init(&parser, "(unsigned long *)value + sizeof(int)");
+    expr = syntax_parse_expression(&parser);
+    if (!expr || expr->kind != 4 || !expr->left || expr->left->kind != 9 ||
+        !expr->right || expr->right->kind != 2 || !expr->right->left ||
+        expr->right->left->kind != 10) return 1;
+    syntax_expr_free(expr);
+
+    syntax_parser_init(&parser, "(Thing *)value");
+    if (!syntax_parser_add_type(&parser, "Thing")) return 1;
+    expr = syntax_parse_expression(&parser);
+    if (!expr || expr->kind != 9 || expr->type_end != 9) return 1;
+    syntax_expr_free(expr);
+    syntax_parser_drop(&parser);
+
+    syntax_parser_init(&parser, "mem::size_of(char *)");
+    expr = syntax_parse_expression(&parser);
+    if (!expr || expr->kind != 6 || !expr->right || expr->right->kind != 10) return 1;
+    syntax_expr_free(expr);
+
+    syntax_parser_init(&parser, "(value) + 1");
+    expr = syntax_parse_expression(&parser);
+    if (!expr || expr->kind != 4) return 1;
+    syntax_expr_free(expr);
+
+    syntax_parser_init(&parser, "\"first\" \"second\"");
+    expr = syntax_parse_expression(&parser);
+    if (!expr || expr->kind != 11) return 1;
+    syntax_expr_free(expr);
+
+    syntax_parser_init(&parser, "(Point){.x = 1, .arr = {[2] = 3}}.x");
+    if (!syntax_parser_add_type(&parser, "Point")) return 1;
+    expr = syntax_parse_expression(&parser);
+    if (!expr || expr->kind != 8 || !expr->left || expr->left->kind != 14 ||
+        !expr->left->left || expr->left->left->kind != 12) return 1;
+    syntax_expr_free(expr);
+    syntax_parser_drop(&parser);
+
+    syntax_parser_init(&parser, "{ x = 1; if (x) return x; else while (x) x--; }");
+    SyntaxStmt *stmt = syntax_parse_statement(&parser);
+    if (!stmt || stmt->kind != 1 || !stmt->body || !stmt->body->next ||
+        stmt->body->next->kind != 4 || !stmt->body->next->otherwise ||
+        stmt->body->next->otherwise->kind != 5) return 1;
+    syntax_stmt_free(stmt);
+
+    syntax_parser_init(&parser, "for (i = 0; i < 3; i++) { if (i) continue; }");
+    stmt = syntax_parse_statement(&parser);
+    if (!stmt || stmt->kind != 7 || !stmt->first || !stmt->second ||
+        !stmt->third || !stmt->body) return 1;
+    syntax_stmt_free(stmt);
+
+    syntax_parser_init(&parser, "if (x) {\nreturn x\n}");
+    stmt = syntax_parse_statement(&parser);
+    if (stmt || !parser.error || parser.error_line != 3 || parser.error_column != 1) return 1;
+
+    syntax_parser_init(&parser, "int *items[3] = {0};");
+    SyntaxDecl *decl = syntax_parse_declaration(&parser);
+    if (!decl || !decl->declarators || decl->declarators->kind != 2 ||
+        !decl->declarators->inner || decl->declarators->inner->kind != 3 ||
+        !decl->declarators->initializer) return 1;
+    syntax_decl_free(decl);
+    syntax_parser_drop(&parser);
+
+    syntax_parser_init(&parser, "struct Flags { unsigned ready:1, :0; };");
+    decl = syntax_parse_declaration(&parser);
+    if (!decl || !decl->members || !decl->members->declarators ||
+        !decl->members->declarators->bit_width ||
+        !decl->members->declarators->next ||
+        !decl->members->declarators->next->bit_width) return 1;
+    syntax_decl_free(decl);
+    syntax_parser_drop(&parser);
+
+    syntax_parser_init(&parser, "enum Mode { FIRST = 1, SECOND = FIRST + 2, THIRD, };");
+    decl = syntax_parse_declaration(&parser);
+    if (!decl || !decl->enumerators || !decl->enumerators->value ||
+        !decl->enumerators->next || !decl->enumerators->next->value ||
+        !decl->enumerators->next->next || decl->enumerators->next->next->value) return 1;
+    syntax_decl_free(decl);
+    syntax_parser_drop(&parser);
+
+    syntax_parser_init(&parser,
+        "#define VALUE 3\n"
+        "ns app::core;\n"
+        "import lib::math as math;\n"
+        "export cdep \"stdio.h\";\n"
+        "using namespace lib;\n"
+        "int square(int x) { return x * x; }\n");
+    SyntaxExternal *external = syntax_parse_external(&parser);
+    if (!external || external->kind != 5) return 1;
+    syntax_external_free(external);
+    external = syntax_parse_external(&parser);
+    if (!external || external->kind != 1 || external->name.length != 9) return 1;
+    syntax_external_free(external);
+    external = syntax_parse_external(&parser);
+    if (!external || external->kind != 2 || external->name.length != 9 ||
+        external->alias.length != 4) return 1;
+    syntax_external_free(external);
+    external = syntax_parse_external(&parser);
+    if (!external || external->kind != 3 || !external->exported) return 1;
+    syntax_external_free(external);
+    external = syntax_parse_external(&parser);
+    if (!external || external->kind != 4) return 1;
+    syntax_external_free(external);
+    external = syntax_parse_external(&parser);
+    if (!external || external->kind != 6 || !external->declaration ||
+        !external->declaration->body) return 1;
+    syntax_external_free(external);
+    if (syntax_parse_external(&parser) || parser.error) return 1;
+    syntax_parser_drop(&parser);
+
+    const char *diagnostic_cases[] = {
+        "int f() { return 1 }", "expected `;`, found `}`",
+        "int f() { return g(1, ); }", "expected expression, found `)`",
+        "int f() { return 1;", "expected `}`, found end of file",
+        "int f() { int x = 1\n return x; }", "expected `;`, found keyword `return`",
+        "const char *s = \"abc;\n", "unterminated string literal"
+    };
+    for (size_t i = 0; i < sizeof(diagnostic_cases) / sizeof(diagnostic_cases[0]); i += 2) {
+        syntax_parser_init(&parser, diagnostic_cases[i]);
+        while ((external = syntax_parse_external(&parser)) != null) syntax_external_free(external);
+        if (!parser.error || string::cmp(parser.error, diagnostic_cases[i + 1]) != 0) {
+            io::eprintf("diagnostic mismatch: got '%s', want '%s'\n",
+                        parser.error ? parser.error : "(none)", diagnostic_cases[i + 1]);
+            return 1;
+        }
+        syntax_parser_drop(&parser);
+    }
+    const char *module_source =
+        "/* ns fake; */\n#define M import fake;\n"
+        "int f() { const char *s = \"import wrong;\"; }\n"
+        "import lib /* comment */ :: item as ::;\n"
+        "export cdep \"stdio.h\"; using namespace lib; ns ::;\n";
+    SyntaxModuleScanner scanner;
+    syntax_module_init(&scanner, module_source);
+    external = syntax_module_next(&scanner);
+    if (!external || external->kind != 2) return 1;
+    char *module_name = syntax_path_dup(module_source, &external->name);
+    if (!module_name || string::cmp(module_name, "lib::item") != 0) return 1;
+    z::free(module_name);
+    syntax_external_free(external);
+    external = syntax_module_next(&scanner);
+    if (!external || external->kind != 3 || !external->exported) return 1;
+    syntax_external_free(external);
+    external = syntax_module_next(&scanner);
+    if (!external || external->kind != 4) return 1;
+    syntax_external_free(external);
+    external = syntax_module_next(&scanner);
+    if (!external || external->kind != 1) return 1;
+    syntax_external_free(external);
+    if (syntax_module_next(&scanner) || scanner.parser.error) return 1;
+    syntax_module_drop(&scanner);
+
+    syntax_parser_init(&parser,
+        "ns ap\\\np /* namespace */ :: types; struct Item { int x; }; "
+        "app::types::Item value;");
+    external = syntax_parse_external(&parser);
+    if (!external || external->kind != 1) return 1;
+    syntax_external_free(external);
+    external = syntax_parse_external(&parser);
+    if (!external || !external->declaration || !external->declaration->members) return 1;
+    syntax_external_free(external);
+    external = syntax_parse_external(&parser);
+    if (!external || !external->declaration || !external->declaration->declarators) return 1;
+    syntax_external_free(external);
+    if (syntax_parse_external(&parser) || parser.error) return 1;
+    syntax_parser_drop(&parser);
+
+    syntax_parser_init(&parser, "lib::Item value;");
+    if (!syntax_parser_add_type(&parser, "lib::Item") ||
+        !syntax_parser_add_type(&parser, "lib")) return 1;
+    decl = syntax_parse_declaration(&parser);
+    if (!decl || !decl->declarators) return 1;
+    syntax_decl_free(decl);
+    syntax_parser_drop(&parser);
+
+    syntax_parser_init(&parser, "lib::f();");
+    if (!syntax_parser_add_type(&parser, "lib")) return 1;
+    stmt = syntax_parse_statement(&parser);
+    if (!stmt || stmt->kind != 2 || !stmt->first || stmt->first->kind != 6) return 1;
+    syntax_stmt_free(stmt);
+    syntax_parser_drop(&parser);
+
+    syntax_parser_init(&parser,
+        "typedef int T; int f() { int T = sizeof(T); return T; }");
+    external = syntax_parse_external(&parser);
+    if (!external) return 1;
+    syntax_external_free(external);
+    external = syntax_parse_external(&parser);
+    if (!external || !external->declaration || !external->declaration->body ||
+        !external->declaration->body->body ||
+        !external->declaration->body->body->declaration) return 1;
+    SyntaxDeclarator *local = external->declaration->body->body->declaration->declarators;
+    if (!local || !local->initializer || !local->initializer->left ||
+        local->initializer->left->kind != 1) return 1;
+    syntax_external_free(external);
+    syntax_parser_drop(&parser);
+
+    syntax_parser_init(&parser, "result<result<int>> value;");
+    decl = syntax_parse_declaration(&parser);
+    if (!decl || !decl->declarators) return 1;
+    syntax_decl_free(decl);
+    syntax_parser_drop(&parser);
+
+    syntax_parser_init(&parser, "string::Thing *value;");
+    if (!syntax_parser_add_type(&parser, "string::Thing")) return 1;
+    decl = syntax_parse_declaration(&parser);
+    if (!decl || !decl->declarators || decl->declarators->kind != 2) return 1;
+    syntax_decl_free(decl);
+    syntax_parser_drop(&parser);
+
+    syntax_parser_init(&parser, "(string::Thing *)value");
+    if (!syntax_parser_add_type(&parser, "string::Thing")) return 1;
+    expr = syntax_parse_expression(&parser);
+    if (!expr || expr->kind != 9) return 1;
+    syntax_expr_free(expr);
+    syntax_parser_drop(&parser);
+
+    syntax_parser_init(&parser, "int square(int x) { int y = x * x; return y; }");
+    decl = syntax_parse_declaration(&parser);
+    if (!decl || !decl->body || decl->body->kind != 1 || !decl->body->body ||
+        decl->body->body->kind != 15 || !decl->body->body->next ||
+        decl->body->body->next->kind != 3) return 1;
+    syntax_decl_free(decl);
+    syntax_parser_drop(&parser);
+
+    syntax_parser_init(&parser, "int (*callback)(int, const char *);");
+    decl = syntax_parse_declaration(&parser);
+    if (!decl || !decl->declarators || decl->declarators->kind != 4 ||
+        !decl->declarators->parameters || !decl->declarators->parameters->next) return 1;
+    syntax_decl_free(decl);
+    syntax_parser_drop(&parser);
+
+    syntax_parser_init(&parser, "{ typedef int Count; Count value = 2; return value; }");
+    stmt = syntax_parse_statement(&parser);
+    if (!stmt || !stmt->body || stmt->body->kind != 15 ||
+        !stmt->body->next || stmt->body->next->kind != 15) return 1;
+    syntax_stmt_free(stmt);
+    syntax_parser_drop(&parser);
+
+    syntax_parser_init(&parser, "{ c::FILE *f; c::fclose((c::FILE *)f); }");
+    stmt = syntax_parse_statement(&parser);
+    if (!stmt || !stmt->body || stmt->body->kind != 15 ||
+        !stmt->body->next || stmt->body->next->kind != 2) return 1;
+    syntax_stmt_free(stmt);
+    syntax_parser_drop(&parser);
+
+    syntax_parser_init(&parser, "{ typedef int T; { int T; T = 1; } T x = 1; }");
+    stmt = syntax_parse_statement(&parser);
+    if (!stmt || !stmt->body || !stmt->body->next ||
+        !stmt->body->next->next || stmt->body->next->next->kind != 15) return 1;
+    syntax_stmt_free(stmt);
+    syntax_parser_drop(&parser);
+
+    syntax_parser_init(&parser, "for (int i = 0; i < 3; i++) { }");
+    stmt = syntax_parse_statement(&parser);
+    if (!stmt || stmt->kind != 7 || !stmt->declaration ||
+        !stmt->second || !stmt->third || !stmt->body) return 1;
+    syntax_stmt_free(stmt);
+    syntax_parser_drop(&parser);
+
+    syntax_parser_init(&parser, "struct Point { int x; int y; };");
+    decl = syntax_parse_declaration(&parser);
+    if (!decl || !decl->members || !decl->members->next) return 1;
+    syntax_decl_free(decl);
+    syntax_parser_drop(&parser);
+    return 0;
+}

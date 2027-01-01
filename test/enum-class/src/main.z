@@ -1,0 +1,31 @@
+import z::io;
+import z::reflect;
+import shapes;
+
+int c::main() {
+    shapes::Kind k = shapes::Kind::Square;
+    shapes::Shape s = shapes::make(shapes::Kind::Triangle, 7);
+    io::printf("%s %d %d\n", k.name(), shapes::sides(k), (int)k);
+    io::printf("%s %d %d\n", s.kind.name(), shapes::sides(s.kind), s.size);
+    io::printf("%d %d\n", shapes::is_round(shapes::Kind::Circle), shapes::is_round(k));
+    io::printf("%d\n", (int)sizeof(shapes::Kind));
+    io::println("{} {:?}", k, s);
+    switch (s.kind) {
+        case shapes::Kind::Triangle: io::printf("triangle\n"); break;
+        default: io::printf("other\n");
+    }
+    const char *src = "7+";
+    for (int i = 0; i < 3; i++) {
+        shapes::Token t = shapes::lex(src[i]);
+        switch (t) {
+            case shapes::Token::Num(v): io::printf("num %ld\n", v); break;
+            case shapes::Token::Op(op): io::printf("op %c\n", op); break;
+            case shapes::Token::Pair(a, b): io::printf("pair %d\n", a + b); break;
+            case shapes::Token::End: io::printf("end %d\n", (int)t.__tag); break;
+        }
+    }
+    union shapes::Number n;
+    n.f = 1.0f;
+    io::printf("%d %d\n", n.i == 0x3f800000, (int)sizeof(n));
+    return 0;
+}

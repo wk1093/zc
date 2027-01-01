@@ -1,0 +1,121 @@
+import z;
+import z::io;
+import z::process;
+import z::string;
+
+int c::main() {
+    process::Output r = process::run("echo", "hello", 42, "two words").unwrap();
+    io::print("[{}] {} {}", r.out.cstr(), r.status.code, r.success());
+    io::println("");
+    r.free();
+
+    r = process::run("sh", "-c", "echo out; echo err >&2; exit 3").unwrap();
+    io::println("out={} err={} code={} success={}", r.out.cstr(), r.errs.cstr(), r.status.code, r.success());
+    r.free();
+
+    // Arguments are passed as-is, never through a shell.
+    r = process::run("echo", "$HOME; rm -rf /", "*").unwrap();
+    io::print("{}", r.out.cstr());
+    r.free();
+
+    process::Command cmd = process::Command::new("sort");
+    cmd.arg("-r");
+    cmd.input("b\na\nc\n", 6);
+    r = cmd.output().unwrap();
+    io::print("{}", r.out.cstr());
+    r.free();
+    cmd.free();
+
+    cmd = process::Command::new("sh");
+    cmd.args("-c", "echo $Z_A-$Z_B-$HOME; pwd");
+    cmd.env("Z_A", "first");
+    cmd.env("Z_A", "set");
+    cmd.env("HOME", "gone");
+    cmd.env_remove("HOME");
+    cmd.env("Z_B", "b");
+    cmd.current_dir("/");
+    r = cmd.output().unwrap();
+    io::print("{}", r.out.cstr());
+    r.free();
+    cmd.free();
+
+    cmd = process::Command::new("env");
+    cmd.env_clear();
+    cmd.env("Z_KEEP", "kept");
+    r = cmd.output().unwrap();
+    io::print("{}", r.out.cstr());
+    r.free();
+    cmd.free();
+
+    // A megabyte through cat: input and output are pumped together, so neither pipe fills up.
+    string::String big = string::String::new();
+    for (int i = 0; i < 65536; i++) big.push("0123456789abcde\n");
+    cmd = process::Command::new("cat");
+    cmd.input(big.cstr(), big.length());
+    r = cmd.output().unwrap();
+    io::println("cat echoed {} bytes, same {}", r.out.length(), r.out == big);
+    r.free();
+    cmd.free();
+    big.free();
+
+    // A child that never reads its input.
+    cmd = process::Command::new("true");
+    string::String lots = string::String::new();
+    for (int i = 0; i < 100000; i++) lots.push("xxxxxxxxxx");
+    cmd.input(lots.cstr(), lots.length());
+    r = cmd.output().unwrap();
+    io::println("true ignored input, code {}", r.status.code);
+    r.free();
+    cmd.free();
+    lots.free();
+
+    // Streaming by hand.
+    cmd = process::Command::new("tr");
+    cmd.args("a-z", "A-Z");
+    cmd.set_stdin(process::Stdio::STDIO_PIPE);
+    cmd.set_stdout(process::Stdio::STDIO_PIPE);
+    process::Child child = cmd.spawn().unwrap();
+    io::println("pid {}", child.id() > 0);
+    child.write_stdin("shout\n", 6).unwrap();
+    child.close_stdin();
+    char buf[64];
+    size_t got = 0;
+    while (true) {
+        size_t n = child.read_stdout(buf + got, sizeof(buf) - 1 - got).unwrap();
+        if (n == 0) break;
+        got += n;
+    }
+    buf[got] = 0;
+    io::print("{}", buf);
+    io::println("exit {}", child.wait().unwrap().code);
+    cmd.free();
+
+    cmd = process::Command::new("sleep");
+    cmd.arg("10");
+    child = cmd.spawn().unwrap();
+    child.kill().unwrap();
+    process::ExitStatus st = child.wait().unwrap();
+    io::println("killed code={} signal={} success={}", st.code, st.signal, st.success());
+    cmd.free();
+
+    cmd = process::Command::new("sh");
+    cmd.args("-c", "echo discarded; echo also >&2; exit 0");
+    cmd.set_stdout(process::Stdio::STDIO_NULL);
+    cmd.set_stderr(process::Stdio::STDIO_NULL);
+    io::println("status {}", cmd.status().unwrap().code);
+    cmd.free();
+
+    io::println("call {}", process::call("sh", "-c", "exit 7").unwrap().code);
+    io::println("{}", process::run("z-no-such-program").errmsg);
+    io::println("{}", process::run("/z/no/such/program").errmsg);
+    char *sh = process::which("sh").unwrap();
+    io::println("which sh: {}", sh[0] == '/' && string::cmp(sh + string::len(sh) - 3, "/sh") == 0);
+    z::free(sh);
+    io::println("{}", process::which("z-no-such-program").errmsg);
+    io::println("{}", process::which("/z/no/such/program").errmsg);
+    cmd = process::Command::new("pwd");
+    cmd.current_dir("/z/no/such/dir");
+    io::println("{}", cmd.output().errmsg);
+    cmd.free();
+    return 0;
+}

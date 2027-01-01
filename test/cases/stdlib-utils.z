@@ -1,0 +1,91 @@
+// @backends: llvm c native
+import z;
+import z::fs;
+import z::path;
+import z::alloc;
+import z::fmt;
+import z::string;
+import z::vec;
+
+struct Point { int x; int y; };
+
+int c::main() {
+    // path
+    char *j = path::join("src", "front/check.z");
+    char *d = path::dir(j);
+    char *st = path::stem(j);
+    char *cl = path::clean("/a/./b/../c//d/");
+    char *cr = path::clean("../x/../../y");
+    char *we = path::with_ext("lib/a.tar.gz", ".so");
+    fmt::println("{} | {} | {} | {} | {} | {} | {} | {}", j, d, path::base(j), path::ext(j), st, cl, cr, we);
+
+    // fs
+    char *tmp = fs::temp_dir("ztest").val;
+    char *deep = path::join(tmp, "a/b/c");
+    fmt::println("mkdir_all ok: {}", !fs::mkdir_all(deep).error);
+    char *f1 = path::join(deep, "hello.txt");
+    fs::write(f1, "hello\n");
+    fs::append(f1, "world\n");
+    size_t n = 0;
+    auto r = fs::read(f1, &n);
+    fmt::print("read {} bytes: {}", n, r.val);
+    char *f2 = path::join(tmp, "a/copy.txt");
+    fs::copy(f1, f2);
+    fs::Info info = fs::stat(f2, 1).val;
+    fmt::println("size {} file {} dir {} exists {}", info.size, info.is_file, info.is_dir, fs::exists(f2));
+    vec::Vec<char *> names = fs::list(path::join(tmp, "a")).val;
+    for (size_t i = 0; i < names.length; i++) fmt::println("  entry {}", names.data[i]);
+    fs::free_list(&names);
+    int total = 0;
+    fs::walk(tmp, fn[&total](const char *p, int is_dir) {
+        total++;
+        return 0;
+    });
+    fmt::println("walk saw {} entries", total);
+    auto bad = fs::read("/nonexistent/file", null);
+    fmt::println("error: {} ({})", bad.error, bad.errmsg);
+    fs::remove_all(tmp);
+    fmt::println("removed: {}", !fs::exists(tmp));
+
+    // alloc
+    alloc::Arena ar = alloc::arena(64);
+    alloc::Allocator a = ar.allocator();
+    Point *p = alloc::make<Point>(&a);
+    p->x = 3;
+    int *nums = alloc::make_n<int>(&a, 100);
+    nums[99] = 7;
+    fmt::println("arena: {} {} used {}", p->x, nums[99], ar.used() >= 400);
+    ar.free();
+    alloc::Tracker t = alloc::tracker(alloc::heap());
+    alloc::Allocator ta = t.allocator();
+    Point *q = alloc::make<Point>(&ta);
+    char *s = ta.strdup("tracked");
+    fmt::println("tracker: live {} allocs {}", t.live_bytes, t.live_allocs);
+    alloc::destroy(&ta, q);
+    ta.free(s, 8);
+    fmt::println("tracker after: live {} peak {}", t.live_bytes, t.peak_bytes);
+    alloc::Pool pool = alloc::pool(sizeof(Point));
+    Point *a1 = (Point *)pool.get();
+    Point *a2 = (Point *)pool.get();
+    pool.put(a1);
+    Point *a3 = (Point *)pool.get();
+    fmt::println("pool reuse {} live {}", a3 == a1, pool.live_count());
+    pool.free();
+
+    // fmt
+    Point pt = {1, -2};
+    char *msg = fmt::format("{:?} [{:>6}] [{:<6}] [{:*^9}] {:+} {:.3} {:e}", pt, 42, "ab", "mid", 5, 3.14159, 12345.678);
+    fmt::println("{}", msg);
+    char *c1 = fmt::concat("x=", 1, ", y=", 2.5, ", ok=", true);
+    char *b1 = fmt::bytes(1536);
+    char *b2 = fmt::bytes(512);
+    char *du = fmt::duration(125);
+    char *du2 = fmt::duration(0.0042);
+    fmt::println("{} | {} | {} | {} | {}", c1, b1, b2, du, du2);
+    string::String sb = string::new();
+    fmt::write(&sb, "{}-{}", "a", 1);
+    sb.write(" ", 2, " ", 'c');
+    sb.replace("-", "+");
+    fmt::println("{} len={}", sb.cstr(), sb.length());
+    return 0;
+}

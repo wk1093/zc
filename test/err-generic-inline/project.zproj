@@ -1,0 +1,10 @@
+[project]
+name   = errgenericinline
+target = exe
+output = errgenericinline
+
+[build]
+src          = src
+out          = build
+include_dirs = include
+lib_dirs     = ../../zstd/build

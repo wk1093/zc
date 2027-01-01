@@ -1,0 +1,17 @@
+import z::regex;
+import z::io;
+
+int c::main() {
+    io::println("{}", regex::match("b+c", "aabbbcd"));
+    int len = 0;
+    io::println("{} {}", regex::match("\\d+", "abc 1234 x", &len), len);
+    io::println("{}", regex::match("^abc", "xabc"));
+    io::println("{}", regex::match("abc$", "xxabc"));
+    io::println("{}", regex::match("[a-c]x?[^0-9]", "zz9bq"));
+    io::println("{}", regex::match("colou?r", "my color"));
+    io::println("{}", regex::match("a.*z", "--a123z--"));
+    io::println("{}", regex::match("\\w+\\s\\w+", "!!hello world"));
+    io::println("{}", regex::match("q", "abc"));
+    io::println("{}", regex::match("", "abc"));
+    return 0;
+}

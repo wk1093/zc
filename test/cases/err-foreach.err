@@ -1,0 +1,4 @@
+error: an `enumerate` loop is written with `:`, not `in`
+help: write `for (auto (i, x) : enumerate(xs))`
+error: `:` in a `for` header is only used with `enumerate(...)`
+help: iterate with `in`: `for (auto (a, b) in xs)`

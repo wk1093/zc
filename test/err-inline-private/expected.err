@@ -1,0 +1,1 @@
+error: exported inline function `sum` uses `helper`, which is private to this module

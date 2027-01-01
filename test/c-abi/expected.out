@@ -1,0 +1,3 @@
+Building project 'cabi' (exe, release) ...
+Build complete: build/cabi
+z->c failures: 0, c->z failures: 0

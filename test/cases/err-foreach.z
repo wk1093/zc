@@ -1,0 +1,9 @@
+// @error
+
+int c::main() {
+    int xs[3] = {1, 2, 3};
+    int t = 0;
+    for (auto (i, x) in enumerate(xs)) t += x;
+    for (auto (i, x) : xs) t += x;
+    return t;
+}

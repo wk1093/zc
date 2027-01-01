@@ -1,0 +1,438 @@
+ns zc::testing;
+
+// `test "name" { ... }` blocks.
+//
+// Test blocks are lowered on the source text, before translation, so every
+// backend sees ordinary Z:
+//   - in a normal build a test block is blanked out (newlines are kept, so
+//     line numbers do not move);
+//   - in a test build (`zc test`) it becomes `void c::__zc_test_<file>_<n>()`,
+//     each `expect(cond)` / `expect(cond, msg)` inside it becomes a call to
+//     the runner's `c::__zc_expect`, and `c::main` is renamed so the generated
+//     runner can provide the entry point.
+
+import z;
+import z::string;
+import z::io;
+import zc::mangle as ::;
+
+struct TestCase {
+    char *name;
+    char *symbol;
+    char *path;
+    int line;
+};
+
+struct TestList {
+    TestCase *items;
+    size_t count;
+    size_t cap;
+};
+
+void test_list_init(TestList *list) {
+    list->items = null;
+    list->count = 0;
+    list->cap = 0;
+}
+
+void test_list_free(TestList *list) {
+    for (size_t i = 0; i < list->count; i++) {
+        z::free(list->items[i].name);
+        z::free(list->items[i].symbol);
+        z::free(list->items[i].path);
+    }
+    if (list->items) z::free(list->items);
+    test_list_init(list);
+}
+
+static void test_list_push(TestList *list, char *name, char *symbol, const char *path, int line) {
+    if (list->count == list->cap) {
+        list->cap = list->cap ? list->cap * 2 : 8;
+        list->items = (TestCase *)z::realloc(list->items, list->cap * sizeof(TestCase));
+    }
+    TestCase *t = &list->items[list->count++];
+    t->name = name;
+    t->symbol = symbol;
+    t->path = string::dup(path);
+    t->line = line;
+}
+
+static int test_ident_start(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static int test_ident_char(char c) {
+    return test_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+static int test_space(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
+}
+
+// Length of the comment, string or character literal at `s[i]`, or 0.
+static size_t test_skip_opaque(const char *s, size_t i) {
+    if (s[i] == '/' && s[i + 1] == '/') {
+        size_t j = i + 2;
+        while (s[j] && s[j] != '\n') j++;
+        return j - i;
+    }
+    if (s[i] == '/' && s[i + 1] == '*') {
+        size_t j = i + 2;
+        while (s[j] && !(s[j] == '*' && s[j + 1] == '/')) j++;
+        if (s[j]) j += 2;
+        return j - i;
+    }
+    if (s[i] == '"' || s[i] == '\'') {
+        char quote = s[i];
+        size_t j = i + 1;
+        while (s[j] && s[j] != quote && s[j] != '\n') {
+            if (s[j] == '\\' && s[j + 1]) j++;
+            j++;
+        }
+        if (s[j] == quote) j++;
+        return j - i;
+    }
+    return 0;
+}
+
+static size_t test_skip_space(const char *s, size_t i) {
+    for (;;) {
+        while (test_space(s[i])) i++;
+        if (s[i] == '/' && (s[i + 1] == '/' || s[i + 1] == '*')) {
+            i += test_skip_opaque(s, i);
+            continue;
+        }
+        return i;
+    }
+}
+
+static int test_line_at(const char *s, size_t offset) {
+    int line = 1;
+    for (size_t i = 0; i < offset && s[i]; i++) if (s[i] == '\n') line++;
+    return line;
+}
+
+// Index just past the `}` that closes the `{` at `open`, or 0 if unbalanced.
+static size_t test_match_brace(const char *s, size_t open) {
+    int depth = 0;
+    size_t i = open;
+    while (s[i]) {
+        size_t opaque = test_skip_opaque(s, i);
+        if (opaque) { i += opaque; continue; }
+        if (s[i] == '{') depth++;
+        else if (s[i] == '}') {
+            depth--;
+            if (depth == 0) return i + 1;
+        }
+        i++;
+    }
+    return 0;
+}
+
+// Index of the `)` that closes the `(` at `open` (0 if unbalanced). `comma`
+// receives the first top-level comma, or 0.
+static size_t test_match_paren(const char *s, size_t open, size_t *comma) {
+    int depth = 0;
+    *comma = 0;
+    size_t i = open;
+    while (s[i]) {
+        size_t opaque = test_skip_opaque(s, i);
+        if (opaque) { i += opaque; continue; }
+        char c = s[i];
+        if (c == '(' || c == '[' || c == '{') depth++;
+        else if (c == ')' || c == ']' || c == '}') {
+            depth--;
+            if (depth == 0) return c == ')' ? i : 0;
+        } else if (c == ',' && depth == 1 && !*comma) {
+            *comma = i;
+        }
+        i++;
+    }
+    return 0;
+}
+
+// Appends `text[0..length]` as the contents of a C string literal.
+static void test_push_escaped(StrBuf *out, const char *text, size_t length) {
+    int space = 0;
+    for (size_t i = 0; i < length; i++) {
+        char c = text[i];
+        if (test_space(c)) {
+            if (!space) out->push_char(' ');
+            space = 1;
+            continue;
+        }
+        space = 0;
+        if (c == '"' || c == '\\') out->push_char('\\');
+        out->push_char(c);
+    }
+}
+
+// Copies `s[start..end]`, keeping only its newlines.
+static void test_push_newlines(StrBuf *out, const char *s, size_t start, size_t end) {
+    for (size_t i = start; i < end; i++) if (s[i] == '\n') out->push_char('\n');
+}
+
+// Copies the body `s[start..end]` of a test block, rewriting `expect(...)`.
+static void test_lower_body(StrBuf *out, const char *s, size_t start, size_t end, const char *path) {
+    size_t i = start;
+    while (i < end) {
+        size_t opaque = test_skip_opaque(s, i);
+        if (opaque) {
+            for (size_t k = 0; k < opaque; k++) out->push_char(s[i + k]);
+            i += opaque;
+            continue;
+        }
+        if (test_ident_start(s[i]) && (i == 0 || !test_ident_char(s[i - 1]))) {
+            size_t j = i;
+            while (test_ident_char(s[j])) j++;
+            int member = 0;
+            size_t p = i;
+            while (p > start && test_space(s[p - 1])) p--;
+            if (p > start && (s[p - 1] == '.' || (s[p - 1] == '>' && p > start + 1 && s[p - 2] == '-') ||
+                              (s[p - 1] == ':' && p > start + 1 && s[p - 2] == ':'))) member = 1;
+            size_t open = test_skip_space(s, j);
+            size_t comma = 0;
+            size_t close = 0;
+            if (!member && j - i == 6 && string::ncmp(s + i, "expect", 6) == 0 && s[open] == '(' &&
+                (close = test_match_paren(s, open, &comma)) != 0 && close < end) {
+                size_t cond_end = comma ? comma : close;
+                // `expect` -> `__zcx` (+ a second paren) keeps every column
+                // after it, so diagnostics point into the original text.
+                out->push("__zcx");
+                for (size_t k = j; k <= open; k++) out->push_char(s[k]);
+                out->push_char('(');
+                test_lower_body(out, s, open + 1, cond_end, path);
+                out->push(") ? 1 : 0, \"");
+                test_push_escaped(out, path, string::len(path));
+                out->push("\", ");
+                out->push_size((size_t)test_line_at(s, i));
+                out->push(", ");
+                if (comma) {
+                    test_lower_body(out, s, comma + 1, close, path);
+                } else {
+                    out->push("\"");
+                    test_push_escaped(out, s + open + 1, cond_end - open - 1);
+                    out->push("\"");
+                }
+                out->push(")");
+                i = close + 1;
+                continue;
+            }
+            for (size_t k = i; k < j; k++) out->push_char(s[k]);
+            i = j;
+            continue;
+        }
+        out->push_char(s[i]);
+        i++;
+    }
+}
+
+// Whether `s[i..]` is `c::main` as a whole identifier; sets `*name_at` to `main`.
+static int test_is_c_main(const char *s, size_t i, size_t *name_at) {
+    if (s[i] != 'c' || (i > 0 && (test_ident_char(s[i - 1]) || s[i - 1] == ':'))) return 0;
+    size_t j = test_skip_space(s, i + 1);
+    if (s[j] != ':' || s[j + 1] != ':') return 0;
+    j = test_skip_space(s, j + 2);
+    if (string::ncmp(s + j, "main", 4) != 0 || test_ident_char(s[j + 4])) return 0;
+    *name_at = j;
+    return 1;
+}
+
+// Modes of test_blocks_lower.
+#Xdefine TEST_STRIP 0  // normal build: remove test blocks
+#Xdefine TEST_BUILD 1  // `zc test`: test functions, `c::main` renamed
+#Xdefine TEST_CHECK 2  // editor / translate: test functions, nothing renamed
+
+// Lowers the test blocks of one file. In TEST_BUILD and TEST_CHECK mode the
+// blocks become functions listed in `tests`; otherwise they are removed.
+// Returns the new source, or null with `*error` / `*error_line` set.
+// Whether `source` may contain a test block: some `test` word followed by `{`
+// or a string literal. False positives (in comments or strings) only cost the
+// full scan.
+static int test_may_have_blocks(const char *source) {
+    for (const char *p = string::find(source, "test"); p; p = string::find(p + 4, "test")) {
+        if (p > source && test_ident_char(p[-1])) continue;
+        if (test_ident_char(p[4])) continue;
+        size_t k = test_skip_space(p, 4);
+        if (p[k] == '{' || p[k] == '"') return 1;
+    }
+    return 0;
+}
+
+char *test_blocks_lower(const char *source, const char *path, int mode, int file_index,
+                        TestList *tests, int *error_line, const char **error) {
+    *error = null;
+    *error_line = 0;
+    if (mode == TEST_STRIP && !test_may_have_blocks(source)) return string::dup(source);
+    StrBuf out; out.init();
+    int depth = 0;
+    int parens = 0;
+    int decl_start = 1;
+    int line_start = 1;
+    int next_index = 0;
+    int helper_done = 0;
+    size_t i = 0;
+    while (source[i]) {
+        char c = source[i];
+        if (c == '\n') {
+            out.push_char(c);
+            i++;
+            line_start = 1;
+            continue;
+        }
+        if (test_space(c)) {
+            out.push_char(c);
+            i++;
+            continue;
+        }
+        size_t opaque = test_skip_opaque(source, i);
+        if (opaque) {
+            out.push_n(source + i, opaque);
+            if (source[i] == '"' || source[i] == '\'') decl_start = 0;
+            i += opaque;
+            line_start = 0;
+            continue;
+        }
+        if (line_start && c == '#') {
+            // Preprocessor directive, including continuation lines.
+            while (source[i] && source[i] != '\n') {
+                if (source[i] == '\\' && source[i + 1] == '\n') {
+                    out.push_char(source[i]);
+                    i++;
+                }
+                out.push_char(source[i]);
+                i++;
+            }
+            decl_start = depth == 0 && parens == 0;
+            continue;
+        }
+        line_start = 0;
+        size_t main_at = 0;
+        if (mode == TEST_BUILD && test_is_c_main(source, i, &main_at)) {
+            for (size_t k = i; k < main_at; k++) out.push_char(source[k]);
+            out.push("__zc_user_main");
+            i = main_at + 4;
+            decl_start = 0;
+            continue;
+        }
+        if (test_ident_start(c)) {
+            size_t j = i;
+            while (test_ident_char(source[j])) j++;
+            if (depth == 0 && parens == 0 && decl_start && j - i == 4 && string::ncmp(source + i, "test", 4) == 0) {
+                size_t k = test_skip_space(source, j);
+                size_t name_start = 0;
+                size_t name_end = 0;
+                if (source[k] == '"') {
+                    name_start = k;
+                    name_end = k + test_skip_opaque(source, k);
+                    k = test_skip_space(source, name_end);
+                }
+                if (source[k] == '{') {
+                    size_t body_end = test_match_brace(source, k);
+                    if (!body_end) {
+                        out.drop();
+                        *error = "unterminated test block";
+                        *error_line = test_line_at(source, i);
+                        return null;
+                    }
+                    int line = test_line_at(source, i);
+                    if (mode != TEST_STRIP) {
+                        char symbol[96];
+                        io::format(symbol, sizeof(symbol), "__zc_test_%d_%d", file_index, next_index++);
+                        StrBuf name; name.init();
+                        if (name_start) {
+                            // Keep the literal's escapes; the runner prints it as a C string.
+                            for (size_t n = name_start + 1; n + 1 < name_end; n++) name.push_char(source[n]);
+                        } else {
+                            const char *base = path;
+                            for (const char *p = path; *p; p++) if (*p == '/') base = p + 1;
+                            char fallback[64];
+                            io::format(fallback, sizeof(fallback), ":%d", line);
+                            test_push_escaped(&name, base, string::len(base));
+                            name.push(fallback);
+                        }
+                        out.push("void c::__zc_expect(int ok, const char *file, int line, const char *expr); ");
+                        if (!helper_done) {
+                            out.push("static void __zcx(int ok, const char *file, int line, const char *expr) "
+                                     "{ c::__zc_expect(ok, file, line, expr); } ");
+                            helper_done = 1;
+                        }
+                        out.push("void c::");
+                        out.push(symbol);
+                        out.push("()");
+                        test_push_newlines(&out, source, i, k);
+                        out.push_char('{');
+                        test_lower_body(&out, source, k + 1, body_end - 1, path);
+                        out.push_char('}');
+                        test_list_push(tests, name.take(), string::dup(symbol), path, line);
+                    } else {
+                        test_push_newlines(&out, source, i, body_end);
+                    }
+                    i = body_end;
+                    decl_start = 1;
+                    continue;
+                }
+            }
+            out.push_n(source + i, j - i);
+            i = j;
+            decl_start = 0;
+            continue;
+        }
+        out.push_char(c);
+        i++;
+        if (c == '{') depth++;
+        else if (c == '}') { if (depth > 0) depth--; }
+        else if (c == '(') parens++;
+        else if (c == ')') { if (parens > 0) parens--; }
+        decl_start = depth == 0 && parens == 0 && (c == ';' || c == '}');
+    }
+    return out.take();
+}
+
+// The generated entry point of a test build. Arguments are substrings; only
+// tests whose name contains one of them run.
+char *test_runner_source(const TestList *tests) {
+    StrBuf out; out.init();
+    out.push("cdep \"stdio.h\";\ncdep \"string.h\";\n\n");
+    for (size_t i = 0; i < tests->count; i++) {
+        out.push("void c::");
+        out.push(tests->items[i].symbol);
+        out.push("();\n");
+    }
+    out.push(
+        "\nstatic int failures = 0;\n"
+        "\n"
+        "void c::__zc_expect(int ok, const char *file, int line, const char *expr) {\n"
+        "    if (ok) return;\n"
+        "    if (!failures) c::printf(\"FAILED\\n\");\n"
+        "    c::printf(\"    %s:%d: expectation failed: %s\\n\", file, line, expr);\n"
+        "    failures++;\n"
+        "}\n\n"
+        "static int selected(const char *name, int argc, const char **argv) {\n"
+        "    if (argc < 2) return 1;\n"
+        "    for (int i = 1; i < argc; i++) if (c::strstr(name, argv[i])) return 1;\n"
+        "    return 0;\n"
+        "}\n\n"
+        "int c::main(int argc, const char **argv) {\n"
+        "    int passed = 0;\n"
+        "    int failed = 0;\n"
+        "    int skipped = 0;\n");
+    for (size_t i = 0; i < tests->count; i++) {
+        const TestCase *t = &tests->items[i];
+        char line[32];
+        io::format(line, sizeof(line), "%d", t->line);
+        out.push("    if (selected(\"");
+        out.push(t->name);
+        out.push("\", argc, argv)) {\n        c::printf(\"test %s ... \", \"");
+        out.push(t->name);
+        out.push("\");\n        c::fflush(c::stdout);\n        failures = 0;\n        c::");
+        out.push(t->symbol);
+        out.push("();\n        if (failures) failed++; else { passed++; c::printf(\"ok\\n\"); }\n    } else skipped++;\n");
+    }
+    out.push(
+        "    c::printf(\"\\ntest result: %s. %d passed; %d failed; %d filtered out\\n\",\n"
+        "             failed ? \"FAILED\" : \"ok\", passed, failed, skipped);\n"
+        "    return failed ? 1 : 0;\n"
+        "}\n");
+    return out.take();
+}

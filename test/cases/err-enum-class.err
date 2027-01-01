@@ -1,0 +1,7 @@
+error: mismatched types
+error: invalid operands to binary `+` (`Color` and `int`)
+error: mismatched types
+error: no variant named `Gren` in `Color`
+error: use of undeclared identifier `Red`
+error: cannot use a value of type `Color` as a condition
+error: could not compile `t` due to 6 previous errors

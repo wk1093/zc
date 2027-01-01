@@ -1,0 +1,1128 @@
+// Runtime type information for typed variadic packs (`...args`) and helpers
+// for Z mangled names. The layouts below are part of the Z ABI: the compiler
+// emits them directly (see docs/abi.md), so they must not be reordered.
+import z;
+import cstdio;
+import cstring;
+export cdep "stdio.h";
+
+#Xdefine Z_KIND_VOID     0
+#Xdefine Z_KIND_BOOL     1
+#Xdefine Z_KIND_INT      2
+#Xdefine Z_KIND_UINT     3
+#Xdefine Z_KIND_FLOAT    4
+#Xdefine Z_KIND_POINTER  5
+#Xdefine Z_KIND_ARRAY    6
+#Xdefine Z_KIND_STRUCT   7
+#Xdefine Z_KIND_UNION    8
+#Xdefine Z_KIND_ENUM     9
+#Xdefine Z_KIND_FUNCTION 10
+#Xdefine Z_KIND_OPAQUE   11
+
+#Xdefine Z_FLAG_CONST    1
+#Xdefine Z_FLAG_VOLATILE 2
+#Xdefine Z_FLAG_CHAR     4
+#Xdefine Z_FLAG_C_TYPE   8
+#Xdefine Z_FLAG_VARIADIC 16
+#Xdefine Z_FLAG_SHALLOW  32
+#Xdefine Z_FLAG_TUPLE    64
+#Xdefine Z_FLAG_SLICE    128
+
+struct Field;
+
+struct TypeInfo {
+    const char *name;       // Z type code, e.g. "i", "QKc", "TN1z4main_S5Point"
+    const char *display;    // human readable, e.g. "int", "const char *", "z::main::Point"
+    size_t size;
+    unsigned int align;
+    unsigned int kind;      // Z_KIND_*
+    unsigned int flags;     // Z_FLAG_*
+    unsigned int count;     // fields, enumerators, parameters or array length
+    const TypeInfo *elem;   // pointee, element, return or enum integer type
+    const Field *fields;    // members, enumerators or parameters
+};
+
+struct Field {
+    const char *name;
+    const TypeInfo *type;   // null for enumerators
+    size_t offset;          // byte offset; the value of an enumerator
+    unsigned int bit_offset;
+    unsigned int bit_width; // 0 unless the member is a bitfield
+    const char *tag;        // struct field tag (`json:"id"`), null if none
+};
+
+struct Any {
+    const TypeInfo *type;
+    void *data;
+};
+
+struct Args {
+    const Any *items;
+    size_t count;
+};
+
+// ---- Packs ----
+
+size_t Args::len() {
+    return self->count;
+}
+
+Any Args::at(size_t index) {
+    Any none = {null, null};
+    if (index >= self->count) return none;
+    return self->items[index];
+}
+
+// ---- Type queries ----
+
+int same(const TypeInfo *a, const TypeInfo *b) {
+    if (a == b) return 1;
+    if (!a || !b) return 0;
+    return cstring::strcmp(a->name, b->name) == 0;
+}
+
+// Whether `t` has the Z type code `code`, ignoring top-level const/volatile.
+int is(const TypeInfo *t, const char *code) {
+    if (!t) return 0;
+    const char *name = t->name;
+    while (*name == 'K' || *name == 'V') name++;
+    while (*code == 'K' || *code == 'V') code++;
+    return cstring::strcmp(name, code) == 0;
+}
+
+int is_integer(const TypeInfo *t) {
+    return t && (t->kind == Z_KIND_INT || t->kind == Z_KIND_UINT || t->kind == Z_KIND_BOOL || t->kind == Z_KIND_ENUM);
+}
+
+int is_float(const TypeInfo *t) {
+    return t && t->kind == Z_KIND_FLOAT;
+}
+
+int is_char(const TypeInfo *t) {
+    return t && (t->flags & Z_FLAG_CHAR) != 0;
+}
+
+// char * / const char * (also char arrays)
+int is_string(const TypeInfo *t) {
+    return t && (t->kind == Z_KIND_POINTER || t->kind == Z_KIND_ARRAY) && is_char(t->elem);
+}
+
+int is_record(const TypeInfo *t) {
+    return t && (t->kind == Z_KIND_STRUCT || t->kind == Z_KIND_UNION);
+}
+
+const char *type_name(const TypeInfo *t) {
+    return t ? t->display : "<none>";
+}
+
+const Field *field_info(const TypeInfo *t, const char *name) {
+    if (!t || !t->fields || !is_record(t)) return null;
+    for (unsigned int i = 0; i < t->count; i++) {
+        if (cstring::strcmp(t->fields[i].name, name) == 0) return &t->fields[i];
+    }
+    return null;
+}
+
+int is_bool(const TypeInfo *t) {
+    return t && t->kind == Z_KIND_BOOL;
+}
+
+int is_signed(const TypeInfo *t) {
+    if (t && t->kind == Z_KIND_ENUM) t = t->elem;
+    return t && (t->kind == Z_KIND_INT || t->kind == Z_KIND_FLOAT);
+}
+
+int is_pointer(const TypeInfo *t) {
+    return t && t->kind == Z_KIND_POINTER;
+}
+
+int is_array(const TypeInfo *t) {
+    return t && t->kind == Z_KIND_ARRAY;
+}
+
+int is_enum(const TypeInfo *t) {
+    return t && t->kind == Z_KIND_ENUM;
+}
+
+int is_struct(const TypeInfo *t) {
+    return t && t->kind == Z_KIND_STRUCT;
+}
+
+int is_union(const TypeInfo *t) {
+    return t && t->kind == Z_KIND_UNION;
+}
+
+int is_function(const TypeInfo *t) {
+    return t && t->kind == Z_KIND_FUNCTION;
+}
+
+int is_tuple(const TypeInfo *t) {
+    return t && (t->flags & Z_FLAG_TUPLE) != 0;
+}
+
+int is_const(const TypeInfo *t) {
+    return t && (t->flags & Z_FLAG_CONST) != 0;
+}
+
+// Whether the type was declared in C (a `c::` or bound header type).
+int is_c_type(const TypeInfo *t) {
+    return t && (t->flags & Z_FLAG_C_TYPE) != 0;
+}
+
+// The pointee of a pointer, element of an array, or underlying type of an enum.
+const TypeInfo *elem_type(const TypeInfo *t) {
+    return t ? t->elem : null;
+}
+
+// The TypeInfo of the first argument: `reflect::type_of(x)->display`.
+const TypeInfo *type_of(...args) {
+    return args.count ? args.items[0].type : null;
+}
+
+// Views `data` as a value of type `t`.
+Any make(const TypeInfo *t, void *data) {
+    Any out = {t, data};
+    return out;
+}
+
+// ---- Enums ----
+
+// The value of enumerator `i` of `t`. It is stored in Field::offset, a
+// size_t: on 32-bit targets extend it the way the underlying type does.
+static long long enumerator_value(const TypeInfo *t, unsigned int i) {
+    size_t raw = t->fields[i].offset;
+    if (sizeof(size_t) >= sizeof(long long)) return (long long)raw;
+    if (t->elem && t->elem->kind == Z_KIND_UINT) return (long long)(unsigned int)raw;
+    return (long long)(int)raw;
+}
+
+// The name of the enumerator of `t` with `value`, or null.
+const char *enum_name(const TypeInfo *t, long long value) {
+    if (!t || t->kind != Z_KIND_ENUM || !t->fields) return null;
+    for (unsigned int i = 0; i < t->count; i++) {
+        if (enumerator_value(t, i) == value) return t->fields[i].name;
+    }
+    return null;
+}
+
+// Looks up the enumerator `name` of `t`; returns 1 and stores its value if found.
+int enum_value(const TypeInfo *t, const char *name, long long *out) {
+    if (!t || t->kind != Z_KIND_ENUM || !t->fields || !name) return 0;
+    for (unsigned int i = 0; i < t->count; i++) {
+        if (cstring::strcmp(t->fields[i].name, name) == 0) {
+            if (out) *out = enumerator_value(t, i);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// ---- Field tags ----
+
+// Finds `key:"value"` in a tag string (Go struct tag syntax: space-separated
+// `key:"value"` pairs). Returns 1 and points `value`/`len` at the raw text
+// between the quotes; 0 if the key is absent.
+int tag_lookup(const char *tag, const char *key, const char **value, size_t *len) {
+    if (!tag || !key) return 0;
+    size_t klen = cstring::strlen(key);
+    const char *p = tag;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        const char *name = p;
+        while (*p && *p != ':' && *p != ' ' && *p != '"') p++;
+        size_t nlen = (size_t)(p - name);
+        if (*p != ':' || p[1] != '"') return 0;
+        p += 2;
+        const char *start = p;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1]) p++;
+            p++;
+        }
+        if (*p != '"') return 0;
+        if (nlen == klen && cstring::strncmp(name, key, klen) == 0) {
+            if (value) *value = start;
+            if (len) *len = (size_t)(p - start);
+            return 1;
+        }
+        p++;
+    }
+    return 0;
+}
+
+// Copies the value of `key` in the field's tag into `buf` (NUL-terminated,
+// truncated to `size`). Returns 1 if the key is present.
+int tag(const Field *f, const char *key, char *buf, size_t size) {
+    const char *v;
+    size_t n;
+    if (!f || !tag_lookup(f->tag, key, &v, &n)) {
+        if (buf && size) buf[0] = 0;
+        return 0;
+    }
+    if (buf && size) {
+        if (n >= size) n = size - 1;
+        cstring::memcpy(buf, v, n);
+        buf[n] = 0;
+    }
+    return 1;
+}
+
+// Whether the comma-separated tag value for `key` lists `option` after its
+// first element: `json:"id,omitempty"` has the option "omitempty".
+int tag_option(const Field *f, const char *key, const char *option) {
+    const char *v;
+    size_t n;
+    if (!f || !tag_lookup(f->tag, key, &v, &n)) return 0;
+    size_t olen = cstring::strlen(option);
+    const char *end = v + n;
+    const char *p = (const char *)cstring::memchr(v, ',', n);
+    while (p && p < end) {
+        p++;
+        const char *q = p;
+        while (q < end && *q != ',') q++;
+        if ((size_t)(q - p) == olen && cstring::strncmp(p, option, olen) == 0) return 1;
+        p = q;
+    }
+    return 0;
+}
+
+// ---- Values ----
+
+static unsigned long long load_bits(const void *data, size_t size) {
+    unsigned long long out = 0;
+    if (size > 8) size = 8;
+    cstring::memcpy(&out, data, size);
+    return out;
+}
+
+static long long sign_extend(unsigned long long v, size_t bits) {
+    if (bits == 0 || bits >= 64) return (long long)v;
+    unsigned long long sign = 1ULL << (bits - 1);
+    v &= (sign << 1) - 1;
+    return (long long)((v ^ sign) - sign);
+}
+
+double as_float(Any v);
+
+long long as_int(Any v) {
+    const TypeInfo *t = v.type;
+    if (!t || !v.data) return 0;
+    if (t->kind == Z_KIND_FLOAT) return (long long)as_float(v);
+    if (t->kind == Z_KIND_ENUM && t->elem) t = t->elem;
+    if (t->kind == Z_KIND_POINTER) return (long long)*(void **)v.data;
+    if (t->kind != Z_KIND_INT && t->kind != Z_KIND_UINT && t->kind != Z_KIND_BOOL) return 0;
+    unsigned long long bits = load_bits(v.data, t->size);
+    if (t->kind == Z_KIND_INT) return sign_extend(bits, t->size * 8);
+    return (long long)bits;
+}
+
+unsigned long long as_uint(Any v) {
+    const TypeInfo *t = v.type;
+    if (!t || !v.data) return 0;
+    if (t->kind == Z_KIND_ENUM && t->elem) t = t->elem;
+    if (t->kind == Z_KIND_UINT || t->kind == Z_KIND_BOOL || t->kind == Z_KIND_POINTER) {
+        return load_bits(v.data, t->size);
+    }
+    return (unsigned long long)as_int(v);
+}
+
+double as_float(Any v) {
+    const TypeInfo *t = v.type;
+    if (!t || !v.data) return 0.0;
+    if (t->kind == Z_KIND_FLOAT) {
+        if (t->size == sizeof(float)) return *(float *)v.data;
+        if (t->size == sizeof(double)) return *(double *)v.data;
+        return (double)*(long double *)v.data;
+    }
+    if (t->kind == Z_KIND_UINT || t->kind == Z_KIND_BOOL) return (double)as_uint(v);
+    return (double)as_int(v);
+}
+
+// The string a char pointer or char array holds, or null.
+const char *as_str(Any v) {
+    if (!v.data || !is_string(v.type)) return null;
+    if (v.type->kind == Z_KIND_ARRAY) return (const char *)v.data;
+    return *(const char **)v.data;
+}
+
+void *as_ptr(Any v) {
+    if (!v.type || !v.data || v.type->kind != Z_KIND_POINTER) return null;
+    return *(void **)v.data;
+}
+
+// The value a pointer points to; `<none>` for null or non-pointers.
+Any deref(Any v) {
+    Any none = {null, null};
+    if (!v.type || !v.data || v.type->kind != Z_KIND_POINTER || !v.type->elem) return none;
+    void *p = *(void **)v.data;
+    if (!p) return none;
+    Any out = {v.type->elem, p};
+    return out;
+}
+
+static void store_bits(void *data, size_t size, unsigned long long v) {
+    if (size > 8) size = 8;
+    cstring::memcpy(data, &v, size);
+}
+
+// Stores an integer into an integer, bool, enum, char or float value.
+// Returns 0 if `v` is not numeric or is read-only (null data).
+int set_int(Any v, long long value) {
+    const TypeInfo *t = v.type;
+    if (!t || !v.data) return 0;
+    if (t->kind == Z_KIND_ENUM && t->elem) t = t->elem;
+    if (t->kind == Z_KIND_FLOAT) {
+        if (t->size == sizeof(float)) *(float *)v.data = (float)value;
+        else if (t->size == sizeof(double)) *(double *)v.data = (double)value;
+        else *(long double *)v.data = (long double)value;
+        return 1;
+    }
+    if (t->kind == Z_KIND_BOOL) value = value != 0;
+    else if (t->kind != Z_KIND_INT && t->kind != Z_KIND_UINT) return 0;
+    store_bits(v.data, t->size, (unsigned long long)value);
+    return 1;
+}
+
+int set_uint(Any v, unsigned long long value) {
+    const TypeInfo *t = v.type;
+    if (t && t->kind == Z_KIND_FLOAT) {
+        if (!v.data) return 0;
+        if (t->size == sizeof(float)) *(float *)v.data = (float)value;
+        else if (t->size == sizeof(double)) *(double *)v.data = (double)value;
+        else *(long double *)v.data = (long double)value;
+        return 1;
+    }
+    return set_int(v, (long long)value);
+}
+
+int set_float(Any v, double value) {
+    const TypeInfo *t = v.type;
+    if (!t || !v.data) return 0;
+    if (t->kind == Z_KIND_FLOAT) {
+        if (t->size == sizeof(float)) *(float *)v.data = (float)value;
+        else if (t->size == sizeof(double)) *(double *)v.data = value;
+        else *(long double *)v.data = (long double)value;
+        return 1;
+    }
+    if (t->kind == Z_KIND_UINT) return set_uint(v, (unsigned long long)value);
+    return set_int(v, (long long)value);
+}
+
+int set_bool(Any v, int value) {
+    return set_int(v, value ? 1 : 0);
+}
+
+// Stores a pointer into a pointer value.
+int set_ptr(Any v, void *value) {
+    if (!v.type || !v.data || v.type->kind != Z_KIND_POINTER) return 0;
+    *(void **)v.data = value;
+    return 1;
+}
+
+// Stores `value` into a char pointer (the pointer itself, no copy) or copies it
+// into a char array (truncated, always NUL-terminated).
+int set_str(Any v, const char *value) {
+    if (!v.data || !is_string(v.type)) return 0;
+    if (v.type->kind == Z_KIND_POINTER) {
+        *(const char **)v.data = value;
+        return 1;
+    }
+    size_t cap = v.type->count;
+    if (!cap) return 0;
+    size_t n = value ? cstring::strlen(value) : 0;
+    if (n >= cap) n = cap - 1;
+    if (n) cstring::memcpy(v.data, value, n);
+    ((char *)v.data)[n] = 0;
+    return 1;
+}
+
+// Member `index` of a struct/union value. Bitfields have no address and come
+// back with a null `data`; use field_int() for those.
+Any field(Any v, size_t index) {
+    Any none = {null, null};
+    if (!v.data || !is_record(v.type) || !v.type->fields || index >= v.type->count) return none;
+    const Field *f = &v.type->fields[index];
+    Any out = {f->type, null};
+    if (!f->bit_width) out.data = (char *)v.data + f->offset;
+    return out;
+}
+
+Any field_named(Any v, const char *name) {
+    Any none = {null, null};
+    if (!v.data || !is_record(v.type) || !v.type->fields) return none;
+    for (unsigned int i = 0; i < v.type->count; i++) {
+        if (cstring::strcmp(v.type->fields[i].name, name) == 0) return field(v, i);
+    }
+    return none;
+}
+
+long long field_int(Any v, size_t index) {
+    if (!v.data || !is_record(v.type) || !v.type->fields || index >= v.type->count) return 0;
+    const Field *f = &v.type->fields[index];
+    if (!f->bit_width) return as_int(field(v, index));
+    size_t bytes = (f->bit_offset + f->bit_width + 7) / 8;
+    unsigned long long bits = load_bits((char *)v.data + f->offset, bytes) >> f->bit_offset;
+    if (f->bit_width < 64) bits &= (1ULL << f->bit_width) - 1;
+    if (f->type && f->type->kind == Z_KIND_INT) return sign_extend(bits, f->bit_width);
+    return (long long)bits;
+}
+
+// A `T[]` slice (pointer plus length).
+int is_slice(const TypeInfo *t) {
+    return t && (t->flags & Z_FLAG_SLICE) && t->fields && t->count == 2 && t->fields[0].type;
+}
+
+static void *slice_ptr(Any v) {
+    return *(void **)((char *)v.data + v.type->fields[0].offset);
+}
+
+// The number of elements of a slice value; 0 for other values.
+size_t slice_len(Any v) {
+    if (!v.data || !is_slice(v.type)) return 0;
+    return *(size_t *)((char *)v.data + v.type->fields[1].offset);
+}
+
+// Stores into member `index`, including bitfields.
+int set_field_int(Any v, size_t index, long long value) {
+    if (!v.data || !is_record(v.type) || !v.type->fields || index >= v.type->count) return 0;
+    const Field *f = &v.type->fields[index];
+    if (!f->bit_width) return set_int(field(v, index), value);
+    size_t bytes = (f->bit_offset + f->bit_width + 7) / 8;
+    char *at = (char *)v.data + f->offset;
+    unsigned long long word = load_bits(at, bytes);
+    unsigned long long mask = f->bit_width < 64 ? ((1ULL << f->bit_width) - 1) : ~0ULL;
+    word &= ~(mask << f->bit_offset);
+    word |= ((unsigned long long)value & mask) << f->bit_offset;
+    store_bits(at, bytes, word);
+    return 1;
+}
+
+// Element `index` of an array or slice value.
+Any elem(Any v, size_t index) {
+    Any none = {null, null};
+    if (v.data && is_slice(v.type)) {
+        const TypeInfo *et = v.type->fields[0].type->elem;
+        if (!et || index >= slice_len(v)) return none;
+        Any s = {et, (char *)slice_ptr(v) + index * et->size};
+        return s;
+    }
+    if (!v.data || !v.type || v.type->kind != Z_KIND_ARRAY || !v.type->elem) return none;
+    if (v.type->count && index >= v.type->count) return none;
+    Any out = {v.type->elem, (char *)v.data + index * v.type->elem->size};
+    return out;
+}
+
+// The number of elements of an array or slice value (0 for unsized arrays).
+size_t len(Any v) {
+    if (!v.type) return 0;
+    if (is_slice(v.type)) return slice_len(v);
+    if (v.type->kind == Z_KIND_ARRAY) return v.type->count;
+    return 0;
+}
+
+// ---- Output buffers ----
+
+struct Writer {
+    char *buf;
+    size_t size;
+    size_t len;
+};
+
+static void w_bytes(Writer *w, const char *text, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (w->len + 1 < w->size) w->buf[w->len] = text[i];
+        w->len++;
+    }
+    if (w->size) w->buf[w->len < w->size ? w->len : w->size - 1] = '\0';
+}
+
+static void w_str(Writer *w, const char *text) {
+    w_bytes(w, text, cstring::strlen(text));
+}
+
+static void w_char(Writer *w, char ch) {
+    w_bytes(w, &ch, 1);
+}
+
+static void w_fmt_ll(Writer *w, const char *spec, long long v) {
+    char tmp[64];
+    cstdio::snprintf(tmp, sizeof(tmp), spec, v);
+    w_str(w, tmp);
+}
+
+static void w_fmt_ull(Writer *w, const char *spec, unsigned long long v) {
+    char tmp[64];
+    cstdio::snprintf(tmp, sizeof(tmp), spec, v);
+    w_str(w, tmp);
+}
+
+static void w_quoted(Writer *w, const char *text, size_t max, char quote) {
+    w_char(w, quote);
+    for (size_t i = 0; i < max && text[i]; i++) {
+        char ch = text[i];
+        if (ch == '\n') w_str(w, "\\n");
+        else if (ch == '\t') w_str(w, "\\t");
+        else if (ch == '\\' || ch == quote) {
+            w_char(w, '\\');
+            w_char(w, ch);
+        } else w_char(w, ch);
+    }
+    w_char(w, quote);
+}
+
+// ---- Demangling ----
+
+struct Demangle {
+    const char *p;
+    const char *ns;
+    size_t ns_len;
+};
+
+static size_t dm_number(Demangle *d) {
+    size_t n = 0;
+    while (*d->p >= '0' && *d->p <= '9') n = n * 10 + (size_t)(*d->p++ - '0');
+    return n;
+}
+
+// N{len}{part}..._  or  N_ (the previous namespace)
+static void dm_namespace(Demangle *d, Writer *w) {
+    if (*d->p != 'N') return;
+    d->p++;
+    if (*d->p == '_') {
+        d->p++;
+    } else {
+        d->ns = d->p;
+        while (*d->p >= '0' && *d->p <= '9') {
+            size_t n = dm_number(d);
+            for (size_t i = 0; i < n && *d->p; i++) d->p++;
+        }
+        d->ns_len = (size_t)(d->p - d->ns);
+        if (*d->p == '_') d->p++;
+    }
+    const char *q = d->ns;
+    const char *end = d->ns + d->ns_len;
+    while (q && q < end) {
+        size_t n = 0;
+        while (q < end && *q >= '0' && *q <= '9') n = n * 10 + (size_t)(*q++ - '0');
+        w_bytes(w, q, n);
+        w_str(w, "::");
+        q += n;
+    }
+}
+
+static void dm_name(Demangle *d, Writer *w) {
+    size_t n = dm_number(d);
+    for (size_t i = 0; i < n && *d->p; i++) w_char(w, *d->p++);
+}
+
+static void dm_type(Demangle *d, Writer *w);
+
+static void dm_params(Demangle *d, Writer *w) {
+    w_char(w, '(');
+    int first = 1;
+    if (*d->p == 'v' && d->p[1] == 'E') d->p++;
+    while (*d->p && *d->p != 'E') {
+        if (!first) w_str(w, ", ");
+        first = 0;
+        dm_type(d, w);
+    }
+    if (*d->p == 'E') d->p++;
+    w_char(w, ')');
+}
+
+static void dm_type(Demangle *d, Writer *w) {
+    char ch = *d->p;
+    if (!ch) return;
+    d->p++;
+    switch (ch) {
+    case 'i': w_str(w, "int"); return;
+    case 'f': w_str(w, "float"); return;
+    case 'd': w_str(w, "double"); return;
+    case 'c': w_str(w, "char"); return;
+    case 'a': w_str(w, "signed char"); return;
+    case 'v': w_str(w, "void"); return;
+    case 'l': w_str(w, "long"); return;
+    case 'x': w_str(w, "long long"); return;
+    case 'g': w_str(w, "long double"); return;
+    case 's': w_str(w, "short"); return;
+    case 'b': w_str(w, "bool"); return;
+    case 'j': w_str(w, "va_list"); return;
+    case 'n': w_str(w, "__int128"); return;
+    case 'z': w_str(w, "..."); return;
+    case 'U': w_str(w, "unsigned "); dm_type(d, w); return;
+    case 'K': w_str(w, "const "); dm_type(d, w); return;
+    case 'V': w_str(w, "volatile "); dm_type(d, w); return;
+    case 'Q': dm_type(d, w); w_str(w, " *"); return;
+    case 'A': dm_type(d, w); w_str(w, "[]"); return;
+    case 'B': {
+        size_t n = dm_number(d);
+        dm_type(d, w);
+        w_fmt_ull(w, "[%llu]", n);
+        return;
+    }
+    case 'R': w_str(w, "result<"); dm_type(d, w); w_char(w, '>'); return;
+    case 'O': w_str(w, "option<"); dm_type(d, w); w_char(w, '>'); return;
+    case 'L': dm_type(d, w); w_str(w, "[:]"); return;
+    case 'W': {
+        w_char(w, '(');
+        int first = 1;
+        while (*d->p && *d->p != 'E') {
+            if (!first) w_str(w, ", ");
+            first = 0;
+            dm_type(d, w);
+        }
+        if (*d->p == 'E') d->p++;
+        w_char(w, ')');
+        return;
+    }
+    case 'Y':
+        w_str(w, "c::");
+        if (*d->p == 'N') d->p++;
+        dm_name(d, w);
+        return;
+    case 'T':
+        if (*d->p == 'N') {
+            dm_namespace(d, w);
+            if (*d->p == 'S') d->p++;
+        }
+        dm_name(d, w);
+        return;
+    case 'F':
+        // Function type: F{ret}P{params}E
+        dm_type(d, w);
+        if (*d->p == 'P') d->p++;
+        w_char(w, ' ');
+        dm_params(d, w);
+        return;
+    case 'u':
+        dm_name(d, w);
+        return;
+    }
+    w_char(w, '?');
+}
+
+// Writes the readable form of a Z symbol (`_ZN1z2io_F5printPiE`) or a Z type
+// code (`QKc`) into `buf` and returns the full length, like snprintf.
+size_t demangle(const char *mangled, char *buf, size_t size) {
+    Writer w = {buf, size, 0};
+    if (size) buf[0] = '\0';
+    Demangle d = {mangled, null, 0};
+    if (mangled[0] != '_' || mangled[1] != 'Z') {
+        dm_type(&d, &w);
+        return w.len;
+    }
+    d.p = mangled + 2;
+    char scope[256];
+    Writer sw = {scope, sizeof(scope), 0};
+    scope[0] = '\0';
+    dm_namespace(&d, &sw);
+    char kind = *d.p;
+    if (kind != 'F' && kind != 'S' && kind != 'G' && kind != 'D') {
+        w_str(&w, mangled);
+        return w.len;
+    }
+    d.p++;
+    char name[256];
+    Writer nw = {name, sizeof(name), 0};
+    name[0] = '\0';
+    dm_name(&d, &nw);
+    if (kind == 'F') {
+        // ret ns::name(params)
+        char ret[256];
+        Writer rw = {ret, sizeof(ret), 0};
+        ret[0] = '\0';
+        dm_type(&d, &rw);
+        if (*d.p == 'P') d.p++;
+        w_str(&w, ret);
+        w_char(&w, ' ');
+        w_str(&w, scope);
+        w_str(&w, name);
+        dm_params(&d, &w);
+    } else {
+        if (kind == 'S') w_str(&w, "struct ");
+        w_str(&w, scope);
+        w_str(&w, name);
+    }
+    return w.len;
+}
+
+// ---- Formatting ----
+
+static void write_value(Writer *w, Any v, int debug);
+
+static void write_record(Writer *w, Any v, int debug) {
+    const TypeInfo *t = v.type;
+    if (is_slice(t)) {
+        size_t n = slice_len(v);
+        const TypeInfo *et = t->fields[0].type->elem;
+        if (is_char(et) && et->size == 1) {
+            const char *s = (const char *)slice_ptr(v);
+            if (debug) w_quoted(w, s, n, '"');
+            else w_bytes(w, s, n);
+            return;
+        }
+        w_char(w, '[');
+        for (size_t i = 0; i < n; i++) {
+            if (i) w_str(w, ", ");
+            write_value(w, elem(v, i), 1);
+        }
+        w_char(w, ']');
+        return;
+    }
+    if ((t->flags & Z_FLAG_TUPLE) && t->fields) {
+        w_char(w, '(');
+        for (unsigned int i = 0; i < t->count; i++) {
+            if (i) w_str(w, ", ");
+            write_value(w, field(v, i), 1);
+        }
+        w_char(w, ')');
+        return;
+    }
+    w_str(w, t->display);
+    if (!t->fields) {
+        w_str(w, (t->flags & Z_FLAG_SHALLOW) ? " { .. }" : " {}");
+        return;
+    }
+    w_str(w, " { ");
+    for (unsigned int i = 0; i < t->count; i++) {
+        const Field *f = &t->fields[i];
+        if (i) w_str(w, ", ");
+        if (f->name[0]) {
+            w_str(w, f->name);
+            w_str(w, ": ");
+        }
+        if (f->bit_width) {
+            if (f->type && f->type->kind == Z_KIND_INT) w_fmt_ll(w, "%lld", field_int(v, i));
+            else w_fmt_ull(w, "%llu", (unsigned long long)field_int(v, i));
+        } else {
+            write_value(w, field(v, i), 1);
+        }
+    }
+    w_str(w, " }");
+}
+
+static void write_value(Writer *w, Any v, int debug) {
+    const TypeInfo *t = v.type;
+    if (!t || !v.data) {
+        w_str(w, "<none>");
+        return;
+    }
+    switch (t->kind) {
+    case Z_KIND_BOOL:
+        w_str(w, as_int(v) ? "true" : "false");
+        return;
+    case Z_KIND_INT:
+    case Z_KIND_UINT:
+        if (is_char(t) && t->size == 1) {
+            char ch = *(char *)v.data;
+            if (debug) w_quoted(w, &ch, 1, '\'');
+            else w_char(w, ch);
+            return;
+        }
+        if (t->kind == Z_KIND_INT) w_fmt_ll(w, "%lld", as_int(v));
+        else w_fmt_ull(w, "%llu", as_uint(v));
+        return;
+    case Z_KIND_FLOAT: {
+        char tmp[64];
+        cstdio::snprintf(tmp, sizeof(tmp), "%g", as_float(v));
+        w_str(w, tmp);
+        return;
+    }
+    case Z_KIND_ENUM: {
+        long long value = as_int(v);
+        for (unsigned int i = 0; t->fields && i < t->count; i++) {
+            if (enumerator_value(t, i) == value) {
+                w_str(w, t->fields[i].name);
+                return;
+            }
+        }
+        w_fmt_ll(w, "%lld", value);
+        return;
+    }
+    case Z_KIND_POINTER: {
+        void *p = *(void **)v.data;
+        if (is_string(t)) {
+            if (!p) w_str(w, "null");
+            else if (debug) w_quoted(w, (const char *)p, (size_t)-1, '"');
+            else w_str(w, (const char *)p);
+            return;
+        }
+        if (!p) {
+            w_str(w, "null");
+            return;
+        }
+        char tmp[32];
+        cstdio::snprintf(tmp, sizeof(tmp), "%p", p);
+        w_str(w, tmp);
+        return;
+    }
+    case Z_KIND_ARRAY:
+        if (is_string(t)) {
+            size_t n = t->count ? t->count : (size_t)-1;
+            if (debug) w_quoted(w, (const char *)v.data, n, '"');
+            else {
+                const char *s = (const char *)v.data;
+                size_t len = 0;
+                while (len < n && s[len]) len++;
+                w_bytes(w, s, len);
+            }
+            return;
+        }
+        w_char(w, '[');
+        for (unsigned int i = 0; i < t->count; i++) {
+            if (i) w_str(w, ", ");
+            write_value(w, elem(v, i), 1);
+        }
+        w_char(w, ']');
+        return;
+    case Z_KIND_STRUCT:
+        if (t->count >= 2 && cstring::strcmp(t->display, "z::string::String") == 0) {
+            // `{ char *data; size_t len; ... }`: written as its text
+            const char *s = *(const char **)((char *)v.data + t->fields[0].offset);
+            size_t n = *(size_t *)((char *)v.data + t->fields[1].offset);
+            if (debug) w_quoted(w, s ? s : "", s ? n : 0, '"');
+            else if (s) w_bytes(w, s, n);
+            return;
+        }
+        write_record(w, v, debug);
+        return;
+    case Z_KIND_UNION:
+        write_record(w, v, debug);
+        return;
+    }
+    w_char(w, '<');
+    w_str(w, t->display);
+    w_char(w, '>');
+}
+
+// Writes `v` as `{}` would. Returns the full length, like snprintf.
+size_t format_value(char *buf, size_t size, Any v) {
+    Writer w = {buf, size, 0};
+    if (size) buf[0] = '\0';
+    write_value(&w, v, 0);
+    return w.len;
+}
+
+// A parsed `{:...}` specification: `[[fill]align][sign][#][0][width][.precision][type]`.
+struct Spec {
+    char fill;
+    char align;      // '<', '>', '^' or 0 (numbers right, everything else left)
+    char sign;       // '+' or 0
+    int alt;         // '#': 0x/0o/0b prefixes
+    int zero;        // '0': pad numbers with zeros after the sign
+    int width;
+    int precision;   // -1 when not given
+    char type;       // 0, '?', 'x', 'X', 'o', 'b', 'e', 'E', 'f', 't'
+};
+
+static const char *parse_spec(const char *q, Spec *sp) {
+    sp->fill = ' ';
+    sp->align = 0;
+    sp->sign = 0;
+    sp->alt = 0;
+    sp->zero = 0;
+    sp->width = 0;
+    sp->precision = -1;
+    sp->type = 0;
+    if (*q && *q != '}' && (q[1] == '<' || q[1] == '>' || q[1] == '^')) {
+        sp->fill = *q;
+        sp->align = q[1];
+        q += 2;
+    } else if (*q == '<' || *q == '>' || *q == '^') {
+        sp->align = *q++;
+    }
+    if (*q == '+') sp->sign = *q++;
+    if (*q == '#') {
+        sp->alt = 1;
+        q++;
+    }
+    if (*q == '0') {
+        sp->zero = 1;
+        q++;
+    }
+    while (*q >= '0' && *q <= '9') sp->width = sp->width * 10 + (*q++ - '0');
+    if (*q == '.') {
+        q++;
+        sp->precision = 0;
+        while (*q >= '0' && *q <= '9') sp->precision = sp->precision * 10 + (*q++ - '0');
+    }
+    if (*q && *q != '}') sp->type = *q++;
+    return q;
+}
+
+static void w_radix(Writer *w, unsigned long long v, unsigned int base, int upper) {
+    char tmp[72];
+    int n = 0;
+    const char *digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    do {
+        tmp[n++] = digits[v % base];
+        v /= base;
+    } while (v);
+    while (n) w_char(w, tmp[--n]);
+}
+
+// Writes one argument with its spec (without padding).
+static void write_spec(Writer *w, Any v, Spec *sp, int *numeric) {
+    const TypeInfo *t = v.type;
+    char ty = sp->type;
+    *numeric = 0;
+    if (ty == 't') {
+        w_str(w, type_name(t));
+        return;
+    }
+    if (t && v.data && (t->kind == Z_KIND_INT || t->kind == Z_KIND_UINT || t->kind == Z_KIND_ENUM) &&
+        (ty == 'x' || ty == 'X' || ty == 'o' || ty == 'b')) {
+        *numeric = 1;
+        unsigned long long u = as_uint(v);
+        if (t->size < sizeof(unsigned long long)) u &= (1ULL << (t->size * 8)) - 1;
+        if (sp->alt) w_str(w, ty == 'o' ? "0o" : ty == 'b' ? "0b" : "0x");
+        w_radix(w, u, ty == 'o' ? 8 : ty == 'b' ? 2 : 16, ty == 'X');
+        return;
+    }
+    if (t && v.data && t->kind == Z_KIND_FLOAT) {
+        *numeric = 1;
+        double d = as_float(v);
+        char f[16];
+        char tmp[128];
+        int k = 0;
+        f[k++] = '%';
+        if (sp->sign) f[k++] = '+';
+        if (sp->precision >= 0) {
+            f[k++] = '.';
+            f[k++] = '*';
+        }
+        f[k++] = ty == 'e' || ty == 'E' || ty == 'f' ? ty : sp->precision >= 0 ? 'f' : 'g';
+        f[k] = 0;
+        if (sp->precision >= 0) cstdio::snprintf(tmp, sizeof(tmp), f, sp->precision, d);
+        else cstdio::snprintf(tmp, sizeof(tmp), f, d);
+        w_str(w, tmp);
+        return;
+    }
+    if (t && v.data && (t->kind == Z_KIND_INT || t->kind == Z_KIND_UINT) && !(is_char(t) && t->size == 1)) {
+        *numeric = 1;
+        if (t->kind == Z_KIND_INT) {
+            long long x = as_int(v);
+            if (sp->sign && x >= 0) w_char(w, '+');
+            w_fmt_ll(w, "%lld", x);
+        } else {
+            if (sp->sign) w_char(w, '+');
+            w_fmt_ull(w, "%llu", as_uint(v));
+        }
+        return;
+    }
+    if (sp->precision >= 0 && t && v.data && is_string(t) && ty != '?') {
+        const char *s = t->kind == Z_KIND_POINTER ? *(const char **)v.data : (const char *)v.data;
+        size_t n = 0;
+        while (s && n < (size_t)sp->precision && s[n]) n++;
+        if (s) w_bytes(w, s, n);
+        else w_str(w, "null");
+        return;
+    }
+    write_value(w, v, ty == '?');
+}
+
+static size_t utf8_width(const char *s, size_t n) {
+    size_t cols = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (((unsigned char)s[i] & 0xC0) != 0x80) cols++;
+    }
+    return cols;
+}
+
+// Placeholders: `{}` next argument, `{2}` argument 2, and after a colon a
+// spec `[[fill]align][+][#][0][width][.precision][type]`:
+//   `{:?}` debug form (quoted strings and chars), `{:t}` the type name,
+//   `{:x}`/`{:X}`/`{:o}`/`{:b}` radix, `{:e}`/`{:f}` floats,
+//   `{:>8}`, `{:-<10}`, `{:^6}` alignment, `{:08.3}` zero padding and precision.
+// `{{` and `}}` are literal braces.
+static void write_format(Writer *w, const char *fmt, Args args) {
+    size_t next = 0;
+    for (const char *p = fmt; *p; p++) {
+        if (*p == '{' && p[1] == '{') {
+            w_char(w, '{');
+            p++;
+            continue;
+        }
+        if (*p == '}' && p[1] == '}') {
+            w_char(w, '}');
+            p++;
+            continue;
+        }
+        if (*p != '{') {
+            w_char(w, *p);
+            continue;
+        }
+        const char *q = p + 1;
+        size_t index = next;
+        int explicit_index = 0;
+        if (*q >= '0' && *q <= '9') {
+            index = 0;
+            while (*q >= '0' && *q <= '9') index = index * 10 + (size_t)(*q++ - '0');
+            explicit_index = 1;
+        }
+        Spec sp;
+        parse_spec("}", &sp);
+        if (*q == ':') q = parse_spec(q + 1, &sp);
+        if (*q != '}') {
+            w_char(w, *p);
+            continue;
+        }
+        p = q;
+        if (!explicit_index) next++;
+        if (index >= args.count) {
+            w_str(w, "<missing>");
+            continue;
+        }
+        if (!sp.width) {
+            int numeric = 0;
+            write_spec(w, args.items[index], &sp, &numeric);
+            continue;
+        }
+        // Format into a scratch buffer, then pad it to the width.
+        char small[256];
+        Writer tw = {small, sizeof(small), 0};
+        small[0] = 0;
+        int numeric = 0;
+        write_spec(&tw, args.items[index], &sp, &numeric);
+        char *text = small;
+        if (tw.len >= sizeof(small)) {
+            text = (char *)z::malloc(tw.len + 1);
+            if (!text) continue;
+            Writer bw = {text, tw.len + 1, 0};
+            write_spec(&bw, args.items[index], &sp, &numeric);
+        }
+        size_t cols = utf8_width(text, tw.len);
+        size_t pad = (size_t)sp.width > cols ? (size_t)sp.width - cols : 0;
+        if (sp.zero && numeric && !sp.align) {
+            size_t lead = 0;
+            if (text[0] == '-' || text[0] == '+') lead = 1;
+            if (sp.alt && tw.len >= lead + 2 && text[lead] == '0' && (text[lead + 1] == 'x' || text[lead + 1] == 'o' || text[lead + 1] == 'b')) lead += 2;
+            w_bytes(w, text, lead);
+            for (size_t i = 0; i < pad; i++) w_char(w, '0');
+            w_bytes(w, text + lead, tw.len - lead);
+        } else {
+            char align = sp.align ? sp.align : numeric ? '>' : '<';
+            size_t before = align == '>' ? pad : align == '^' ? pad / 2 : 0;
+            for (size_t i = 0; i < before; i++) w_char(w, sp.fill);
+            w_bytes(w, text, tw.len);
+            for (size_t i = before; i < pad; i++) w_char(w, sp.fill);
+        }
+        if (text != small) z::free(text);
+    }
+}
+
+size_t format(char *buf, size_t size, const char *fmt, Args args) {
+    Writer w = {buf, size, 0};
+    if (size) buf[0] = '\0';
+    write_format(&w, fmt, args);
+    return w.len;
+}
+
+// Formats into a new heap string; release it with z::free.
+char *sformat(const char *fmt, Args args) {
+    size_t n = format(null, 0, fmt, args);
+    char *out = (char *)z::malloc(n + 1);
+    if (!out) return null;
+    format(out, n + 1, fmt, args);
+    return out;
+}

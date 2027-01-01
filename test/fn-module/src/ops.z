@@ -1,0 +1,17 @@
+ns ops;
+
+struct Op { fn<int(int, int)> apply; const char *name; };
+
+int fold(int[:] xs, int init, fn<int(int, int)> f) {
+    int acc = init;
+    for (int x in xs) acc = f(acc, x);
+    return acc;
+}
+
+generic<T> void each(T[:] xs, fn<void(T *)> f) {
+    for (T *p in xs) f(p);
+}
+
+inline int twice(fn<int(int)> f, int x) { return f(f(x)); }
+
+int run(Op op, int a, int b) { return op.apply(a, b); }

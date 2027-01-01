@@ -1,0 +1,586 @@
+ns zc::llvmobj;
+
+// Object emission for the LLVM backend.
+//
+// libclang (which zc already links) pulls libLLVM into the process, so the
+// LLVM C API is looked up at runtime with dlsym: no extra link dependency and
+// no LLVM headers are needed to build zc. zir_llvm.z hands over bitcode, which
+// LLVM loads without parsing text. When the API cannot be found (for example a
+// statically linked libclang) the bitcode is handed to `llc` instead.
+
+cdep "stdio.h";
+cdep "stdlib.h";
+cdep "string.h";
+cdep "dlfcn.h";
+cdep "clang-c/Index.h";
+
+import z;
+import z::string;
+import zc::mangle as ::;
+import zc::zir as ::;
+import zc::zir_llvm;
+import zc::zir_c;
+import zc::zir_opt;
+import zc::zir_nopt;
+import zc::native::x64;
+import zc::native::a64;
+import zc::zir_abi;
+import z::time;
+
+// Per-module phase times in microseconds, recorded when ZC_TIME is set:
+// 0 front end, 1 ZIR -> LLVM bitcode, 2 bitcode load, 3 verify, 4 optimize, 5 emit,
+// 6 ZIR optimization.
+static long long phase_us[7];
+static int timing_state = -1;
+
+void phase_reset() {
+    for (int i = 0; i < 7; i++) phase_us[i] = 0;
+}
+
+long long phase_get(int phase) { return phase_us[phase]; }
+
+int timing_enabled() {
+    if (timing_state < 0) {
+        const char *e = c::getenv("ZC_TIME");
+        timing_state = e && *e ? 1 : 0;
+    }
+    return timing_state;
+}
+
+time::Instant phase_start() { return time::Instant::now(); }
+
+void phase_end(int phase, time::Instant start) {
+    phase_us[phase] += start.elapsed().as_micros();
+}
+
+using namespace z;
+using namespace zc;
+
+typedef void *(*LlvmVoidFn)();
+typedef void (*LlvmInitFn)();
+typedef void (*LlvmVersionFn)(unsigned int *, unsigned int *, unsigned int *);
+typedef void *(*LlvmBufferFn)(const char *, size_t, const char *);
+typedef int (*LlvmParseFn)(void *, void *, void **, char **);
+typedef int (*LlvmVerifyFn)(void *, int, char **);
+typedef const char *(*LlvmGetTargetFn)(void *);
+typedef int (*LlvmTargetFromTripleFn)(const char *, void **, char **);
+typedef void *(*LlvmCreateTmFn)(void *, const char *, const char *, const char *, int, int, int);
+typedef void *(*LlvmUnaryFn)(void *);
+typedef void (*LlvmDisposeFn)(void *);
+typedef void (*LlvmSetLayoutFn)(void *, void *);
+typedef void *(*LlvmRunPassesFn)(void *, const char *, void *, void *);
+typedef char *(*LlvmErrorMessageFn)(void *);
+typedef int (*LlvmEmitFn)(void *, void *, const char *, int, char **);
+typedef int (*LlvmPrintFn)(void *, const char *, char **);
+typedef void (*LlvmParseOptionsFn)(int, const char **, const char *);
+
+// Entry points resolved from libLLVM at runtime.
+static int llvm_loaded;
+static int llvm_available;
+static int llvm_major;
+static LlvmVoidFn llvm_context_create;
+static LlvmDisposeFn llvm_context_dispose;
+static LlvmBufferFn llvm_buffer_copy;
+static LlvmParseFn llvm_parse_ir;
+static LlvmVerifyFn llvm_verify;
+static LlvmGetTargetFn llvm_get_target;
+static LlvmTargetFromTripleFn llvm_target_from_triple;
+static LlvmCreateTmFn llvm_create_tm;
+static LlvmDisposeFn llvm_dispose_tm;
+static LlvmUnaryFn llvm_create_layout;
+static LlvmDisposeFn llvm_dispose_layout;
+static LlvmSetLayoutFn llvm_set_layout;
+static LlvmVoidFn llvm_create_pb_options;
+static LlvmDisposeFn llvm_dispose_pb_options;
+static LlvmRunPassesFn llvm_run_passes;
+static LlvmErrorMessageFn llvm_error_message;
+static LlvmEmitFn llvm_emit_to_file;
+static LlvmDisposeFn llvm_dispose_module;
+static LlvmDisposeFn llvm_dispose_message;
+static LlvmPrintFn llvm_print_module;
+static LlvmParseOptionsFn llvm_parse_options;
+static int llvm_ipra;
+
+static void *llvm_sym(void *handle, const char *name) {
+    return c::dlsym(handle, name);
+}
+
+static void *llvm_open() {
+    void *self = c::dlopen(null, c::RTLD_LAZY);
+    if (self && c::dlsym(self, "LLVMContextCreate")) return self;
+    const char *names[] = {"libLLVM.so", "libLLVM.dylib", "libLLVM-C.so", "libLLVM-C.dylib", null};
+    for (int i = 0; names[i]; i++) {
+        void *handle = c::dlopen(names[i], c::RTLD_LAZY);
+        if (handle && c::dlsym(handle, "LLVMContextCreate")) return handle;
+    }
+    return null;
+}
+
+static void llvm_load() {
+    if (llvm_loaded) return;
+    llvm_loaded = 1;
+    // Forces the llc fallback, e.g. to test it or to work around a broken libLLVM.
+    const char *force_llc = c::getenv("ZC_LLVM_USE_LLC");
+    if (force_llc && *force_llc && c::strcmp(force_llc, "0") != 0) return;
+    void *h = llvm_open();
+    if (!h) return;
+    llvm_context_create = (LlvmVoidFn)llvm_sym(h, "LLVMContextCreate");
+    llvm_context_dispose = (LlvmDisposeFn)llvm_sym(h, "LLVMContextDispose");
+    llvm_buffer_copy = (LlvmBufferFn)llvm_sym(h, "LLVMCreateMemoryBufferWithMemoryRangeCopy");
+    llvm_parse_ir = (LlvmParseFn)llvm_sym(h, "LLVMParseIRInContext");
+    llvm_verify = (LlvmVerifyFn)llvm_sym(h, "LLVMVerifyModule");
+    llvm_get_target = (LlvmGetTargetFn)llvm_sym(h, "LLVMGetTarget");
+    llvm_target_from_triple = (LlvmTargetFromTripleFn)llvm_sym(h, "LLVMGetTargetFromTriple");
+    llvm_create_tm = (LlvmCreateTmFn)llvm_sym(h, "LLVMCreateTargetMachine");
+    llvm_dispose_tm = (LlvmDisposeFn)llvm_sym(h, "LLVMDisposeTargetMachine");
+    llvm_create_layout = (LlvmUnaryFn)llvm_sym(h, "LLVMCreateTargetDataLayout");
+    llvm_dispose_layout = (LlvmDisposeFn)llvm_sym(h, "LLVMDisposeTargetData");
+    llvm_set_layout = (LlvmSetLayoutFn)llvm_sym(h, "LLVMSetModuleDataLayout");
+    llvm_create_pb_options = (LlvmVoidFn)llvm_sym(h, "LLVMCreatePassBuilderOptions");
+    llvm_dispose_pb_options = (LlvmDisposeFn)llvm_sym(h, "LLVMDisposePassBuilderOptions");
+    llvm_run_passes = (LlvmRunPassesFn)llvm_sym(h, "LLVMRunPasses");
+    llvm_error_message = (LlvmErrorMessageFn)llvm_sym(h, "LLVMGetErrorMessage");
+    llvm_emit_to_file = (LlvmEmitFn)llvm_sym(h, "LLVMTargetMachineEmitToFile");
+    llvm_dispose_module = (LlvmDisposeFn)llvm_sym(h, "LLVMDisposeModule");
+    llvm_dispose_message = (LlvmDisposeFn)llvm_sym(h, "LLVMDisposeMessage");
+    llvm_print_module = (LlvmPrintFn)llvm_sym(h, "LLVMPrintModuleToFile");
+    llvm_parse_options = (LlvmParseOptionsFn)llvm_sym(h, "LLVMParseCommandLineOptions");
+    LlvmVersionFn version = (LlvmVersionFn)llvm_sym(h, "LLVMGetVersion");
+    if (!llvm_context_create || !llvm_context_dispose || !llvm_buffer_copy || !llvm_parse_ir || !llvm_verify ||
+        !llvm_get_target || !llvm_target_from_triple || !llvm_create_tm || !llvm_dispose_tm || !llvm_create_layout ||
+        !llvm_dispose_layout || !llvm_set_layout || !llvm_create_pb_options || !llvm_dispose_pb_options ||
+        !llvm_run_passes || !llvm_error_message || !llvm_emit_to_file || !llvm_dispose_module || !llvm_dispose_message ||
+        !llvm_print_module ||
+        !version) {
+        return;
+    }
+    unsigned int major = 0, minor = 0, patch = 0;
+    version(&major, &minor, &patch);
+    llvm_major = (int)major;
+    const char *targets[] = {"X86", "AArch64", "ARM", "RISCV", "PowerPC", "Mips", "SystemZ", "LoongArch",
+                             "Sparc", "WebAssembly", null};
+    const char *parts[] = {"TargetInfo", "Target", "TargetMC", "AsmPrinter", null};
+    for (int t = 0; targets[t]; t++) {
+        for (int p = 0; parts[p]; p++) {
+            char name[128];
+            c::snprintf(name, sizeof(name), "LLVMInitialize%s%s", targets[t], parts[p]);
+            LlvmInitFn init = (LlvmInitFn)llvm_sym(h, name);
+            if (init) init();
+        }
+    }
+    llvm_available = 1;
+}
+
+// Major version of the `llc` on PATH, or 0.
+static int llc_major() {
+    void *pipe = c::popen("llc --version 2>/dev/null", "r");
+    if (!pipe) return 0;
+    char line[512];
+    int major = 0;
+    while (c::fgets(line, sizeof(line), pipe)) {
+        char *at = c::strstr(line, "LLVM version ");
+        if (at) {
+            major = c::atoi(at + 13);
+            break;
+        }
+    }
+    c::pclose(pipe);
+    return major;
+}
+
+// -O3 enables LLVM's interprocedural register allocation on x86-64. Other
+// targets are left out: LLVM 23 crashes emitting an unused internal function
+// with IPRA on AArch64, RISC-V and arm64 Apple.
+static int use_ipra(const char *triple, int opt_level) {
+    return opt_level >= 3 && c::strncmp(triple, "x86_64", 6) == 0;
+}
+
+static int llvm_major_version() {
+    llvm_load();
+    if (llvm_available) return llvm_major;
+    return llc_major();
+}
+
+static char *llvm_take_message(char *msg) {
+    char *out = string::dup(msg ? msg : "unknown error");
+    if (msg) llvm_dispose_message(msg);
+    return out;
+}
+
+// Subtarget features clang enables by default for a triple. LLVM's own
+// defaults are minimal (e.g. soft-float RV64I), which would not match the
+// ABI of objects from the system C compiler.
+static const char *default_features(const char *triple) {
+    if (c::strncmp(triple, "riscv64", 7) == 0) return "+m,+a,+f,+d,+c,+zicsr,+zifencei";
+    int hf = c::strstr(triple, "hf") != null;
+    if (c::strncmp(triple, "armv7", 5) == 0 || c::strncmp(triple, "thumbv7", 7) == 0) {
+        return hf ? "+vfp2,+vfp3,+fp64,+d32,+neon,+read-tp-tpidruro" : "+read-tp-tpidruro";
+    }
+    if ((c::strncmp(triple, "arm-", 4) == 0 || c::strncmp(triple, "armv6", 5) == 0) && hf) return "+vfp2,+fp64,+strict-align";
+    return "";
+}
+
+// CPU clang picks by default for a triple.
+static const char *default_cpu(const char *triple) {
+    if (c::strncmp(triple, "i686", 4) == 0) return "pentium4";
+    if (c::strncmp(triple, "arm-", 4) == 0 || c::strncmp(triple, "armv6", 5) == 0) return "arm1176jzf-s";
+    return "generic";
+}
+
+static result<void *> emit_in_process(const unsigned char *bc, size_t bc_size, const char *obj_path, int opt_level,
+                                      const char *ll_path) {
+    void *ctx = llvm_context_create();
+    void *buffer = llvm_buffer_copy((const char *)bc, bc_size, "zc-module");
+    void *module = null;
+    char *msg = null;
+    time::Instant t0 = phase_start();
+    int parse_failed = llvm_parse_ir(ctx, buffer, &module, &msg);
+    phase_end(2, t0);
+    if (parse_failed) {
+        llvm_context_dispose(ctx);
+        mangle::StrBuf out; out.init();
+        out.push("internal error: LLVM rejected the generated bitcode: ");
+        char *text = llvm_take_message(msg);
+        out.push(text);
+        z::free(text);
+        return err(out.take());
+    }
+    t0 = phase_start();
+    int verify_failed = llvm_verify(module, 2, &msg);
+    phase_end(3, t0);
+    if (verify_failed) {
+        mangle::StrBuf out; out.init();
+        out.push("internal error: generated IR failed verification: ");
+        char *text = llvm_take_message(msg);
+        out.push(text);
+        z::free(text);
+        llvm_dispose_module(module);
+        llvm_context_dispose(ctx);
+        return err(out.take());
+    }
+    if (msg) llvm_dispose_message(msg);
+    msg = null;
+    if (ll_path) {
+        if (llvm_print_module(module, ll_path, &msg)) {
+            char *text = llvm_take_message(msg);
+            z::free(text);
+            llvm_dispose_module(module);
+            llvm_context_dispose(ctx);
+            return err("failed to write LLVM IR file");
+        }
+        if (msg) llvm_dispose_message(msg);
+        msg = null;
+    }
+    const char *triple = llvm_get_target(module);
+    void *target = null;
+    if (llvm_target_from_triple(triple, &target, &msg)) {
+        mangle::StrBuf out; out.init();
+        out.push("LLVM has no target for '");
+        out.push(triple);
+        out.push("': ");
+        char *text = llvm_take_message(msg);
+        out.push(text);
+        z::free(text);
+        llvm_dispose_module(module);
+        llvm_context_dispose(ctx);
+        return err(out.take());
+    }
+    int level = opt_level < 0 ? 0 : (opt_level > 3 ? 3 : opt_level);
+    // The C API has no target option for IPRA, and LLVM's option parser accepts
+    // it only once per process (which compiles for one target and level).
+    if (use_ipra(triple, level) && !llvm_ipra && llvm_parse_options) {
+        const char *argv[2] = {"zc", "-enable-ipra"};
+        llvm_parse_options(2, argv, null);
+        llvm_ipra = 1;
+    }
+    // Reloc mode PIC keeps objects valid for PIE executables and dylibs.
+    void *tm = llvm_create_tm(target, triple, default_cpu(triple), default_features(triple), level, 2, 0);
+    void *layout = llvm_create_layout(tm);
+    llvm_set_layout(module, layout);
+    if (level > 0) {
+        char passes[32];
+        c::snprintf(passes, sizeof(passes), "default<O%d>", level);
+        void *options = llvm_create_pb_options();
+        t0 = phase_start();
+        void *failure = llvm_run_passes(module, passes, tm, options);
+        phase_end(4, t0);
+        llvm_dispose_pb_options(options);
+        if (failure) {
+            char *text = llvm_error_message(failure);
+            mangle::StrBuf out; out.init();
+            out.push("LLVM optimization failed: ");
+            out.push(text ? text : "unknown error");
+            if (text) llvm_dispose_message(text);
+            llvm_dispose_layout(layout);
+            llvm_dispose_tm(tm);
+            llvm_dispose_module(module);
+            llvm_context_dispose(ctx);
+            return err(out.take());
+        }
+    }
+    t0 = phase_start();
+    int failed = llvm_emit_to_file(tm, module, obj_path, 1, &msg);
+    phase_end(5, t0);
+    llvm_dispose_layout(layout);
+    llvm_dispose_tm(tm);
+    llvm_dispose_module(module);
+    llvm_context_dispose(ctx);
+    if (failed) {
+        mangle::StrBuf out; out.init();
+        out.push("LLVM code generation failed: ");
+        char *text = llvm_take_message(msg);
+        out.push(text);
+        z::free(text);
+        return err(out.take());
+    }
+    if (msg) llvm_dispose_message(msg);
+    return ok(null);
+}
+
+static int write_bytes(const char *path, const void *data, size_t n) {
+    void *f = c::fopen(path, "wb");
+    if (!f) return 0;
+    int good = c::fwrite(data, 1, n, f) == n;
+    if (c::fclose(f) != 0) good = 0;
+    return good;
+}
+
+static int write_text(const char *path, const char *text) {
+    return write_bytes(path, text, c::strlen(text));
+}
+
+// Runs a shell command; its output becomes the error on failure.
+static result<void *> run_tool(char *full, const char *missing) {
+    void *pipe = c::popen(full, "r");
+    z::free(full);
+    if (!pipe) return err(missing);
+    mangle::StrBuf out; out.init();
+    char line[4096];
+    while (c::fgets(line, sizeof(line), pipe)) out.push(line);
+    int status = c::pclose(pipe);
+    if (status != 0) {
+        if (!out.len) out.push(missing);
+        return err(out.take());
+    }
+    out.drop();
+    return ok(null);
+}
+
+static result<void *> emit_with_llc(const unsigned char *bc, size_t bc_size, const char *triple,
+                                    const char *obj_path, int opt_level, const char *ll_path) {
+    mangle::StrBuf bcp; bcp.init();
+    bcp.push(obj_path);
+    bcp.push(".bc");
+    char *bc_path = bcp.take();
+    if (!write_bytes(bc_path, bc, bc_size)) {
+        z::free(bc_path);
+        return err("failed to write LLVM bitcode for llc");
+    }
+    if (ll_path) {
+        mangle::StrBuf dis; dis.init();
+        dis.push("llvm-dis \"");
+        dis.push(bc_path);
+        dis.push("\" -o \"");
+        dis.push(ll_path);
+        dis.push("\" 2>&1");
+        result<void *> r = run_tool(dis.take(), "failed to run llvm-dis to write the LLVM IR file");
+        if (r.error) {
+            c::remove(bc_path);
+            z::free(bc_path);
+            return r;
+        }
+    }
+    mangle::StrBuf cmd; cmd.init();
+    char level[8];
+    c::snprintf(level, sizeof(level), "-O%d", opt_level < 0 ? 0 : (opt_level > 3 ? 3 : opt_level));
+    cmd.push("llc -filetype=obj -relocation-model=pic -mcpu=");
+    cmd.push(default_cpu(triple));
+    cmd.push(" ");
+    cmd.push(level);
+    if (use_ipra(triple, opt_level)) cmd.push(" -enable-ipra");
+    const char *features = default_features(triple);
+    if (*features) {
+        cmd.push(" -mattr=");
+        cmd.push(features);
+    }
+    cmd.push(" \"");
+    cmd.push(bc_path);
+    cmd.push("\" -o \"");
+    cmd.push(obj_path);
+    cmd.push("\" 2>&1");
+    result<void *> r = run_tool(cmd.take(), "llc failed (the LLVM backend needs libLLVM or llc)");
+    c::remove(bc_path);
+    z::free(bc_path);
+    return r;
+}
+
+static result<void *> llvm_compile_module(ZMod *m, const char *source_name, const char *obj_path, int opt_level,
+                                          const char *ll_path);
+
+// Optimizes a module built by the typed front end, then writes its textual
+// ZIR when asked to.
+// `native_level` >= 1 also runs the native backend's own optimizer.
+static result<void *> save_zir(ZMod *m, const char *zir_path, int native_level) {
+    time::Instant t0 = phase_start();
+    char *bad = zir_opt::zir_optimize(m);
+    if (!bad) bad = zir_nopt::zir_optimize_native(m, native_level);
+    phase_end(6, t0);
+    if (bad) {
+        if (zir_path) {
+            char *text = zir_print(m);
+            write_text(zir_path, text);
+            z::free(text);
+        }
+        mangle::StrBuf msg; msg.init();
+        msg.push("internal error: the ZIR optimizer produced invalid ZIR: ");
+        msg.push(bad);
+        z::free(bad);
+        return err(msg.take());
+    }
+    if (!zir_path) return ok(null);
+    char *text = zir_print(m);
+    int good = write_text(zir_path, text);
+    z::free(text);
+    if (!good) return err("failed to write ZIR file");
+    return ok(null);
+}
+
+// Compiles a module produced by the typed front end (takes ownership).
+result<void *> llvm_compile_zmod(ZMod *m, const char *source_name, const char *obj_path, int opt_level,
+                                 const char *ll_path, const char *zir_path) {
+    if (llvm_major_version() == 0) {
+        zir_module_free(m);
+        return err("the LLVM backend needs the LLVM C API (libLLVM) or llc; neither was found");
+    }
+    result<void *> saved = save_zir(m, zir_path, 0);
+    if (saved.error) {
+        zir_module_free(m);
+        return saved;
+    }
+    return llvm_compile_module(m, source_name, obj_path, opt_level, ll_path);
+}
+
+// Compiles a typed-front-end module with the native backend: no LLVM, the
+// object file is written directly (takes ownership).
+result<void *> native_compile_zmod(ZMod *m, const char *source_name, const char *obj_path, int opt_level,
+                                   const char *zir_path) {
+    result<void *> saved = save_zir(m, zir_path, opt_level);
+    if (saved.error) {
+        zir_module_free(m);
+        return saved;
+    }
+    if (!zir_abi::native_target_supported(m->triple)) {
+        mangle::StrBuf out; out.init();
+        out.push("the native backend does not support target '");
+        out.push(m->triple);
+        out.push("' (it handles x86-64 and AArch64 on ELF, COFF and Mach-O); use --backend=llvm");
+        zir_module_free(m);
+        return err(out.take());
+    }
+    char *error = null;
+    size_t size = 0;
+    time::Instant t0 = phase_start();
+    int tgt = zir_abi::abi_target(m->triple);
+    unsigned char *obj = tgt == zir_abi::TGT_AAPCS64 || tgt == zir_abi::TGT_DARWIN64 ? a64::zir_to_a64(m, opt_level, &size, &error)
+                                                                  : x64::zir_to_x64(m, opt_level, &size, &error);
+    phase_end(1, t0);
+    zir_module_free(m);
+    if (!obj) {
+        mangle::StrBuf out; out.init();
+        out.push(error ? error : "native code generation failed");
+        if (error && c::strncmp(error, "internal error", 14) == 0) {
+            out.push("\n  while compiling ");
+            out.push(source_name);
+        }
+        if (error) z::free(error);
+        return err(out.take());
+    }
+    int good = write_bytes(obj_path, obj, size);
+    z::free(obj);
+    if (!good) return err("failed to write object file");
+    return ok(null);
+}
+
+// Lowers a typed-front-end module to self-contained C (takes ownership).
+result<void *> zir_zmod_to_c(ZMod *m, const char *out_c, const char *zir_path) {
+    result<void *> saved = save_zir(m, zir_path, 0);
+    if (saved.error) {
+        zir_module_free(m);
+        return saved;
+    }
+    char *error = null;
+    char *text = zir_c::zir_to_c(m, &error);
+    zir_module_free(m);
+    if (!text) return err(error ? error : string::dup("C code generation failed"));
+    int good = write_text(out_c, text);
+    z::free(text);
+    if (!good) return err("failed to write generated C file");
+    return ok(null);
+}
+
+static result<void *> llvm_compile_module(ZMod *m, const char *source_name, const char *obj_path, int opt_level,
+                                          const char *ll_path) {
+    int major = llvm_major_version();
+    char *error = null;
+    size_t bc_size = 0;
+    char *triple = string::dup(m->triple);
+    time::Instant t0 = phase_start();
+    unsigned char *bc = zir_llvm::zir_to_llvm(m, major, opt_level, &bc_size, &error);
+    phase_end(1, t0);
+    zir_module_free(m);
+    if (!bc) {
+        z::free(triple);
+        return err(error ? error : string::dup("LLVM code generation failed"));
+    }
+    result<void *> emitted = llvm_available ? emit_in_process(bc, bc_size, obj_path, opt_level, ll_path)
+                                                : emit_with_llc(bc, bc_size, triple, obj_path, opt_level, ll_path);
+    z::free(triple);
+    if (emitted.error && emitted.errmsg && c::strncmp(emitted.errmsg, "internal error", 14) == 0) {
+        // Keep the rejected bitcode around so the bug can be reported and inspected.
+        mangle::StrBuf dump; dump.init();
+        dump.push(obj_path);
+        dump.push(".bc");
+        char *dump_path = dump.take();
+        write_bytes(dump_path, bc, bc_size);
+        mangle::StrBuf out; out.init();
+        out.push(emitted.errmsg);
+        out.push("\n  while compiling ");
+        out.push(source_name);
+        out.push(" (bitcode saved to ");
+        out.push(dump_path);
+        out.push(")");
+        z::free(dump_path);
+        z::free(bc);
+        return err(out.take());
+    }
+    z::free(bc);
+    return emitted;
+}
+
+typedef char *(*LlvmTripleFn)();
+
+// The host target triple as LLVM spells it (e.g. x86_64-pc-linux-gnu), or the
+// C compiler's `-dumpmachine` when libLLVM is unavailable. Package caches and
+// prebuilt package targets are keyed by it.
+char *host_triple() {
+    void *h = llvm_open();
+    if (h) {
+        LlvmTripleFn fn = (LlvmTripleFn)llvm_sym(h, "LLVMGetDefaultTargetTriple");
+        LlvmDisposeFn dispose = (LlvmDisposeFn)llvm_sym(h, "LLVMDisposeMessage");
+        if (fn) {
+            char *t = fn();
+            char *out = string::dup(t);
+            if (dispose) dispose(t);
+            return out;
+        }
+    }
+    void *p = c::popen("cc -dumpmachine 2>/dev/null", "r");
+    char buf[256] = "";
+    if (p) {
+        if (!c::fgets(buf, sizeof(buf), p)) buf[0] = '\0';
+        c::pclose(p);
+    }
+    size_t n = c::strlen(buf);
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+    return string::dup(n ? buf : "unknown");
+}

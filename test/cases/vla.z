@@ -1,0 +1,54 @@
+// @backends: llvm c native
+import z::io;
+
+long sum2d(int r, int k, int (*m)[k]) {
+    long s = 0;
+    for (int i = 0; i < r; i++)
+        for (int j = 0; j < k; j++) s += m[i][j];
+    return s;
+}
+
+int c::main() {
+    int n = 5;
+    int a[n];
+    for (int i = 0; i < n; i++) a[i] = i * i;
+    n = 100;
+    io::printf("%d %d %d\n", (int)sizeof(a), (int)(sizeof a / sizeof a[0]), a[4]);
+
+    int rows = 3, cols = 4;
+    int m[rows][cols];
+    for (int i = 0; i < rows; i++)
+        for (int j = 0; j < cols; j++) m[i][j] = i * 10 + j;
+    io::printf("%d %d %d %ld\n", (int)sizeof(m), (int)sizeof(m[0]), m[2][3], sum2d(rows, cols, m));
+
+    int (*p)[cols] = m;
+    p++;
+    io::printf("%d %d\n", (*p)[1], (int)(p - m));
+
+    typedef double row[cols];
+    cols = 1;
+    row r;
+    r[3] = 1.5;
+    io::printf("%d %.1f\n", (int)sizeof(row), r[3]);
+
+    // A VLA in a loop releases its stack every iteration.
+    long total = 0;
+    for (int it = 0; it < 100000; it++) {
+        char buf[1000 + it % 7];
+        buf[0] = (char)(it & 1);
+        if (it == 5) continue;
+        if (it == 99990) break;
+        total += buf[0] + (long)sizeof(buf) - 1000;
+    }
+    io::printf("%ld\n", total);
+
+    int k = 3;
+    io::printf("%d\n", (int)sizeof(int[k + 1]));
+    {
+        defer io::printf("deferred\n");
+        int z[k];
+        z[0] = 42;
+        io::printf("%d\n", z[0]);
+    }
+    return 0;
+}

@@ -1,0 +1,4 @@
+// @error
+// @backends: llvm c native
+struct P { int x; };
+int c::main() { P p; return p.y; }

@@ -1,0 +1,3 @@
+error: `z::string::String` passed to a C variadic parameter is not converted
+the struct itself would be passed
+  = help: convert it explicitly: `(const char *)...`

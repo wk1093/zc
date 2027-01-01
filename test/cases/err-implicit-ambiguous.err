@@ -1,0 +1,4 @@
+error: ambiguous implicit conversion from `double` to `Meters`
+note: candidate `from_double` takes `double`
+note: candidate `from_double_too` takes `double`
+  = help: call the conversion you want explicitly

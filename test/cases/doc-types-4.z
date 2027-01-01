@@ -1,0 +1,13 @@
+// From docs/types.md, example 4.
+import z;
+import z::io;
+import z::vec;
+
+int c::main() {
+    vec::Vec<int> v = vec::Vec<int>::new();
+    v.push(10);
+    v.push(20);
+    for (size_t i = 0; i < v.length; i++) io::println("{}", v.get(i));
+    v.free();
+    return 0;
+}

@@ -1,0 +1,925 @@
+// YAML for Z values and serial::Node trees.
+//
+//     char *text = yaml::encode(config);
+//     Config back = {};
+//     if (!yaml::decode(text, &back)) io::eprintf("%s\n", serial::last_error());
+//
+// Struct fields use their `yaml:"..."` tags. The reader handles the YAML that
+// configuration files use: block mappings and sequences, flow collections
+// (`[a, b]`, `{k: v}`), plain, single- and double-quoted scalars, literal (`|`)
+// and folded (`>`) block scalars, comments and a leading `---`. Scalars are
+// resolved with the YAML 1.2 core schema. Anchors, aliases, tags and
+// multi-document streams are not supported.
+ns z::yaml;
+
+import z;
+import z::reflect;
+import z::serial;
+import z::string;
+import cstring;
+import cstdio;
+import cstdlib;
+
+// ---- Scalar resolution (YAML 1.2 core schema) ----
+
+static int is_digit(char c) {
+    return c >= '0' && c <= '9';
+}
+
+static int eq(const char *s, size_t n, const char *word) {
+    return cstring::strlen(word) == n && cstring::strncmp(s, word, n) == 0;
+}
+
+static int is_float_text(const char *s, size_t n) {
+    size_t i = 0;
+    if (i < n && (s[i] == '+' || s[i] == '-')) i++;
+    size_t digits = 0;
+    while (i < n && is_digit(s[i])) { i++; digits++; }
+    if (i < n && s[i] == '.') {
+        i++;
+        while (i < n && is_digit(s[i])) { i++; digits++; }
+    }
+    if (!digits) return 0;
+    if (i < n && (s[i] == 'e' || s[i] == 'E')) {
+        i++;
+        if (i < n && (s[i] == '+' || s[i] == '-')) i++;
+        size_t ed = 0;
+        while (i < n && is_digit(s[i])) { i++; ed++; }
+        if (!ed) return 0;
+    }
+    return i == n;
+}
+
+// The node a plain (unquoted) scalar stands for.
+static serial::Node *resolve(const char *s, size_t n) {
+    if (n == 0 || eq(s, n, "~") || eq(s, n, "null") || eq(s, n, "Null") || eq(s, n, "NULL")) return serial::new_null();
+    if (eq(s, n, "true") || eq(s, n, "True") || eq(s, n, "TRUE")) return serial::new_bool(1);
+    if (eq(s, n, "false") || eq(s, n, "False") || eq(s, n, "FALSE")) return serial::new_bool(0);
+    const char *u = s;
+    size_t un = n;
+    int neg = 0;
+    if (un && (u[0] == '+' || u[0] == '-')) {
+        neg = u[0] == '-';
+        u++;
+        un--;
+    }
+    if (eq(u, un, ".inf") || eq(u, un, ".Inf") || eq(u, un, ".INF")) {
+        double zero = 0.0;
+        return serial::new_float(neg ? -1.0 / zero : 1.0 / zero);
+    }
+    if (eq(s, n, ".nan") || eq(s, n, ".NaN") || eq(s, n, ".NAN")) {
+        double zero = 0.0;
+        return serial::new_float(zero / zero);
+    }
+    int digits_only = un > 0;
+    for (size_t i = 0; i < un; i++) if (!is_digit(u[i])) digits_only = 0;
+    int prefixed = n > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'o');
+    if (digits_only || prefixed) {
+        long long v;
+        int uns;
+        if (serial::parse_integer(s, n, 0, &v, &uns)) {
+            serial::Node *node = serial::new_int(v);
+            node->is_unsigned = uns;
+            return node;
+        }
+    }
+    if (is_float_text(s, n)) {
+        char tmp[128];
+        if (n < sizeof(tmp)) {
+            cstring::memcpy(tmp, s, n);
+            tmp[n] = 0;
+            return serial::new_float(cstdlib::strtod(tmp, null));
+        }
+    }
+    return serial::new_string_n(s, n);
+}
+
+// ---- Writing ----
+
+static int plain_ok(const char *s, size_t n) {
+    if (!n) return 0;
+    if (cstring::strchr("-?:,[]{}#&*!|>'\"%@` \t", s[0])) {
+        // `-x` and `:x` are plain when followed by a non-space, but quoting is simpler.
+        return 0;
+    }
+    if (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == ':') return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c == 0x7f) return 0;
+        if (c == ':' && i + 1 < n && s[i + 1] == ' ') return 0;
+        if (c == '#' && i && s[i - 1] == ' ') return 0;
+        if (c == ',' || c == '[' || c == ']' || c == '{' || c == '}') return 0;
+    }
+    serial::Node *r = resolve(s, n);
+    int is_str = r->kind == serial::SERIAL_STRING;
+    r->free();
+    return is_str;
+}
+
+static void write_quoted(string::String *out, const char *s, size_t n) {
+    out->push_char('"');
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"') out->push("\\\"");
+        else if (c == '\\') out->push("\\\\");
+        else if (c == '\n') out->push("\\n");
+        else if (c == '\r') out->push("\\r");
+        else if (c == '\t') out->push("\\t");
+        else if (c == 0) out->push("\\0");
+        else if (c < 0x20 || c == 0x7f) {
+            char tmp[8];
+            cstdio::snprintf(tmp, sizeof(tmp), "\\x%02X", (unsigned int)c);
+            out->push(tmp);
+        } else {
+            out->push_char((char)c);
+        }
+    }
+    out->push_char('"');
+}
+
+static void write_text(string::String *out, const char *s, size_t n) {
+    if (plain_ok(s, n)) out->push_n(s, n);
+    else write_quoted(out, s, n);
+}
+
+static void write_scalar(string::String *out, const serial::Node *n) {
+    char tmp[40];
+    switch (n->kind) {
+    case serial::SERIAL_NULL:
+        out->push("null");
+        return;
+    case serial::SERIAL_BOOL:
+        out->push(n->b ? "true" : "false");
+        return;
+    case serial::SERIAL_INT:
+        if (n->is_unsigned) cstdio::snprintf(tmp, sizeof(tmp), "%llu", (unsigned long long)n->i);
+        else cstdio::snprintf(tmp, sizeof(tmp), "%lld", n->i);
+        out->push(tmp);
+        return;
+    case serial::SERIAL_FLOAT:
+        if (n->f != n->f) out->push(".nan");
+        else if (serial::format_float(n->f, tmp, sizeof(tmp))) out->push(tmp);
+        else out->push(n->f > 0 ? ".inf" : "-.inf");
+        return;
+    case serial::SERIAL_STRING:
+        write_text(out, n->s, n->len);
+        return;
+    case serial::SERIAL_ARRAY:
+        out->push("[]");
+        return;
+    case serial::SERIAL_OBJECT:
+        out->push("{}");
+        return;
+    }
+}
+
+static int is_block(const serial::Node *n) {
+    return (n->kind == serial::SERIAL_ARRAY || n->kind == serial::SERIAL_OBJECT) && n->count;
+}
+
+static void pad(string::String *out, int indent) {
+    for (int i = 0; i < indent; i++) out->push_char(' ');
+}
+
+// Writes a non-empty collection at column `indent`. With `inline_first` the
+// cursor already stands at that column (after `- `).
+static void write_block(string::String *out, const serial::Node *n, int indent, int inline_first) {
+    for (size_t i = 0; i < n->count; i++) {
+        if (i || !inline_first) pad(out, indent);
+        const serial::Node *v = n->items[i];
+        if (n->kind == serial::SERIAL_OBJECT) {
+            write_text(out, n->keys[i], cstring::strlen(n->keys[i]));
+            out->push_char(':');
+            if (is_block(v)) {
+                out->push_char('\n');
+                write_block(out, v, indent + 2, 0);
+            } else {
+                out->push_char(' ');
+                write_scalar(out, v);
+                out->push_char('\n');
+            }
+        } else {
+            out->push_char('-');
+            if (is_block(v)) {
+                out->push_char(' ');
+                write_block(out, v, indent + 2, 1);
+            } else {
+                out->push_char(' ');
+                write_scalar(out, v);
+                out->push_char('\n');
+            }
+        }
+    }
+}
+
+// The YAML document for a node tree (block style).
+char *write(const serial::Node *n) {
+    string::String out = string::new();
+    if (!n) {
+        out.push("null\n");
+    } else if (is_block(n)) {
+        write_block(&out, n, 0, 0);
+    } else {
+        write_scalar(&out, n);
+        out.push_char('\n');
+    }
+    return out.take();
+}
+
+// The YAML text of the first argument, or null on error.
+char *encode(...args) {
+    if (!args.count) {
+        serial::clear_error();
+        serial::fail("yaml: no value to encode");
+        return null;
+    }
+    serial::Node *n = serial::to_node(args.items[0], "yaml");
+    if (!n) return null;
+    char *text = write(n);
+    n->free();
+    return text;
+}
+
+// ---- Parsing ----
+
+struct Line {
+    size_t start;       // first content byte (after the indentation)
+    size_t end;         // end of the line, before any comment and trailing spaces
+    size_t raw_start;   // start of the line
+    size_t raw_end;     // end of the line (before '\n')
+    int indent;
+    int blank;          // empty or comment only
+};
+
+struct Parser {
+    const char *src;
+    Line *lines;
+    size_t count;
+    size_t cur;
+    int depth;
+};
+
+static int fail_line(Parser *p, size_t index, const char *what) {
+    return serial::fail("yaml: {} on line {}", what, index + 1);
+}
+
+// Splits the text into lines, stripping comments outside quotes.
+static int split_lines(Parser *p, const char *text, size_t len) {
+    size_t cap = 16;
+    p->lines = (Line *)z::malloc(cap * sizeof(Line));
+    p->count = 0;
+    size_t pos = 0;
+    while (pos < len) {
+        size_t raw_start = pos;
+        while (pos < len && text[pos] != '\n') pos++;
+        size_t raw_end = pos;
+        if (raw_end > raw_start && text[raw_end - 1] == '\r') raw_end--;
+        if (pos < len) pos++;
+        if (p->count == cap) {
+            cap *= 2;
+            p->lines = (Line *)z::realloc(p->lines, cap * sizeof(Line));
+        }
+        Line *l = &p->lines[p->count++];
+        l->raw_start = raw_start;
+        l->raw_end = raw_end;
+        size_t i = raw_start;
+        while (i < raw_end && text[i] == ' ') i++;
+        if (i < raw_end && text[i] == '\t') {
+            size_t k = i;
+            while (k < raw_end && (text[k] == '\t' || text[k] == ' ')) k++;
+            if (k < raw_end && text[k] != '#') return fail_line(p, p->count - 1, "tab characters cannot indent YAML");
+        }
+        l->indent = (int)(i - raw_start);
+        l->start = i;
+        char quote = 0;
+        size_t end = i;
+        for (size_t k = i; k < raw_end; k++) {
+            char c = text[k];
+            if (quote) {
+                if (c == '\\' && quote == '"' && k + 1 < raw_end) k++;
+                else if (c == '\'' && quote == '\'' && k + 1 < raw_end && text[k + 1] == '\'') k++;
+                else if (c == quote) quote = 0;
+            } else if (c == '#' && (k == i || text[k - 1] == ' ' || text[k - 1] == '\t')) {
+                break;
+            } else if ((c == '"' || c == '\'') && (k == i || cstring::strchr(" \t[{,:-", text[k - 1]))) {
+                quote = c;
+            }
+            end = k + 1;
+        }
+        while (end > i && (text[end - 1] == ' ' || text[end - 1] == '\t')) end--;
+        l->end = end;
+        l->blank = end == i;
+    }
+    return 1;
+}
+
+static int is_doc_marker(Parser *p, Line *l) {
+    size_t n = l->end - l->start;
+    if (l->indent != 0 || n < 3) return 0;
+    const char *s = p->src + l->start;
+    if (cstring::strncmp(s, "---", 3) != 0 && cstring::strncmp(s, "...", 3) != 0) return 0;
+    return n == 3 || s[3] == ' ';
+}
+
+static void skip_blank(Parser *p) {
+    while (p->cur < p->count && p->lines[p->cur].blank) p->cur++;
+}
+
+static int is_dash(Parser *p, Line *l) {
+    const char *s = p->src + l->start;
+    size_t n = l->end - l->start;
+    return n >= 1 && s[0] == '-' && (n == 1 || s[1] == ' ');
+}
+
+// Finds the `:` that ends a mapping key on the line; returns its offset or -1.
+static long map_colon(Parser *p, Line *l) {
+    const char *s = p->src + l->start;
+    size_t n = l->end - l->start;
+    if (!n || s[0] == '[' || s[0] == '{') return -1;
+    size_t i = 0;
+    if (s[0] == '"' || s[0] == '\'') {
+        char q = s[0];
+        i = 1;
+        while (i < n && s[i] != q) {
+            if (s[i] == '\\' && q == '"') i++;
+            else if (s[i] == q && q == '\'' && i + 1 < n && s[i + 1] == '\'') i++;
+            i++;
+        }
+        if (i >= n) return -1;
+        i++;
+        while (i < n && s[i] == ' ') i++;
+        if (i < n && s[i] == ':' && (i + 1 == n || s[i + 1] == ' ')) return (long)i;
+        return -1;
+    }
+    for (; i < n; i++) {
+        if (s[i] == ':' && (i + 1 == n || s[i + 1] == ' ')) return (long)i;
+    }
+    return -1;
+}
+
+static serial::Node *parse_node(Parser *p, int min_indent);
+static serial::Node *parse_flow_text(Parser *p, const char *s, size_t n, size_t line);
+
+static int hexval(const char *s, int n, unsigned int *out) {
+    unsigned int v = 0;
+    for (int i = 0; i < n; i++) {
+        char c = s[i];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= (unsigned int)(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= (unsigned int)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= (unsigned int)(c - 'A' + 10);
+        else return 0;
+    }
+    *out = v;
+    return 1;
+}
+
+// A quoted scalar starting at s[0]; sets `*used` to the bytes consumed.
+static serial::Node *parse_quoted(Parser *p, const char *s, size_t n, size_t *used, size_t line) {
+    char q = s[0];
+    string::String out = string::new();
+    size_t i = 1;
+    while (1) {
+        if (i >= n) {
+            out.free();
+            fail_line(p, line, "unterminated quoted scalar");
+            return null;
+        }
+        char c = s[i];
+        if (q == '\'' && c == '\'') {
+            if (i + 1 < n && s[i + 1] == '\'') {
+                out.push_char('\'');
+                i += 2;
+                continue;
+            }
+            i++;
+            break;
+        }
+        if (q == '"' && c == '"') {
+            i++;
+            break;
+        }
+        if (q == '"' && c == '\\' && i + 1 < n) {
+            char e = s[i + 1];
+            i += 2;
+            unsigned int cp;
+            int digits = e == 'x' ? 2 : e == 'u' ? 4 : e == 'U' ? 8 : 0;
+            if (digits) {
+                if (i + (size_t)digits > n || !hexval(s + i, digits, &cp)) {
+                    out.free();
+                    fail_line(p, line, "invalid escape in a double-quoted scalar");
+                    return null;
+                }
+                i += (size_t)digits;
+                char buf[4];
+                int k = serial::utf8_encode(cp, buf);
+                out.push_n(buf, (size_t)k);
+                continue;
+            }
+            if (e == 'n') out.push_char('\n');
+            else if (e == 't') out.push_char('\t');
+            else if (e == 'r') out.push_char('\r');
+            else if (e == '0') out.push_char('\0');
+            else if (e == 'a') out.push_char('\a');
+            else if (e == 'b') out.push_char('\b');
+            else if (e == 'e') out.push_char('\x1b');
+            else if (e == 'f') out.push_char('\f');
+            else if (e == 'v') out.push_char('\v');
+            else if (e == '"' || e == '\\' || e == '/' || e == ' ') out.push_char(e);
+            else {
+                out.free();
+                fail_line(p, line, "invalid escape in a double-quoted scalar");
+                return null;
+            }
+            continue;
+        }
+        out.push_char(c);
+        i++;
+    }
+    *used = i;
+    serial::Node *node = serial::new_string_n(out.data ? out.data : "", out.len);
+    out.free();
+    return node;
+}
+
+// A value written on the rest of a line (not a block collection).
+static serial::Node *parse_inline(Parser *p, const char *s, size_t n, size_t line) {
+    if (!n) return serial::new_null();
+    char c = s[0];
+    if (c == '&' || c == '*') {
+        fail_line(p, line, "anchors and aliases are not supported");
+        return null;
+    }
+    if (c == '!') {
+        fail_line(p, line, "tags are not supported");
+        return null;
+    }
+    if (c == '"' || c == '\'') {
+        size_t used;
+        serial::Node *node = parse_quoted(p, s, n, &used, line);
+        if (node && used != n) {
+            node->free();
+            fail_line(p, line, "unexpected text after a quoted scalar");
+            return null;
+        }
+        return node;
+    }
+    if (c == '[' || c == '{') return parse_flow_text(p, s, n, line);
+    return resolve(s, n);
+}
+
+// ---- Flow collections ----
+
+struct Flow {
+    const char *s;
+    size_t n;
+    size_t pos;
+    size_t line;
+    int depth;
+};
+
+static void flow_ws(Flow *f) {
+    while (f->pos < f->n && (f->s[f->pos] == ' ' || f->s[f->pos] == '\t' || f->s[f->pos] == '\n')) f->pos++;
+}
+
+static serial::Node *flow_value(Parser *p, Flow *f);
+
+static serial::Node *flow_scalar(Parser *p, Flow *f) {
+    flow_ws(f);
+    if (f->pos >= f->n) {
+        fail_line(p, f->line, "unexpected end of a flow collection");
+        return null;
+    }
+    char c = f->s[f->pos];
+    if (c == '"' || c == '\'') {
+        size_t used;
+        serial::Node *node = parse_quoted(p, f->s + f->pos, f->n - f->pos, &used, f->line);
+        if (node) f->pos += used;
+        return node;
+    }
+    if (c == '[' || c == '{') return flow_value(p, f);
+    size_t start = f->pos;
+    while (f->pos < f->n) {
+        char d = f->s[f->pos];
+        if (d == ',' || d == ']' || d == '}') break;
+        if (d == ':' && (f->pos + 1 == f->n || cstring::strchr(" ,]}", f->s[f->pos + 1]))) break;
+        f->pos++;
+    }
+    size_t end = f->pos;
+    while (end > start && (f->s[end - 1] == ' ' || f->s[end - 1] == '\t' || f->s[end - 1] == '\n')) end--;
+    return resolve(f->s + start, end - start);
+}
+
+static serial::Node *flow_value(Parser *p, Flow *f) {
+    flow_ws(f);
+    if (f->pos >= f->n) {
+        fail_line(p, f->line, "unexpected end of a flow collection");
+        return null;
+    }
+    char open = f->s[f->pos];
+    if (open != '[' && open != '{') return flow_scalar(p, f);
+    if (++f->depth > 256) {
+        fail_line(p, f->line, "nesting too deep");
+        return null;
+    }
+    char close = open == '[' ? ']' : '}';
+    f->pos++;
+    serial::Node *out = open == '[' ? serial::new_array() : serial::new_object();
+    while (1) {
+        flow_ws(f);
+        if (f->pos < f->n && f->s[f->pos] == close) {
+            f->pos++;
+            break;
+        }
+        serial::Node *key = flow_scalar(p, f);
+        if (!key) {
+            out->free();
+            return null;
+        }
+        flow_ws(f);
+        serial::Node *value = null;
+        if (f->pos < f->n && f->s[f->pos] == ':') {
+            f->pos++;
+            flow_ws(f);
+            if (f->pos < f->n && (f->s[f->pos] == ',' || f->s[f->pos] == close)) value = serial::new_null();
+            else value = flow_scalar(p, f);
+            if (!value) {
+                key->free();
+                out->free();
+                return null;
+            }
+        } else if (open == '{') {
+            value = serial::new_null();
+        }
+        if (open == '{' || value) {
+            if (key->kind != serial::SERIAL_STRING && key->kind != serial::SERIAL_INT &&
+                key->kind != serial::SERIAL_BOOL && key->kind != serial::SERIAL_NULL &&
+                key->kind != serial::SERIAL_FLOAT) {
+                key->free();
+                value->free();
+                out->free();
+                fail_line(p, f->line, "mapping keys must be scalars");
+                return null;
+            }
+            string::String ktext = string::new();
+            write_scalar(&ktext, key);
+            const char *k = key->kind == serial::SERIAL_STRING ? key->s : ktext.cstr();
+            if (open == '[') {
+                // `[a: 1]` is a sequence holding a single-pair mapping.
+                serial::Node *pair = serial::new_object();
+                pair->set(k, value);
+                out->push(pair);
+            } else {
+                out->set(k, value);
+            }
+            ktext.free();
+            key->free();
+        } else {
+            out->push(key);
+        }
+        flow_ws(f);
+        if (f->pos < f->n && f->s[f->pos] == ',') {
+            f->pos++;
+            continue;
+        }
+        if (f->pos < f->n && f->s[f->pos] == close) {
+            f->pos++;
+            break;
+        }
+        out->free();
+        fail_line(p, f->line, open == '[' ? "expected `,` or `]`" : "expected `,` or `}`");
+        return null;
+    }
+    f->depth--;
+    return out;
+}
+
+static serial::Node *parse_flow_text(Parser *p, const char *s, size_t n, size_t line) {
+    Flow f;
+    f.s = s;
+    f.n = n;
+    f.pos = 0;
+    f.line = line;
+    f.depth = 0;
+    serial::Node *node = flow_value(p, &f);
+    if (!node) return null;
+    flow_ws(&f);
+    if (f.pos != f.n) {
+        node->free();
+        fail_line(p, line, "unexpected text after a flow collection");
+        return null;
+    }
+    return node;
+}
+
+// A flow collection may continue on the following lines until its brackets close.
+static serial::Node *parse_flow_lines(Parser *p, size_t first, const char *s, size_t n) {
+    int depth = 0;
+    char quote = 0;
+    string::String text = string::new();
+    text.push_n(s, n);
+    size_t line = first;
+    while (1) {
+        depth = 0;
+        quote = 0;
+        for (size_t i = 0; i < text.len; i++) {
+            char c = text.data[i];
+            if (quote) {
+                if (c == '\\' && quote == '"') i++;
+                else if (c == quote) quote = 0;
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '[' || c == '{') {
+                depth++;
+            } else if (c == ']' || c == '}') {
+                depth--;
+            }
+        }
+        if (depth <= 0 || p->cur >= p->count) break;
+        Line *l = &p->lines[p->cur++];
+        line = p->cur - 1;
+        text.push_char('\n');
+        text.push_n(p->src + l->start, l->end - l->start);
+    }
+    serial::Node *node = parse_flow_text(p, text.data, text.len, first);
+    text.free();
+    return node;
+}
+
+// `|` / `>` block scalars; `header` is the indicator text.
+static serial::Node *block_scalar(Parser *p, const char *header, size_t hn, int parent_indent, size_t line) {
+    int literal = header[0] == '|';
+    int chomp = 0;      // -1 strip, 0 clip, 1 keep
+    int explicit_indent = 0;
+    for (size_t i = 1; i < hn; i++) {
+        char c = header[i];
+        if (c == '-') chomp = -1;
+        else if (c == '+') chomp = 1;
+        else if (c >= '1' && c <= '9') explicit_indent = c - '0';
+        else {
+            fail_line(p, line, "invalid block scalar header");
+            return null;
+        }
+    }
+    int block_indent = explicit_indent ? parent_indent + explicit_indent : -1;
+    string::String out = string::new();
+    size_t pending_newlines = 0;
+    int any = 0;
+    int prev_more = 0;
+    while (p->cur < p->count) {
+        Line *l = &p->lines[p->cur];
+        size_t raw_len = l->raw_end - l->raw_start;
+        const char *raw = p->src + l->raw_start;
+        size_t ind = 0;
+        while (ind < raw_len && raw[ind] == ' ') ind++;
+        int empty = ind == raw_len;
+        if (!empty) {
+            if (block_indent < 0) {
+                if ((int)ind <= parent_indent) break;
+                block_indent = (int)ind;
+            }
+            if ((int)ind < block_indent) break;
+        }
+        p->cur++;
+        if (empty) {
+            pending_newlines++;
+            continue;
+        }
+        const char *text = raw + block_indent;
+        size_t tn = raw_len - (size_t)block_indent;
+        int more = text[0] == ' ' || text[0] == '\t';
+        if (any) {
+            if (literal || more || prev_more) {
+                for (size_t k = 0; k <= pending_newlines; k++) out.push_char('\n');
+            } else if (pending_newlines) {
+                for (size_t k = 0; k < pending_newlines; k++) out.push_char('\n');
+            } else {
+                out.push_char(' ');
+            }
+        } else {
+            for (size_t k = 0; k < pending_newlines; k++) out.push_char('\n');
+        }
+        pending_newlines = 0;
+        out.push_n(text, tn);
+        any = 1;
+        prev_more = more;
+    }
+    if (chomp == 1) {
+        if (any) out.push_char('\n');
+        for (size_t k = 0; k < pending_newlines; k++) out.push_char('\n');
+    } else if (chomp == 0 && any) {
+        out.push_char('\n');
+    }
+    serial::Node *node = serial::new_string_n(out.data ? out.data : "", out.len);
+    out.free();
+    return node;
+}
+
+// The value after `key:` or `- `: `s[0..n)` is the rest of the line (already
+// consumed), `indent` the indentation of the owning entry.
+static serial::Node *value_after(Parser *p, const char *s, size_t n, int indent, size_t line, int in_map) {
+    if (n && (s[0] == '|' || s[0] == '>')) return block_scalar(p, s, n, indent, line);
+    if (n && (s[0] == '[' || s[0] == '{')) return parse_flow_lines(p, line, s, n);
+    if (n) return parse_inline(p, s, n, line);
+    skip_blank(p);
+    if (p->cur >= p->count || is_doc_marker(p, &p->lines[p->cur])) return serial::new_null();
+    Line *next = &p->lines[p->cur];
+    if (next->indent > indent) return parse_node(p, next->indent);
+    // `key:` followed by a sequence at the same indentation.
+    if (in_map && next->indent == indent && is_dash(p, next)) return parse_node(p, indent);
+    return serial::new_null();
+}
+
+static serial::Node *parse_seq(Parser *p, int indent) {
+    serial::Node *arr = serial::new_array();
+    while (1) {
+        skip_blank(p);
+        if (p->cur >= p->count) break;
+        Line *l = &p->lines[p->cur];
+        if (is_doc_marker(p, l) || l->indent < indent) break;
+        if (l->indent > indent) {
+            arr->free();
+            fail_line(p, p->cur, "unexpected indentation");
+            return null;
+        }
+        if (!is_dash(p, l)) break;
+        size_t line = p->cur;
+        size_t rest = l->start + 1;
+        while (rest < l->end && p->src[rest] == ' ') rest++;
+        serial::Node *item;
+        if (rest == l->end) {
+            p->cur++;
+            item = value_after(p, "", 0, indent, line, 0);
+        } else {
+            // Re-read the rest of the line as if it started a nested block there.
+            int sub = indent + (int)(rest - l->start);
+            l->start = rest;
+            l->indent = sub;
+            const char *s = p->src + rest;
+            size_t n = l->end - rest;
+            if (is_dash(p, l) || map_colon(p, l) >= 0) {
+                item = parse_node(p, sub);
+            } else {
+                p->cur++;
+                item = value_after(p, s, n, indent, line, 0);
+            }
+        }
+        if (!item) {
+            arr->free();
+            return null;
+        }
+        arr->push(item);
+    }
+    return arr;
+}
+
+static serial::Node *parse_map(Parser *p, int indent) {
+    serial::Node *obj = serial::new_object();
+    while (1) {
+        skip_blank(p);
+        if (p->cur >= p->count) break;
+        Line *l = &p->lines[p->cur];
+        if (is_doc_marker(p, l) || l->indent < indent) break;
+        size_t line = p->cur;
+        if (l->indent > indent) {
+            obj->free();
+            fail_line(p, line, "unexpected indentation");
+            return null;
+        }
+        long colon = map_colon(p, l);
+        if (colon < 0) {
+            if (is_dash(p, l)) break;
+            obj->free();
+            fail_line(p, line, "expected `key: value`");
+            return null;
+        }
+        const char *s = p->src + l->start;
+        serial::Node *key;
+        if (s[0] == '"' || s[0] == '\'') {
+            size_t used;
+            key = parse_quoted(p, s, (size_t)colon, &used, line);
+            if (!key) {
+                obj->free();
+                return null;
+            }
+        } else {
+            size_t kn = (size_t)colon;
+            while (kn && s[kn - 1] == ' ') kn--;
+            if (kn && (s[0] == '&' || s[0] == '*' || s[0] == '!' || s[0] == '?')) {
+                obj->free();
+                fail_line(p, line, "anchors, aliases, tags and complex keys are not supported");
+                return null;
+            }
+            key = serial::new_string_n(s, kn);
+        }
+        size_t rest = l->start + (size_t)colon + 1;
+        while (rest < l->end && p->src[rest] == ' ') rest++;
+        p->cur++;
+        serial::Node *value = value_after(p, p->src + rest, l->end - rest, indent, line, 1);
+        if (!value) {
+            key->free();
+            obj->free();
+            return null;
+        }
+        if (obj->get(key->s)) {
+            value->free();
+            key->free();
+            obj->free();
+            fail_line(p, line, "duplicate key");
+            return null;
+        }
+        obj->set(key->s, value);
+        key->free();
+    }
+    return obj;
+}
+
+static serial::Node *parse_node(Parser *p, int min_indent) {
+    skip_blank(p);
+    if (p->cur >= p->count) return serial::new_null();
+    if (++p->depth > 256) {
+        fail_line(p, p->cur, "nesting too deep");
+        return null;
+    }
+    Line *l = &p->lines[p->cur];
+    serial::Node *out;
+    if (l->indent < min_indent) {
+        out = serial::new_null();
+    } else if (is_dash(p, l)) {
+        out = parse_seq(p, l->indent);
+    } else if (map_colon(p, l) >= 0) {
+        out = parse_map(p, l->indent);
+    } else {
+        size_t line = p->cur;
+        p->cur++;
+        const char *s = p->src + l->start;
+        size_t n = l->end - l->start;
+        if (n && (s[0] == '|' || s[0] == '>')) out = block_scalar(p, s, n, l->indent - 1, line);
+        else if (n && (s[0] == '[' || s[0] == '{')) out = parse_flow_lines(p, line, s, n);
+        else out = parse_inline(p, s, n, line);
+    }
+    p->depth--;
+    return out;
+}
+
+// Parses `len` bytes of YAML (a single document). Null on error.
+serial::Node *parse_n(const char *text, size_t len) {
+    serial::clear_error();
+    Parser p;
+    p.src = text;
+    p.cur = 0;
+    p.depth = 0;
+    p.lines = null;
+    if (!split_lines(&p, text, len)) {
+        z::free(p.lines);
+        return null;
+    }
+    skip_blank(&p);
+    if (p.cur < p.count && is_doc_marker(&p, &p.lines[p.cur])) {
+        Line *l = &p.lines[p.cur];
+        if (l->end - l->start > 4) {
+            // `--- value` on the marker line
+            l->start += 4;
+            while (l->start < l->end && text[l->start] == ' ') l->start++;
+            l->indent = 0;
+        } else {
+            p.cur++;
+        }
+    }
+    serial::Node *root = parse_node(&p, 0);
+    if (root) {
+        skip_blank(&p);
+        if (p.cur < p.count && is_doc_marker(&p, &p.lines[p.cur]) && text[p.lines[p.cur].start] == '.') {
+            p.cur++;
+            skip_blank(&p);
+        }
+        if (p.cur < p.count) {
+            root->free();
+            root = null;
+            if (is_doc_marker(&p, &p.lines[p.cur])) fail_line(&p, p.cur, "multiple documents are not supported");
+            else fail_line(&p, p.cur, "unexpected text (check the indentation)");
+        }
+    }
+    z::free(p.lines);
+    return root;
+}
+
+serial::Node *parse(const char *text) {
+    if (!text) {
+        serial::clear_error();
+        serial::fail("yaml: no input");
+        return null;
+    }
+    return parse_n(text, cstring::strlen(text));
+}
+
+// Parses `text` and stores it into `*args[0]`: `yaml::decode(text, &config)`.
+int decode(const char *text, ...args) {
+    reflect::Any target;
+    if (!serial::target_of(args, &target)) return 0;
+    serial::Node *n = parse(text);
+    if (!n) return 0;
+    int ok = serial::from_node(n, target, "yaml");
+    n->free();
+    return ok;
+}

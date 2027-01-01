@@ -1,0 +1,650 @@
+// Real-Time Audio Spectrum Visualizer across C, Z, and Rust:
+//   - C:    miniaudio (capture / playback / synth demo) + GLFW + GLAD 4.6 Core
+//   - Rust: cargo:rustfft (SIMD FFT) + cargo:symphonia (FLAC/WAV/OGG decoding)
+//   - Z:    orchestrates the real-time loop, windowing, smoothing & GL uniforms
+//
+// Run:
+//   build/zc run examples/audio-visualizer                  (live mic, or synth fallback)
+//   build/zc run examples/audio-visualizer -- --demo        (built-in synth)
+//   build/zc run examples/audio-visualizer -- path/to.flac  (Symphonia file playback)
+
+import glad as gl;
+import glfw;
+import miniaudio as ma;
+import rust::rustfft as fft;
+import rust::symphonia as sym;
+import rust::symphonia::default_ as sym_default;
+import z::atomic;
+import z::cstring;
+import z::io;
+import z::math;
+import z::string;
+import z::vec;
+
+static const char *vert_shader = @embed_str("vertex.glsl");
+static const char *frag_shader = @embed_str("fragment.glsl");
+
+#define FFT_SIZE       2048
+#define HALF_FFT       1024
+#define NUM_BINS       64
+#define NUM_WAVE       128
+#define SAMPLE_RATE    48000
+#define VIS_RING_CAP   16384
+#define VIS_RING_MASK  16383
+#define PLAY_RING_CAP  262144
+#define PLAY_RING_MASK 262143
+
+// ---- Audio ring buffers and miniaudio callbacks (pure Z, zero C shim) ----
+
+static ma::Device g_audio_dev;
+static bool g_audio_started = false;
+static uint32_t g_audio_sr = SAMPLE_RATE;
+static bool g_demo_mode = false;
+static double g_demo_time = 0.0;
+
+static float g_vis_ring[VIS_RING_CAP];
+static atomic::Atomic<uint64_t> g_vis_write;
+
+static float g_play_ring[PLAY_RING_CAP];
+static atomic::Atomic<uint64_t> g_play_write;
+static atomic::Atomic<uint64_t> g_play_read;
+
+static void push_vis_mono(float sample) {
+    uint64_t w = g_vis_write.load_relaxed();
+    g_vis_ring[w & VIS_RING_MASK] = sample;
+    g_vis_write.store_release(w + 1);
+}
+
+static void capture_callback(ma::Device *device, void *output, const void *input, uint32_t frame_count) {
+    if (!input) return;
+    uint32_t ch = ma::device_capture_channels(device);
+    if (ch == 0) ch = 1;
+    const float *in = (const float *)input;
+    for (uint32_t i = 0; i < frame_count; i++) {
+        float sum = 0.0f;
+        for (uint32_t c = 0; c < ch; c++) {
+            sum += in[i * ch + c];
+        }
+        push_vis_mono(sum / (float)ch);
+    }
+}
+
+static void synth_frame(double t, float *l, float *r) {
+    double beat = math::fmod(t * 2.0, 1.0);
+    double env = math::exp(-beat * 6.0);
+    double sub_env = math::exp(-math::fmod(t, 1.0) * 4.5);
+
+    double root = (math::fmod(t, 8.0) < 4.0) ? 110.0 : ((math::fmod(t, 8.0) < 6.0) ? 130.81 : 98.0);
+    int arp_idx = (int)math::floor(math::fmod(t * 4.0, 4.0));
+    double ratios[4] = { 1.0, 1.25, 1.5, 2.0 };
+    double arp_f = root * 2.0 * ratios[arp_idx & 3];
+
+    double bass = math::sin(math::TAU * (root * 0.5) * t) * 0.36 * sub_env;
+    double kick = math::sin(math::TAU * (48.0 + 90.0 * math::exp(-beat * 28.0)) * t) * 0.32 * math::exp(-beat * 12.0);
+    double pad = (math::sin(math::TAU * root * t)
+                + 0.6 * math::sin(math::TAU * root * 1.5 * t)
+                + 0.4 * math::sin(math::TAU * root * 2.0 * t)) * 0.12;
+    double arp = (math::sin(math::TAU * arp_f * t) + 0.35 * math::sin(math::TAU * arp_f * 2.0 * t)) * 0.16 * env;
+    double shimmer = math::sin(math::TAU * (root * 6.0) * t + math::sin(math::TAU * 5.0 * t))
+                   * 0.05 * (0.5 + 0.5 * math::sin(math::TAU * 0.5 * t));
+
+    float mono = (float)(bass + kick + pad + arp);
+    *l = mono + (float)shimmer;
+    *r = mono - (float)(shimmer * 0.7);
+}
+
+static void playback_callback(ma::Device *device, void *output, const void *input, uint32_t frame_count) {
+    float *out = (float *)output;
+    uint32_t ch = ma::device_playback_channels(device);
+    if (ch == 0) ch = 1;
+
+    if (g_demo_mode) {
+        double dt = 1.0 / (double)(g_audio_sr ? g_audio_sr : SAMPLE_RATE);
+        for (uint32_t i = 0; i < frame_count; i++) {
+            float l = 0.0f;
+            float r = 0.0f;
+            synth_frame(g_demo_time, &l, &r);
+            g_demo_time += dt;
+            if (ch == 1) {
+                out[i] = 0.5f * (l + r);
+            } else {
+                out[i * ch + 0] = l;
+                out[i * ch + 1] = r;
+                for (uint32_t c = 2; c < ch; c++) out[i * ch + c] = 0.5f * (l + r);
+            }
+            push_vis_mono(0.5f * (l + r));
+        }
+        return;
+    }
+
+    uint64_t r = g_play_read.load_relaxed();
+    uint64_t w = g_play_write.load_acquire();
+    for (uint32_t i = 0; i < frame_count; i++) {
+        float sum = 0.0f;
+        for (uint32_t c = 0; c < ch; c++) {
+            float s = 0.0f;
+            if (r < w) {
+                s = g_play_ring[r & PLAY_RING_MASK];
+                r++;
+            }
+            out[i * ch + c] = s;
+            sum += s;
+        }
+        push_vis_mono(sum / (float)ch);
+    }
+    g_play_read.store_release(r);
+}
+
+static void audio_stop() {
+    if (g_audio_started) {
+        ma::device_uninit(&g_audio_dev);
+        g_audio_started = false;
+    }
+}
+
+static int audio_start_capture(uint32_t sample_rate, uint32_t channels) {
+    audio_stop();
+    g_audio_sr = sample_rate ? sample_rate : SAMPLE_RATE;
+    g_demo_mode = false;
+    ma::DeviceConfig cfg = ma::device_config_init(ma::DEVICE_TYPE_CAPTURE);
+    ma::device_config_set_capture(&cfg, ma::FORMAT_F32, channels ? channels : 1, g_audio_sr, capture_callback);
+    if (ma::device_init(&cfg, &g_audio_dev) != ma::SUCCESS) return -1;
+    if (ma::device_start(&g_audio_dev) != ma::SUCCESS) {
+        ma::device_uninit(&g_audio_dev);
+        return -2;
+    }
+    g_audio_started = true;
+    return 0;
+}
+
+static int audio_start_playback(uint32_t sample_rate, uint32_t channels, bool demo) {
+    audio_stop();
+    g_audio_sr = sample_rate ? sample_rate : SAMPLE_RATE;
+    g_demo_mode = demo;
+    g_demo_time = 0.0;
+    g_play_read.store_relaxed(0);
+    g_play_write.store_relaxed(0);
+    ma::DeviceConfig cfg = ma::device_config_init(ma::DEVICE_TYPE_PLAYBACK);
+    ma::device_config_set_playback(&cfg, ma::FORMAT_F32, channels ? channels : 2, g_audio_sr, playback_callback);
+    if (ma::device_init(&cfg, &g_audio_dev) != ma::SUCCESS) return -1;
+    if (ma::device_start(&g_audio_dev) != ma::SUCCESS) {
+        ma::device_uninit(&g_audio_dev);
+        return -2;
+    }
+    g_audio_started = true;
+    return 0;
+}
+
+static size_t audio_push_samples(const float *interleaved, size_t count) {
+    if (!interleaved || count == 0) return 0;
+    uint64_t w = g_play_write.load_relaxed();
+    uint64_t r = g_play_read.load_acquire();
+    uint64_t free_space = (PLAY_RING_CAP > (w - r)) ? (PLAY_RING_CAP - (w - r)) : 0;
+    size_t n = (count < (size_t)free_space) ? count : (size_t)free_space;
+    for (size_t i = 0; i < n; i++) {
+        g_play_ring[(w + i) & PLAY_RING_MASK] = interleaved[i];
+    }
+    g_play_write.store_release(w + n);
+    return n;
+}
+
+static size_t audio_queued_samples() {
+    uint64_t w = g_play_write.load_acquire();
+    uint64_t r = g_play_read.load_acquire();
+    return (w > r) ? (size_t)(w - r) : 0;
+}
+
+static size_t audio_read_recent(float *out, size_t count) {
+    if (!out || count == 0) return 0;
+    if (count > VIS_RING_CAP) count = VIS_RING_CAP;
+    uint64_t w = g_vis_write.load_acquire();
+    size_t avail = (w < (uint64_t)count) ? (size_t)w : count;
+    size_t pad = count - avail;
+    if (pad > 0) cstring::memset(out, 0, pad * sizeof(float));
+    uint64_t start = w - avail;
+    for (size_t i = 0; i < avail; i++) {
+        out[pad + i] = g_vis_ring[(start + i) & VIS_RING_MASK];
+    }
+    return avail;
+}
+
+struct Shader {
+    unsigned int id;
+};
+
+static result<Shader> Shader::new(gl::Enum type, const char *source) {
+    Shader shader;
+    shader.id = gl::createShader(type);
+    if (shader.id == 0) {
+        return err("Failed to create shader");
+    }
+    gl::shaderSource(shader.id, 1, &source, null);
+    gl::compileShader(shader.id);
+    int success = 0;
+    gl::getShaderiv(shader.id, gl::COMPILE_STATUS, &success);
+    if (success == 0) {
+        char info_log[1024];
+        gl::getShaderInfoLog(shader.id, 1024, null, info_log);
+        return err(info_log);
+    }
+    return shader;
+}
+
+void Shader::delete() {
+    if (self->id == 0) return;
+    gl::deleteShader(self->id);
+    self->id = 0;
+}
+
+struct Program {
+    unsigned int id;
+};
+
+static result<Program> Program::new(Shader vert, Shader frag) {
+    Program program;
+    program.id = gl::createProgram();
+    if (program.id == 0) {
+        return err("Failed to create shader program");
+    }
+    gl::attachShader(program.id, vert.id);
+    gl::attachShader(program.id, frag.id);
+    gl::linkProgram(program.id);
+    int success = 0;
+    gl::getProgramiv(program.id, gl::LINK_STATUS, &success);
+    if (success == 0) {
+        char info_log[1024];
+        gl::getProgramInfoLog(program.id, 1024, null, info_log);
+        return err(info_log);
+    }
+    return program;
+}
+
+void Program::delete() {
+    if (self->id == 0) return;
+    gl::deleteProgram(self->id);
+    self->id = 0;
+}
+
+// Holds an active Symphonia decoder pipeline for audio file playback.
+struct AudioPlayer {
+    bool active;
+    uint32_t sample_rate;
+    uint32_t channels;
+    uint32_t track_id;
+    sym::FormatReader format;
+    sym::AudioDecoder decoder;
+    vec::Vec<float> pcm;
+    size_t pcm_pos;
+};
+
+static const char *file_ext(const char *path) {
+    const char *dot = cstring::strrchr(path, '.');
+    if (!dot || dot[1] == '\0') return "";
+    return dot + 1;
+}
+
+static result<AudioPlayer> AudioPlayer::open(const char *path) {
+    AudioPlayer p;
+    p.active = false;
+    p.pcm = vec::Vec<float>::new();
+    p.pcm_pos = 0;
+
+    result<sym::MediaSource> src_r = sym::MediaSource::from_file(path);
+    if (src_r.error) return err(src_r.errmsg);
+    sym::MediaSource src = src_r.val;
+
+    sym::MediaSourceStreamOptions mss_opts = sym::MediaSourceStreamOptions::default_();
+    defer mss_opts.free();
+    sym::MediaSourceStream mss = sym::MediaSourceStream::new(&src, &mss_opts);
+
+    sym::Hint hint = sym::Hint::new();
+    defer hint.free();
+    const char *ext = file_ext(path);
+    if (ext[0] != '\0') {
+        hint.with_extension(ext);
+    }
+
+    sym::FormatOptions fmt_opts = sym::FormatOptions::default_();
+    defer fmt_opts.free();
+    sym::MetadataOptions meta_opts = sym::MetadataOptions::default_();
+    defer meta_opts.free();
+
+    result<sym::FormatReader> fmt_r = sym_default::get_probe().probe(hint, &mss, &fmt_opts, meta_opts);
+    if (fmt_r.error) return err(fmt_r.errmsg);
+    p.format = fmt_r.val;
+
+    option<sym::Track> track_o = p.format.default_track(sym::TrackType::Audio);
+    if (!track_o.has) {
+        p.format.free();
+        return err("No audio track found in media file");
+    }
+    sym::Track track = track_o.val;
+    defer track.free();
+    p.track_id = track.id();
+
+    option<sym::CodecParameters> cp_o = track.codec_params();
+    if (!cp_o.has) {
+        p.format.free();
+        return err("Missing codec parameters");
+    }
+    sym::CodecParameters cp = cp_o.val;
+    option<sym::AudioCodecParameters> acp_o = cp.audio();
+    if (!acp_o.has) {
+        p.format.free();
+        return err("Track does not have audio codec parameters");
+    }
+    sym::AudioCodecParameters acp = acp_o.val;
+
+    option<uint32_t> sr_o = acp.sample_rate();
+    p.sample_rate = sr_o.has ? sr_o.val : SAMPLE_RATE;
+    option<sym::Channels> ch_o = acp.channels();
+    p.channels = ch_o.has ? (uint32_t)ch_o.val.count() : 2;
+    if (p.channels == 0) p.channels = 2;
+
+    sym::AudioDecoderOptions dec_opts = sym::AudioDecoderOptions::default_();
+    defer dec_opts.free();
+    result<sym::AudioDecoder> dec_r = sym_default::get_codecs().make_audio_decoder(acp, dec_opts);
+    if (dec_r.error) {
+        p.format.free();
+        return err(dec_r.errmsg);
+    }
+    p.decoder = dec_r.val;
+    p.active = true;
+    return p;
+}
+
+void AudioPlayer::pump() {
+    if (!self->active) return;
+    // Keep roughly half a second of interleaved samples buffered for miniaudio.
+    const size_t target = (size_t)self->sample_rate * (size_t)self->channels / 2;
+    while (audio_queued_samples() < target) {
+        if (self->pcm_pos < self->pcm.length) {
+            size_t avail = self->pcm.length - self->pcm_pos;
+            size_t pushed = audio_push_samples(self->pcm.data + self->pcm_pos, avail);
+            self->pcm_pos += pushed;
+            if (pushed < avail) break;
+        }
+        result<option<sym::Packet>> pkt_r = self->format.next_packet();
+        if (pkt_r.error || !pkt_r.val.has) {
+            self->active = false;
+            break;
+        }
+        sym::Packet pkt = pkt_r.val.val;
+        if (pkt.track_id() == self->track_id) {
+            result<sym::GenericAudioBufferRef> buf_r = self->decoder.decode(pkt);
+            if (!buf_r.error) {
+                sym::GenericAudioBufferRef buf = buf_r.val;
+                self->pcm.clear();
+                buf.copy_to_vec_interleaved(&self->pcm);
+                self->pcm_pos = 0;
+                buf.free();
+            }
+        }
+        pkt.free();
+    }
+}
+
+void AudioPlayer::free() {
+    if (self->active) {
+        self->decoder.free();
+        self->format.free();
+        self->active = false;
+    }
+    self->pcm.free();
+}
+
+static void init_hann_window(float *win) {
+    for (int i = 0; i < FFT_SIZE; i++) {
+        win[i] = 0.5f * (1.0f - math::cos((float)(math::TAU * (double)i / (double)(FFT_SIZE - 1))));
+    }
+}
+
+// Converts FFT complex bins into 64 perceptually spaced (log-frequency, dB) magnitudes.
+static void compute_spectrum(const fft::Complex_f32 *spec, uint32_t sample_rate,
+                             float *bins, float *peaks, float dt, float *bass_out) {
+    const float f_min = 32.0f;
+    float f_max = (float)sample_rate * 0.46f;
+    if (f_max > 18000.0f) f_max = 18000.0f;
+    float log_ratio = math::log(f_max / f_min);
+    float hz_per_bin = (float)sample_rate / (float)FFT_SIZE;
+
+    float bass_sum = 0.0f;
+    int bass_count = 0;
+
+    for (int b = 0; b < NUM_BINS; b++) {
+        float t0 = (float)b / (float)NUM_BINS;
+        float t1 = (float)(b + 1) / (float)NUM_BINS;
+        float f0 = f_min * math::exp(log_ratio * t0);
+        float f1 = f_min * math::exp(log_ratio * t1);
+
+        int k0 = (int)math::floor(f0 / hz_per_bin);
+        int k1 = (int)math::ceil(f1 / hz_per_bin);
+        if (k0 < 1) k0 = 1;
+        if (k1 <= k0) k1 = k0 + 1;
+        if (k1 >= HALF_FFT) k1 = HALF_FFT - 1;
+
+        float peak_mag = 0.0f;
+        for (int k = k0; k < k1; k++) {
+            float re = spec[k].re;
+            float im = spec[k].im;
+            float mag = math::sqrt(re * re + im * im) / (float)(FFT_SIZE * 0.25f);
+            if (mag > peak_mag) peak_mag = mag;
+        }
+
+        float db = 20.0f * math::log10(peak_mag + 1e-6f);
+        // Gentle high-frequency tilt so upper harmonics stay lively.
+        db += t0 * 8.0f;
+        float norm = math::clamp((db + 58.0f) / 56.0f, 0.0f, 1.0f);
+
+        // Fast attack, smooth exponential release.
+        float attack = 1.0f - math::exp(-dt * 38.0f);
+        float release = 1.0f - math::exp(-dt * 9.5f);
+        float alpha = (norm > bins[b]) ? attack : release;
+        bins[b] += (norm - bins[b]) * alpha;
+
+        // Peak hold with gravity decay.
+        if (bins[b] >= peaks[b]) {
+            peaks[b] = bins[b];
+        } else {
+            peaks[b] -= dt * 0.36f;
+            if (peaks[b] < bins[b]) peaks[b] = bins[b];
+        }
+
+        if (b < 8) {
+            bass_sum += bins[b];
+            bass_count++;
+        }
+    }
+
+    float target_bass = (bass_count > 0) ? (bass_sum / (float)bass_count) : 0.0f;
+    *bass_out += (target_bass - *bass_out) * (1.0f - math::exp(-dt * 18.0f));
+}
+
+int c::main(int argc, char **argv) {
+    bool force_demo = false;
+    const char *audio_path = null;
+    for (int i = 1; i < argc; i++) {
+        if (cstring::strcmp(argv[i], "--demo") == 0) {
+            force_demo = true;
+        } else if (argv[i][0] != '-') {
+            audio_path = argv[i];
+        }
+    }
+
+    // 1. Start audio source (Symphonia file playback, live capture, or synth demo).
+    AudioPlayer player;
+    player.active = false;
+    player.pcm = vec::Vec<float>::new();
+    player.pcm_pos = 0;
+    uint32_t sample_rate = SAMPLE_RATE;
+    const char *mode_label = "Synth Demo";
+
+    if (audio_path != null && !force_demo) {
+        result<AudioPlayer> pr = AudioPlayer::open(audio_path);
+        if (pr.error) {
+            io::eprintln("Failed to open '{}': {}", audio_path, pr.errmsg);
+            return 1;
+        }
+        player = pr.val;
+        sample_rate = player.sample_rate;
+        if (audio_start_playback(player.sample_rate, player.channels, false) != 0) {
+            io::eprintln("Failed to open audio playback device");
+            player.free();
+            return 1;
+        }
+        player.pump();
+        mode_label = audio_path;
+        io::println("Playing '{}' ({} Hz, {} ch) via Symphonia + miniaudio",
+                    audio_path, player.sample_rate, player.channels);
+    } else if (!force_demo && audio_start_capture(SAMPLE_RATE, 1) == 0) {
+        mode_label = "Live Input";
+        io::println("Capturing live audio at {} Hz via miniaudio", SAMPLE_RATE);
+    } else {
+        if (audio_start_playback(SAMPLE_RATE, 2, true) != 0) {
+            io::eprintln("Warning: could not open audio device; continuing silently");
+        }
+        io::println("Running built-in synth demo at {} Hz (pass a .flac/.wav/.ogg file to play it)", SAMPLE_RATE);
+    }
+    defer audio_stop();
+    defer player.free();
+
+    // 2. Plan a SIMD-accelerated forward FFT in Rust (cargo:rustfft).
+    fft::FftPlanner_f32 planner = fft::FftPlanner_f32::new();
+    defer planner.free();
+    fft::Fft_f32 forward_fft = planner.plan_fft_forward(FFT_SIZE);
+    defer forward_fft.free();
+
+    // 3. Create GLFW window + OpenGL 4.6 Core context.
+    if (!glfw::init()) {
+        io::eprintln("Failed to initialize GLFW");
+        return -1;
+    }
+    defer glfw::terminate();
+
+    glfw::windowHint(glfw::CONTEXT_VERSION_MAJOR, 4);
+    glfw::windowHint(glfw::CONTEXT_VERSION_MINOR, 6);
+    glfw::windowHint(glfw::OPENGL_PROFILE, glfw::OPENGL_CORE_PROFILE);
+
+    glfw::Window *window = glfw::createWindow(1280, 720, "Z Audio Spectrum Visualizer", null, null);
+    if (!window) {
+        io::eprintln("Failed to create GLFW window");
+        return -1;
+    }
+    defer glfw::destroyWindow(window);
+    glfw::makeContextCurrent(window);
+    // Uncap swap interval for smooth high-refresh rendering (e.g. 120 FPS).
+    glfw::swapInterval(0);
+
+    if (!gl::loadGLLoader(glfw::getProcAddress)) {
+        io::eprintln("Failed to initialize GLAD");
+        return -1;
+    }
+
+    int fb_w = 1280;
+    int fb_h = 720;
+    glfw::getFramebufferSize(window, &fb_w, &fb_h);
+    gl::viewport(0, 0, fb_w, fb_h);
+    glfw::setFramebufferSizeCallback(window, fn(glfw::Window *win, int width, int height) {
+        gl::viewport(0, 0, width, height);
+    });
+
+    // Core profile requires a bound VAO even for attribute-less glDrawArrays.
+    unsigned int vao = 0;
+    gl::genVertexArrays(1, &vao);
+    gl::bindVertexArray(vao);
+    defer gl::deleteVertexArrays(1, &vao);
+
+    Shader vert = Shader::new(gl::VERTEX_SHADER, vert_shader).unwrap();
+    Shader frag = Shader::new(gl::FRAGMENT_SHADER, frag_shader).unwrap();
+    defer vert.delete();
+    defer frag.delete();
+
+    Program program = Program::new(vert, frag).unwrap();
+    defer program.delete();
+
+    int u_res   = gl::getUniformLocation(program.id, "uResolution");
+    int u_time  = gl::getUniformLocation(program.id, "uTime");
+    int u_bass  = gl::getUniformLocation(program.id, "uBass");
+    int u_bins  = gl::getUniformLocation(program.id, "uBins");
+    int u_peaks = gl::getUniformLocation(program.id, "uPeaks");
+    int u_wave  = gl::getUniformLocation(program.id, "uWave");
+
+    float hann[FFT_SIZE];
+    init_hann_window(hann);
+
+    float samples[FFT_SIZE];
+    fft::Complex_f32 spectrum[FFT_SIZE];
+    float bins[NUM_BINS];
+    float peaks[NUM_BINS];
+    float wave[NUM_WAVE];
+    cstring::memset(bins, 0, sizeof(bins));
+    cstring::memset(peaks, 0, sizeof(peaks));
+    cstring::memset(wave, 0, sizeof(wave));
+
+    float bass = 0.0f;
+    double prev_time = glfw::getTime();
+    double fps_timer = prev_time;
+    int fps_frames = 0;
+
+    // 4. Real-time loop: C (miniaudio) -> Z (window/slice) -> Rust (rustfft) -> OpenGL shader.
+    while (!glfw::windowShouldClose(window)) {
+        double now = glfw::getTime();
+        float dt = (float)(now - prev_time);
+        if (dt < 0.0001f) dt = 0.0001f;
+        if (dt > 0.05f) dt = 0.05f;
+        prev_time = now;
+
+        if (glfw::getKey(window, glfw::KEY_ESCAPE) == glfw::PRESS) {
+            glfw::setWindowShouldClose(window, 1);
+        }
+
+        if (player.active) {
+            player.pump();
+        }
+
+        // Pull latest audio samples from Z ring buffer.
+        audio_read_recent(samples, FFT_SIZE);
+
+        // Apply Hann window and populate zero-copy Complex_f32 slice for RustFFT.
+        for (int i = 0; i < FFT_SIZE; i++) {
+            spectrum[i].re = samples[i] * hann[i];
+            spectrum[i].im = 0.0f;
+        }
+        forward_fft.process(spectrum);
+
+        // Compute log-spaced spectrum bands & downsample oscilloscope waveform.
+        compute_spectrum(spectrum, sample_rate, bins, peaks, dt, &bass);
+        const int wave_step = FFT_SIZE / NUM_WAVE;
+        for (int i = 0; i < NUM_WAVE; i++) {
+            wave[i] = samples[i * wave_step];
+        }
+
+        // Upload uniforms and draw fullscreen shader.
+        glfw::getFramebufferSize(window, &fb_w, &fb_h);
+        gl::useProgram(program.id);
+        gl::uniform2f(u_res, (float)fb_w, (float)fb_h);
+        gl::uniform1f(u_time, (float)now);
+        gl::uniform1f(u_bass, bass);
+        gl::uniform1fv(u_bins, NUM_BINS, bins);
+        gl::uniform1fv(u_peaks, NUM_BINS, peaks);
+        gl::uniform1fv(u_wave, NUM_WAVE, wave);
+        gl::drawArrays(gl::TRIANGLES, 0, 3);
+
+        glfw::swapBuffers(window);
+        glfw::pollEvents();
+
+        // Update window title with live FPS every 0.5 s.
+        fps_frames++;
+        if (now - fps_timer >= 0.5) {
+            double fps = (double)fps_frames / (now - fps_timer);
+            string::String title = string::String::new();
+            title.pushf("Z Audio Spectrum Visualizer  |  {}  |  {:.0} FPS", mode_label, fps);
+            glfw::setWindowTitle(window, title.cstr());
+            title.free();
+            fps_frames = 0;
+            fps_timer = now;
+        }
+    }
+
+    return 0;
+}

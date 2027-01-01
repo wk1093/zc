@@ -1,0 +1,20 @@
+typedef unsigned int Enum;
+struct Point {
+struct Hidden {
+int add(int a, int b) {
+Enum kind(void) {
+int pointSum(Point* p) {
+int hiddenValue(Hidden* h) {
+c::uint32_t wide(c::uint32_t v) {
+int libDefault(void) {
+int libIn(void) {
+int one(void) {
+int extraOther(void) {
+#Xdefine LIMIT c::LIB_LIMIT
+#Xdefine LIB_2D c::LIB_2D
+#Xdefine LIB_int c::LIB_int
+#Xdefine square(...) c::glxSquare(__VA_ARGS__)
+3 7 7 42
+11 12 40 2 5 36
+1 2
+9

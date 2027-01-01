@@ -1,0 +1,11 @@
+error: mismatched types
+error: mismatched types
+error: this pattern has 1 name, but `(int, char *)` has 2 elements
+error: cannot destructure a value of type `int`
+error: this pattern has 3 names, but `(int, char *)` has 2 elements
+error: no element `5` in tuple type `(int, char *)`
+error: `auto` variable `w` needs an initializer
+error: cannot infer the type of `v` from a brace-enclosed initializer
+error: a tuple element cannot be `void`
+error: mismatched types
+error: could not compile `t` due to 10 previous errors

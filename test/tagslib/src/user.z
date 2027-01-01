@@ -1,0 +1,21 @@
+// Tagged types used across a module boundary by test/tagsapp.
+ns tagslib;
+
+struct User {
+    int id `json:"id" yaml:"ident"`;
+    char *name `json:"name"`;
+    char *secret `json:"-" yaml:"-"`;
+    char *email `json:"email,omitempty"`;
+};
+
+generic<T> {
+    struct Box {
+        T item `json:"item"`;
+        int size `json:"n,omitempty"`;
+    };
+}
+
+User make_user(int id, const char *name) {
+    User u = {id, (char *)name, "hidden", null};
+    return u;
+}

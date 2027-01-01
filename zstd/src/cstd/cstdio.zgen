@@ -1,0 +1,13 @@
+[bindgen]
+module = z::cstdio
+headers = stdio.h,stdarg.h
+
+include_dirs =
+
+defines =
+
+allow =
+
+deny = flushall
+
+prepend_comment = true

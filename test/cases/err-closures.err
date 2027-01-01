@@ -1,0 +1,8 @@
+error: cannot return a capturing closure as `fn<int()>`
+error: assignment: cannot modify a `const` value of type `const int`
+help: closures capture variables read-only
+error: cannot capture the array `arr` by value
+error: cannot capture `nope`: it is not a variable
+help: a function pointer has no environment
+error: `closure` takes 1 argument, but 0 were given
+error: cannot iterate over a value of type `int`

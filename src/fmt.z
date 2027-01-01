@@ -1,0 +1,388 @@
+ns zc::fmt;
+
+// `zc fmt`: a layout normalizer for Z source. It rewrites only whitespace:
+// each line is re-indented from the bracket structure (4 spaces per level),
+// trailing whitespace is dropped, runs of blank lines collapse to one and the
+// file ends with a single newline. Tokens, comments and line breaks are never
+// moved, so formatting cannot change what a program means.
+//
+// Kept as written: preprocessor lines, the inside of multi-line tokens (block
+// comments are shifted along with their first line) and everything between
+// `// zc-fmt: off` and `// zc-fmt: on` comments.
+
+import z;
+import z::string;
+import zc::syntax as ::;
+import zc::mangle;
+
+// Token kinds of zc::syntax.
+#define FMT_WHITESPACE  1
+#define FMT_COMMENT     2
+#define FMT_IDENTIFIER  3
+#define FMT_PUNCTUATOR  7
+
+struct FmtTok {
+    int kind;
+    size_t start;
+    size_t len;
+    size_t line;
+    size_t end_line;
+    int dir;
+};
+
+// An open bracket. `base` is the indent level of the line that owns it: its
+// contents go one level deeper and its closing bracket returns to `base`.
+struct FmtOpen {
+    char ch;
+    int base;
+    int is_switch;
+    int is_init;
+    int outer_stmt;
+    int outer_delta;
+    int outer_width;
+    int delta;
+    int width;
+};
+
+static int tok_is(const char *src, FmtTok *t, const char *text) {
+    size_t n = string::len(text);
+    return t->len == n && string::ncmp(src + t->start, text, n) == 0;
+}
+
+static int tok_has(const char *src, FmtTok *t, const char *text) {
+    size_t n = string::len(text);
+    for (size_t i = 0; i + n <= t->len; i++) {
+        if (string::ncmp(src + t->start + i, text, n) == 0) return 1;
+    }
+    return 0;
+}
+
+static void push_n(mangle::StrBuf *out, const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++) out.push_char(s[i]);
+}
+
+static void push_indent(mangle::StrBuf *out, int width) {
+    for (int i = 0; i < width; i++) out.push_char(' ');
+}
+
+static int is_blank(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v';
+}
+
+static int indent_width(const char *s, size_t n) {
+    int w = 0;
+    for (size_t i = 0; i < n && (s[i] == ' ' || s[i] == '\t'); i++) w += s[i] == '\t' ? 4 - w % 4 : 1;
+    return w;
+}
+
+// Returns a newly allocated formatted copy of `source`.
+char *format_source(const char *source) {
+    const char *src = source ? source : "";
+    size_t src_len = string::len(src);
+
+    size_t num_lines = 1;
+    for (size_t i = 0; i < src_len; i++) if (src[i] == '\n') num_lines++;
+    size_t *line_start = (size_t *)z::malloc((num_lines + 1) * sizeof(size_t));
+    size_t li = 0;
+    line_start[li++] = 0;
+    for (size_t i = 0; i < src_len; i++) if (src[i] == '\n') line_start[li++] = i + 1;
+    line_start[num_lines] = src_len + 1;
+
+    size_t cap = 256;
+    size_t num_toks = 0;
+    FmtTok *toks = (FmtTok *)z::malloc(cap * sizeof(FmtTok));
+    SyntaxLexer lexer;
+    syntax_lexer_init(&lexer, src);
+    size_t cur_line = 0;
+    while (1) {
+        SyntaxToken t;
+        syntax_lexer_next(&lexer, &t);
+        if (syntax_token_is_end(&t)) break;
+        if (t.kind == FMT_WHITESPACE) continue;
+        if (num_toks == cap) {
+            cap *= 2;
+            toks = (FmtTok *)z::realloc(toks, cap * sizeof(FmtTok));
+        }
+        FmtTok *ft = &toks[num_toks++];
+        ft->kind = t.kind;
+        ft->start = t.start;
+        ft->len = t.length;
+        ft->dir = t.directive_id != 0;
+        while (line_start[cur_line + 1] <= t.start) cur_line++;
+        ft->line = cur_line;
+        size_t end = t.start + (t.length ? t.length - 1 : 0);
+        size_t el = cur_line;
+        while (line_start[el + 1] <= end) el++;
+        ft->end_line = el;
+    }
+
+    // Per line: its first token, the multi-line token it continues, whether
+    // it belongs to a preprocessor directive, and the shift applied to it.
+    long *first_tok = (long *)z::malloc(num_lines * sizeof(long));
+    long *inside = (long *)z::malloc(num_lines * sizeof(long));
+    char *directive = (char *)z::calloc(num_lines + 1, 1);
+    int *delta = (int *)z::calloc(num_lines + 1, sizeof(int));
+    for (size_t i = 0; i < num_lines; i++) {
+        first_tok[i] = -1;
+        inside[i] = -1;
+    }
+    for (size_t k = 0; k < num_toks; k++) {
+        FmtTok *t = &toks[k];
+        if (first_tok[t->line] < 0) first_tok[t->line] = (long)k;
+        for (size_t l = t->line + 1; l <= t->end_line; l++) inside[l] = (long)k;
+        if (t->dir) for (size_t l = t->line; l <= t->end_line; l++) directive[l] = 1;
+    }
+    for (size_t i = 0; i + 1 < num_lines; i++) {
+        if (!directive[i]) continue;
+        size_t e = line_start[i + 1] - 1;
+        size_t s = line_start[i];
+        while (e > s && is_blank(src[e - 1])) e--;
+        if (e > s && src[e - 1] == '\\') directive[i + 1] = 1;
+    }
+
+    size_t stack_cap = 32;
+    size_t depth = 0;
+    FmtOpen *stack = (FmtOpen *)z::malloc(stack_cap * sizeof(FmtOpen));
+    int prev_term = 1;
+    int stmt_level = 0;
+    int stmt_delta = 0;
+    int stmt_width = 0;
+    int pending_switch = 0;
+    FmtTok *prev_code = null;
+    int fmt_off = 0;
+    int pending_blank = 0;
+    int emitted = 0;
+
+    mangle::StrBuf out;
+    out.init();
+    for (size_t i = 0; i < num_lines; i++) {
+        size_t s = line_start[i];
+        size_t e = line_start[i + 1] - 1;
+        if (e > src_len) e = src_len;
+        size_t ce = e;
+        while (ce > s && is_blank(src[ce - 1])) ce--;
+        size_t cs = s;
+        while (cs < ce && (src[cs] == ' ' || src[cs] == '\t')) cs++;
+
+        // Tokens that start on this line.
+        size_t tk_begin = num_toks;
+        size_t tk_end = num_toks;
+        if (first_tok[i] >= 0) {
+            tk_begin = (size_t)first_tok[i];
+            tk_end = tk_begin;
+            while (tk_end < num_toks && toks[tk_end].line == i) tk_end++;
+        }
+        int comment_only = tk_begin < tk_end;
+        for (size_t k = tk_begin; k < tk_end; k++) if (toks[k].kind != FMT_COMMENT) comment_only = 0;
+        int turns_on = 0;
+        int turns_off = 0;
+        for (size_t k = tk_begin; k < tk_end; k++) {
+            if (toks[k].kind != FMT_COMMENT) continue;
+            if (tok_has(src, &toks[k], "zc-fmt: off")) turns_off = 1;
+            if (tok_has(src, &toks[k], "zc-fmt: on")) turns_on = 1;
+        }
+
+        int verbatim = fmt_off || directive[i] || inside[i] >= 0;
+        if (cs == ce && !verbatim) {
+            if (emitted) pending_blank = 1;
+            continue;
+        }
+        if (pending_blank) {
+            out.push_char('\n');
+            pending_blank = 0;
+        }
+
+        // Continuation lines (inside brackets, or of a statement split over lines)
+        // keep their alignment relative to the line they continue.
+        int level = 0;
+        int width = 0;
+        int old_width = indent_width(src + s, cs - s);
+        if (!directive[i] && inside[i] < 0 && tk_begin < tk_end) {
+            FmtTok *ft = &toks[tk_begin];
+            // Case labels sit at the switch's level, their statements one deeper.
+            // A comment line takes its label status from the code that follows.
+            FmtTok *lead = ft;
+            if (comment_only) {
+                lead = null;
+                for (size_t k = tk_end; k < num_toks; k++) {
+                    if (toks[k].kind != FMT_COMMENT && !toks[k].dir) {
+                        lead = &toks[k];
+                        break;
+                    }
+                }
+            }
+            FmtOpen *top = depth ? &stack[depth - 1] : null;
+            int is_case = lead && top && top->ch == '{' && top->is_switch &&
+                          (tok_is(src, lead, "case") || tok_is(src, lead, "default"));
+            size_t closers = 0;
+            for (size_t k = tk_begin; k < tk_end && closers < depth; k++) {
+                if (!(tok_is(src, &toks[k], "}") || tok_is(src, &toks[k], ")") || tok_is(src, &toks[k], "]"))) break;
+                closers++;
+            }
+            if (closers) {
+                level = stack[depth - closers].base;
+                width = level * 4;
+            } else if (!top || (top->ch == '{' && !top->is_init)) {
+                int inner = top ? top->base + (is_case ? 0 : 1) : 0;
+                int cont = !prev_term && !comment_only && !tok_is(src, ft, "{");
+                if (cont) {
+                    level = stmt_level + 1;
+                    width = old_width + stmt_delta;
+                    if (width <= stmt_width) width = stmt_width + 4;
+                } else {
+                    level = inner;
+                    width = level * 4;
+                    if (!comment_only) {
+                        stmt_level = level;
+                        stmt_delta = width - old_width;
+                        stmt_width = width;
+                    }
+                }
+            } else {
+                level = top->base + 1;
+                width = old_width + top->delta;
+                if (width <= top->width) width = top->width + 4;
+            }
+            // `goto` labels stay in the first column.
+            if (!closers && tk_begin + 1 < tk_end && ft->kind == FMT_IDENTIFIER && tok_is(src, &toks[tk_begin + 1], ":") &&
+                !tok_is(src, ft, "case") && !tok_is(src, ft, "default") &&
+                (tk_begin + 2 == tk_end || toks[tk_begin + 2].kind == FMT_COMMENT)) width = 0;
+            if (width < 0) width = 0;
+            if (level < 0) level = 0;
+        }
+
+        if (verbatim) {
+            if (inside[i] >= 0 && !directive[i] && !fmt_off && toks[inside[i]].kind == FMT_COMMENT) {
+                // Continuation of a block comment: keep its shape, move it with its first line.
+                int d = delta[toks[inside[i]].line];
+                delta[i] = d;
+                size_t p = s;
+                if (d < 0) {
+                    int removed = 0;
+                    while (p < ce && removed < -d && (src[p] == ' ' || src[p] == '\t')) {
+                        p++;
+                        removed++;
+                    }
+                } else {
+                    push_indent(&out, d);
+                }
+                push_n(&out, src + p, ce - p);
+            } else {
+                size_t ve = e;
+                if (ve > s && src[ve - 1] == '\r') ve--;
+                push_n(&out, src + s, ve - s);
+            }
+        } else {
+            delta[i] = width - old_width;
+            push_indent(&out, width);
+            push_n(&out, src + cs, ce - cs);
+        }
+        out.push_char('\n');
+        emitted = 1;
+
+        // Update the bracket structure with this line's code tokens.
+        int line_is_case = 0;
+        size_t code_count = 0;
+        FmtTok *first_code = null;
+        FmtTok *last_code = null;
+        for (size_t k = tk_begin; k < tk_end; k++) {
+            FmtTok *t = &toks[k];
+            if (t->kind == FMT_COMMENT || t->dir) continue;
+            if (!first_code) first_code = t;
+            last_code = t;
+            FmtTok *before = prev_code;
+            prev_code = t;
+            code_count++;
+            if (t->kind == FMT_PUNCTUATOR && t->len == 1) {
+                char c = src[t->start];
+                if (c == '{' || c == '(' || c == '[') {
+                    if (depth == stack_cap) {
+                        stack_cap *= 2;
+                        stack = (FmtOpen *)z::realloc(stack, stack_cap * sizeof(FmtOpen));
+                    }
+                    FmtOpen *o = &stack[depth++];
+                    o->ch = c;
+                    o->outer_stmt = stmt_level;
+                    o->outer_delta = stmt_delta;
+                    o->outer_width = stmt_width;
+                    o->delta = delta[i];
+                    o->width = width;
+                    o->is_switch = 0;
+                    o->is_init = 0;
+                    int in_parens = depth > 1 && (stack[depth - 2].ch != '{' || stack[depth - 2].is_init);
+                    if (c == '{') {
+                        // A brace list: `= {`, `({`, `, {` or `{ {` lays out like brackets.
+                        o->is_init = in_parens || (before && (tok_is(src, before, "=") || tok_is(src, before, ",") ||
+                                                                 tok_is(src, before, "(") || tok_is(src, before, "[") ||
+                                                                 tok_is(src, before, "return") ||
+                                                                 (tok_is(src, before, "{") && depth > 1 && stack[depth - 2].is_init)));
+                        o->base = in_parens ? level : stmt_level;
+                        o->is_switch = pending_switch;
+                        pending_switch = 0;
+                        prev_term = 1;
+                    } else {
+                        o->base = level;
+                        prev_term = 0;
+                    }
+                    continue;
+                }
+                if (c == '}' || c == ')' || c == ']') {
+                    char want = c == '}' ? '{' : c == ')' ? '(' : '[';
+                    size_t d = depth;
+                    while (d > 0 && stack[d - 1].ch != want) d--;
+                    if (d > 0) {
+                        depth = d - 1;
+                        stmt_level = stack[depth].outer_stmt;
+                        stmt_delta = stack[depth].outer_delta;
+                        stmt_width = stack[depth].outer_width;
+                    }
+                    // At file level a call without `;` is a macro invocation.
+                    prev_term = c == '}' || (c == ')' && depth == 0);
+                    continue;
+                }
+                if (c == ';') {
+                    pending_switch = 0;
+                    prev_term = 1;
+                    continue;
+                }
+                if (c == ',') {
+                    prev_term = depth == 0 || stack[depth - 1].ch == '{';
+                    continue;
+                }
+            }
+            if (tok_is(src, t, "switch")) pending_switch = 1;
+            prev_term = 0;
+        }
+        if (first_code && last_code && tok_is(src, last_code, ":")) {
+            line_is_case = tok_is(src, first_code, "case") || tok_is(src, first_code, "default");
+            int is_label = code_count == 2 && first_code->kind == FMT_IDENTIFIER;
+            if (line_is_case || is_label) prev_term = 1;
+        }
+
+        if (turns_off) fmt_off = 1;
+        if (turns_on) fmt_off = 0;
+    }
+
+    char *result_text = out.take();
+    if (!result_text) result_text = string::dup("");
+    size_t n = string::len(result_text);
+    while (n > 0 && (result_text[n - 1] == '\n')) n--;
+    result_text[n] = '\0';
+    if (n > 0) {
+        mangle::StrBuf fin;
+        fin.init();
+        fin.push(result_text);
+        fin.push_char('\n');
+        z::free(result_text);
+        result_text = fin.take();
+    }
+
+    z::free(stack);
+    z::free(delta);
+    z::free(directive);
+    z::free(inside);
+    z::free(first_tok);
+    z::free(toks);
+    z::free(line_start);
+    return result_text;
+}

@@ -1,0 +1,10 @@
+// @error
+
+static long apply(long (*f)(int), int a) {
+    return f(a);
+}
+
+int c::main() {
+    fn<int(int)> f = fn(int a) { return a * 2; };
+    return (int)apply(f, 3);
+}

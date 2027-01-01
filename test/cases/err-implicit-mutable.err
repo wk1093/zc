@@ -1,0 +1,3 @@
+error: mismatched types
+expected `char *`, found `z::string::String`
+  = help: `z::string::String` converts implicitly to `const char *` (with `as_cstr`), which would drop qualifiers

@@ -1,0 +1,28 @@
+== -j 8
+Build complete: build/pb
+180
+== -j1
+Build complete: build/pb
+180
+== default
+Build complete: build/pb
+180
+== exec workers
+Build complete: build/pb
+180
+== errors
+error: use of undeclared identifier `y`
+ --> ./src/leaf3.z:1:22
+1 | int leaf3() { return y; }
+
+error: use of undeclared identifier `x`
+ --> ./src/leaf9.z:1:22
+1 | int leaf9() { return x; }
+
+error: could not compile `pb` due to 2 previous errors
+same output with -j1
+same output with exec workers
+== bad counts
+error: -j needs a positive number of jobs, e.g. -j 4
+error: --jobs=x needs a positive number of jobs, e.g. -j 4
+error: -j needs a positive number of jobs, e.g. -j 4

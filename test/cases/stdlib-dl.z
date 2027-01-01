@@ -1,0 +1,21 @@
+import z::io;
+import z::dl;
+
+int c::main() {
+    dl::Library self = dl::Library::open_self().unwrap();
+    unsigned long (*len)(const char *) = dl::get<unsigned long (*)(const char *)>(&self, "strlen").unwrap();
+    io::println("strlen {}", len("hello"));
+    io::println("has strlen {} has bogus {}", self.has("strlen"), self.has("z_no_such_symbol"));
+
+    dl::Library m = dl::Library::open_name("m").unwrap();
+    double (*cosine)(double) = dl::get<double (*)(double)>(&m, "cos").unwrap();
+    io::println("cos(0) = {}", cosine(0.0));
+    io::println("missing symbol fails {}", dl::get<void (*)()>(&m, "z_no_such_symbol").error);
+    m.close();
+    io::println("closed {}", m.sym("cos").errmsg);
+
+    result<dl::Library> bad = dl::Library::open("libz_does_not_exist.so");
+    io::println("missing library fails {}", bad.error);
+    io::println("open_name fails {}", dl::Library::open_name("z_does_not_exist").error);
+    return 0;
+}

@@ -1,0 +1,14 @@
+import z::io;
+struct Lk { int lock; int (*run)(int); };
+void Lk::lock() { io::println("method lock {}", self->lock); }
+int Lk::run(int x) { return -x; }
+int twice(int x) { return x * 2; }
+int c::main() {
+    Lk l = {7, twice};
+    l.lock();
+    Lk *p = &l;
+    p.lock();
+    p->lock();
+    io::println("{}", l.run(4));
+    return 0;
+}

@@ -1,0 +1,10 @@
+[project]
+name = cabi
+target = exe
+output = cabi
+
+[build]
+src = src
+out = build
+include_dirs = csrc
+ldflags = build/cside.o

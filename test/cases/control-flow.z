@@ -1,0 +1,31 @@
+import z::io;
+
+static int classify(int n) {
+    switch (n) {
+    case 0: return 0;
+    case 1:
+    case 2: return 12;
+    default: break;
+    }
+    return n < 0 ? -1 : 99;
+}
+
+int c::main() {
+    int total = 0;
+    for (int i = 0; i < 10; i++) {
+        if (i == 3) continue;
+        if (i == 8) break;
+        total += i;
+    }
+    int w = 5;
+    while (w > 0) w -= 2;
+    int d = 0;
+    do d++; while (d < 4);
+    int k = 0;
+again:
+    k++;
+    if (k < 3) goto again;
+    io::printf("%d %d %d %d\n", total, w, d, k);
+    io::printf("%d %d %d %d\n", classify(0), classify(2), classify(5), classify(-7));
+    return 0;
+}

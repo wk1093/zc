@@ -1,0 +1,20 @@
+add 15
+apply 6
+inline 49
+thunk 42
+total 10
+big 28
+copy 5 3
+nested 405
+mk 7
+fn value 6
+picked 16 1
+field -9
+method 10
+generic 30
+vec len 4
+immediate 6
+fn vec 7
+explicit 5 5
+ptr ret yes
+fn ret fn 10

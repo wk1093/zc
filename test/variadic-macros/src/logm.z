@@ -1,0 +1,18 @@
+import z::io;
+
+// Exported variadic macros.
+#Xdefine LOG(fmt, ...) io::printf("[log] " fmt "\n", __VA_ARGS__)
+#Xdefine LOG0(fmt, ...) io::printf("[log] " fmt "\n" __VA_OPT__(,) __VA_ARGS__)
+#Xdefine GLUE(fmt, ...) io::printf(fmt "\n", ##__VA_ARGS__)
+#Xdefine COUNT(...) logm::count_args(__VA_ARGS__)
+#Xdefine FIRST(x, ...) (x)
+#Xdefine STR_ALL(...) #__VA_ARGS__
+#Xdefine NAMED(args...) io::printf(args)
+
+int count_args(...args) { return (int)args.count; }
+
+void local_use() {
+    LOG("local %d %s", 1, "x");
+    LOG0("local no args");
+    GLUE("glue no args");
+}

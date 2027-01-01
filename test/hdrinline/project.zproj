@@ -1,0 +1,11 @@
+[project]
+name   = hdrinline
+target = exe
+output = hdrinline
+
+[build]
+src          = src
+out          = build
+include_dirs = include
+lib_dirs     = ../../zstd/build
+cflags       = -std=gnu2x

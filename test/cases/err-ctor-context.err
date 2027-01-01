@@ -1,0 +1,2 @@
+error: `some` needs an `option<T>` here, but `int` is expected
+ --> ./src/main.z:4:22

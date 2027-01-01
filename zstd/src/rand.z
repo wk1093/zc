@@ -1,0 +1,205 @@
+/// @file
+/// @brief A fast pseudo-random number generator (xoshiro256**), ranges and shuffling.
+///
+/// `Rng::new(seed)` gives the same sequence for the same seed on every platform;
+/// `Rng::from_entropy()` seeds from the operating system for a different sequence each run.
+///
+/// ```c
+/// rand::Rng rng = rand::Rng::from_entropy();
+/// int die = (int)rng.range(1, 7);          // 1 to 6
+/// double x = rng.next_f64();               // [0, 1)
+/// rand::shuffle(&rng, cards);
+/// ```
+///
+/// @note Not suitable for cryptography: its output can be predicted from earlier outputs.
+ns z::rand;
+
+import z;
+import z::math;
+import z::time;
+cdep "stdio.h";
+
+/// @brief Generator state. Copying an `Rng` copies its position in the sequence.
+struct Rng {
+    unsigned long long s[4];
+};
+
+static unsigned long long splitmix64(unsigned long long *x) {
+    unsigned long long v = (*x += 0x9e3779b97f4a7c15ULL);
+    v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    v = (v ^ (v >> 27)) * 0x94d049bb133111ebULL;
+    return v ^ (v >> 31);
+}
+
+static unsigned long long rotl(unsigned long long x, int k) {
+    return (x << k) | (x >> (64 - k));
+}
+
+/// @return A generator whose sequence is determined by `seed`.
+static Rng Rng::new(unsigned long long seed) {
+    Rng r;
+    // Spread the seed so that similar seeds give unrelated sequences (and the state is never 0).
+    for (int i = 0; i < 4; i++) r.s[i] = splitmix64(&seed);
+    return r;
+}
+
+/// @return A generator seeded from the operating system (`/dev/urandom`), or from the clocks
+/// where that is unavailable.
+static Rng Rng::from_entropy() {
+    unsigned long long seed = 0;
+    int have = 0;
+#ifndef _WIN32
+    c::FILE *f = c::fopen("/dev/urandom", "rb");
+    if (f) {
+        have = c::fread(&seed, sizeof(seed), 1, f) == 1;
+        c::fclose(f);
+    }
+#endif
+    if (!have) {
+        Rng probe;
+        seed = (unsigned long long)time::Instant::now().ns ^ (unsigned long long)time::unix_millis() << 20 ^
+               (unsigned long long)(size_t)&probe;
+    }
+    return Rng::new(seed);
+}
+
+/// @return The next 64 random bits.
+unsigned long long Rng::next_u64() {
+    unsigned long long *s = self->s;
+    unsigned long long result = rotl(s[1] * 5, 7) * 9;
+    unsigned long long t = s[1] << 17;
+    s[2] ^= s[0];
+    s[3] ^= s[1];
+    s[1] ^= s[2];
+    s[0] ^= s[3];
+    s[2] ^= t;
+    s[3] = rotl(s[3], 45);
+    return result;
+}
+
+/// @return The next 32 random bits.
+unsigned Rng::next_u32() {
+    return (unsigned)(self->next_u64() >> 32);
+}
+
+/// @return A uniformly distributed number in [0, 1).
+double Rng::next_f64() {
+    return (double)(self->next_u64() >> 11) * (1.0 / 9007199254740992.0);
+}
+
+/// @return A uniformly distributed float in [0, 1).
+float Rng::next_f32() {
+    return (float)(self->next_u32() >> 8) * (1.0f / 16777216.0f);
+}
+
+/// @return A uniformly distributed boolean.
+bool Rng::next_bool() {
+    return (self->next_u64() >> 63) != 0;
+}
+
+/// @return A uniformly distributed integer in [0, n), or 0 if `n` is 0. Unbiased.
+unsigned long long Rng::below(unsigned long long n) {
+    if (n == 0) return 0;
+    // Reject the top partial block of 2^64 so that every residue is equally likely.
+    unsigned long long limit = (unsigned long long)0 - ((unsigned long long)0 - n) % n;
+    unsigned long long x = self->next_u64();
+    while (limit != 0 && x >= limit) x = self->next_u64();
+    return x % n;
+}
+
+/// @return A uniformly distributed integer in [lo, hi), or `lo` if `hi <= lo`.
+long long Rng::range(long long lo, long long hi) {
+    if (hi <= lo) return lo;
+    unsigned long long span = (unsigned long long)hi - (unsigned long long)lo;
+    return (long long)((unsigned long long)lo + self->below(span));
+}
+
+/// @return A uniformly distributed number in [lo, hi).
+double Rng::range_f64(double lo, double hi) {
+    return lo + (hi - lo) * self->next_f64();
+}
+
+/// @return A uniformly distributed float in [lo, hi).
+float Rng::range_f32(float lo, float hi) {
+    return lo + (hi - lo) * self->next_f32();
+}
+
+/// @return A normally distributed sample with mean `mean` and standard deviation `stddev` (Box-Muller).
+double Rng::normal(double mean, double stddev) {
+    double u1 = self->next_f64();
+    if (u1 < 1e-15) u1 = 1e-15;
+    double u2 = self->next_f64();
+    double z = math::sqrt(-2.0 * math::log(u1)) * math::cos(math::TAU * u2);
+    return mean + stddev * z;
+}
+
+/// @return `true` with probability `p` (clamped to [0, 1]).
+bool Rng::chance(double p) {
+    return self->next_f64() < p;
+}
+
+/// @brief Fill `n` bytes at `buf` with random bits.
+void Rng::fill(void *buf, size_t n) {
+    unsigned char *out = (unsigned char *)buf;
+    while (n >= 8) {
+        unsigned long long x = self->next_u64();
+        z::memcpy(out, &x, 8);
+        out += 8;
+        n -= 8;
+    }
+    if (n) {
+        unsigned long long x = self->next_u64();
+        z::memcpy(out, &x, n);
+    }
+}
+
+// ---- Thread-local default generator ----
+
+static _Thread_local Rng tl_rng;
+static _Thread_local bool tl_seeded = false;
+
+/// @return The calling thread's default generator, lazily seeded from entropy.
+Rng *thread_rng() {
+    if (!tl_seeded) {
+        tl_rng = Rng::from_entropy();
+        tl_seeded = true;
+    }
+    return &tl_rng;
+}
+
+/// @brief Seed the calling thread's default generator for a reproducible sequence.
+void seed(unsigned long long s) {
+    tl_rng = Rng::new(s);
+    tl_seeded = true;
+}
+
+unsigned long long u64() { return thread_rng()->next_u64(); }
+unsigned u32() { return thread_rng()->next_u32(); }
+double f64() { return thread_rng()->next_f64(); }
+float f32() { return thread_rng()->next_f32(); }
+bool next_bool() { return thread_rng()->next_bool(); }
+unsigned long long below(unsigned long long n) { return thread_rng()->below(n); }
+long long range(long long lo, long long hi) { return thread_rng()->range(lo, hi); }
+double range_f64(double lo, double hi) { return thread_rng()->range_f64(lo, hi); }
+float range_f32(float lo, float hi) { return thread_rng()->range_f32(lo, hi); }
+double normal(double mean, double stddev) { return thread_rng()->normal(mean, stddev); }
+bool chance(double p) { return thread_rng()->chance(p); }
+void fill(void *buf, size_t n) { thread_rng()->fill(buf, n); }
+
+generic<T> {
+    /// @brief Put the elements in a uniformly random order (Fisher-Yates).
+    void shuffle(Rng *rng, T[:] xs) {
+        for (size_t i = xs.len; i > 1; i--) {
+            size_t j = (size_t)rng->below((unsigned long long)i);
+            T t = xs[i - 1];
+            xs[i - 1] = xs[j];
+            xs[j] = t;
+        }
+    }
+
+    /// @return A uniformly chosen element, or the error "empty slice".
+    result<T> choose(Rng *rng, T[:] xs) {
+        if (xs.len == 0) return err("empty slice");
+        return ok(xs[(size_t)rng->below((unsigned long long)xs.len)]);
+    }
+}

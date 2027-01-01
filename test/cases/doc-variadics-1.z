@@ -1,0 +1,21 @@
+// From docs/variadics.md, example 1.
+// @backends: llvm c native
+import z::io;
+import z::reflect;
+
+void show(...args) {
+    for (size_t i = 0; i < args.count; i++) {
+        reflect::Any a = args.items[i];
+        io::println("#{}: {:t} = {:?}", i, a, a);
+    }
+}
+
+struct Point { int x; int y; };
+
+int c::main() {
+    Point p = {3, 4};
+    char ch = 'z';
+    const char *greeting = "hi";
+    show(42, 2.5f, ch, greeting, p);
+    return 0;
+}

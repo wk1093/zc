@@ -1,0 +1,16 @@
+[project]
+name = glad
+target = lib
+output = glad46core
+
+[build]
+src = src
+out = build
+
+[clib.glad46core]
+git = https://github.com/wk1093/glad46core
+build = commands
+command = cmake -S . -B $ZC_BUILD && cmake --build $ZC_BUILD
+command = mkdir -p $ZC_PREFIX/lib && cp $ZC_BUILD/libglad.a $ZC_PREFIX/lib
+command = mkdir -p $ZC_PREFIX/include && cp -r include/* $ZC_PREFIX/include
+link = -lGL

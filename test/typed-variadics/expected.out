@@ -1,0 +1,20 @@
+0: char = 'z' (code c, size 1)
+1: short = -3 (code s, size 2)
+2: float = 1.5 (code f, size 4)
+3: unsigned char = 200 (code Uc, size 1)
+4: long long = -9000000000 (code x, size 8)
+5: bool = true (code b, size 1)
+6: const char * = "hi\n" (code QKc, size 8)
+7: tv::shapes::Point = tv::shapes::Point { x: 3, y: 4 } (code TN2tv6shapes_S5Point, size 8)
+8: tv::main::Color = GREEN (code TN2tv4main_S5Color, size 4)
+9: tv::shapes::Point * = 0xADDR (code QTN2tv6shapes_S5Point, size 8)
+2 + 40 = 42
+hello world {literal} ff
+tv::shapes::Shape { name: "box", corners: [tv::shapes::Point { x: 0, y: 0 }, tv::shapes::Point { x: 2, y: 2 }], scale: 0.5, visible: 1, layer: -3 }
+arr=0xADDR first=1
+[info] point tv::shapes::Point { x: 3, y: 4 } has x=3
+count=3 none=0
+formatted '97-7' (4 bytes)
+c::size_t z::reflect::format(char *, c::size_t, const char *, z::reflect::Args)
+const char *
+kinds 7 4

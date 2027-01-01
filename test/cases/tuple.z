@@ -1,0 +1,34 @@
+// @lp64
+// @backends: llvm c native
+cdep "stdio.h";
+import z::io;
+import z::reflect;
+
+(int, char*) pair(int n) {
+    return (n * 2, "hi");
+}
+
+int sum((int, int) p) { return p.0 + p.1; }
+
+((int, double), char) nest() { return ((1, 2.5), 'z'); }
+
+int c::main() {
+    auto (a, b) = pair(21);
+    c::printf("%d %s\n", a, b);
+    auto (_, s) = pair(1);
+    c::printf("%s\n", s);
+    (int, char*) t = pair(5);
+    c::printf("%d %s\n", t.0, t.1);
+    t.0 = 9;
+    c::printf("%d\n", t.0);
+    c::printf("%d\n", sum((3, 4)));
+    auto n = nest();
+    c::printf("%d %.1f %c\n", n.0.0, n.0.1, n.1);
+    auto u = (1, 2.5);
+    c::printf("%d %.1f %d\n", u.0, u.1, (int)sizeof(u));
+    auto x = 7;
+    const auto y = x + 1;
+    c::printf("%d %d\n", x, y);
+    io::println("{} {} {}", t, u, n);
+    return 0;
+}

@@ -1,0 +1,40 @@
+// @cflags: -O2
+// If-conversion: small diamonds/triangles over scalars become cmov/csel.
+import z::io;
+
+static int clamp(int v, int lo, int hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+static long imax(long a, long b) { long r = a; if (b > r) r = b; return r; }
+static int iabs(int x) { if (x < 0) x = -x; return x; }
+static unsigned umin(unsigned a, unsigned b) { return a < b ? a : b; }
+static char *pick(char *a, char *b, int c) { char *p; if (c) p = a; else p = b; return p; }
+
+// two variables updated in each arm
+static void minmax(int *xs, int n, int *mn, int *mx) {
+    int lo = xs[0];
+    int hi = xs[0];
+    for (int i = 1; i < n; i++) {
+        int v = xs[i];
+        if (v < lo) { lo = v; } else { hi = hi > v ? hi : v; }
+    }
+    *mn = lo;
+    *mx = hi;
+}
+
+int c::main() {
+    long sum = 0;
+    for (int i = -50; i < 1050; i++) sum += clamp(i * 7 % 1300 - 100, 100, 900);
+    io::println("clamp {}", sum);
+    io::println("max {} {} {}", imax(3, 9), imax(-4, -8), imax(5, 5));
+    io::println("abs {} {} {}", iabs(-7), iabs(7), iabs(0));
+    io::println("umin {} {}", (long)umin(4000000000u, 7u), (long)umin(1u, 2u));
+    io::println("pick {} {}", pick("a", "b", 1), pick("a", "b", 0));
+    int xs[9] = {5, -3, 12, 8, -9, 40, 0, 2, 7};
+    int lo; int hi;
+    minmax(xs, 9, &lo, &hi);
+    io::println("minmax {} {}", lo, hi);
+    return 0;
+}

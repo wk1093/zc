@@ -1,0 +1,29 @@
+ns stats;
+
+long total(const int xs[:]) {
+    long t = 0;
+    for (c::size_t i = 0; i < xs.len; i++) t += xs[i];
+    return t;
+}
+
+int[:] evens(int xs[:], int out[:]) {
+    c::size_t n = 0;
+    for (c::size_t i = 0; i < xs.len && n < out.len; i++) {
+        if (xs[i] % 2 == 0) out[n++] = xs[i];
+    }
+    return out[:n];
+}
+
+(int, int) minmax(const int xs[:]) {
+    int lo = xs[0], hi = xs[0];
+    for (c::size_t i = 1; i < xs.len; i++) {
+        if (xs[i] < lo) lo = xs[i];
+        if (xs[i] > hi) hi = xs[i];
+    }
+    return (lo, hi);
+}
+
+inline c::size_t count(const char s[:]) { return s.len; }
+
+int describe(int xs[:]) { return 1; }
+int describe(double d) { return 2; }

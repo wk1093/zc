@@ -1,0 +1,60 @@
+// @backends: llvm c native
+import z::io;
+import z::reflect;
+import z::serial;
+import z::msgpack;
+import z::json;
+
+struct Point { int x `msgpack:"x"`; int y `msgpack:"y"`; };
+struct Shape {
+    char *name `msgpack:"n"`;
+    Point pts[2] `msgpack:"p"`;
+    long long big;
+    unsigned long long huge;
+    float ratio;
+    int skip `msgpack:"-"`;
+    char *opt `msgpack:"opt,omitempty"`;
+    int count `msgpack:",omitempty"`;
+};
+
+struct Node { int v; struct Node *next; };
+union U { int i; float f; };
+struct HasUnion { union U u; };
+
+static void hex(const unsigned char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) io::printf("%02x", b[i]);
+    io::printf("\n");
+}
+
+int c::main() {
+    Shape s = {"tri", {{1, -2}, {300, -40000}}, -5000000000LL, 18446744073709551615ULL, 0.5f, 9, null, 0};
+    size_t len;
+    unsigned char *bytes = msgpack::encode(&len, s);
+    hex(bytes, len);
+    Shape back = {};
+    back.skip = 1;
+    if (!msgpack::decode(bytes, len, &back)) {
+        io::printf("error: %s\n", serial::last_error());
+        return 1;
+    }
+    io::println("{} {} {} {} {} {} {}", back.name, back.pts[1].x, back.pts[1].y, back.big, back.huge, back.ratio, back.skip);
+
+    // A JSON document converted to MessagePack and back through nodes.
+    serial::Node *n = json::parse("{\"a\": [1, 2.5, \"x\", null, true], \"b\": {}}");
+    unsigned char *raw = msgpack::write(n, &len);
+    hex(raw, len);
+    serial::Node *again = msgpack::parse(raw, len);
+    io::printf("%s\n", json::write(again, 0));
+
+    // Errors.
+    io::printf("%d %s\n", msgpack::decode(raw, len - 1, &back), serial::last_error());
+    unsigned char ext[3] = {0xd4, 1, 2};
+    io::printf("%d %s\n", msgpack::parse(ext, 3) != null, serial::last_error());
+    Node loop = {1, null};
+    loop.next = &loop;
+    io::printf("%d %s\n", msgpack::encode(&len, loop) != null, serial::last_error());
+    HasUnion hu = {};
+    io::printf("%d %s\n", msgpack::encode(&len, hu) != null, serial::last_error());
+    io::printf("%d %s\n", msgpack::decode(bytes, len, back), serial::last_error());
+    return 0;
+}

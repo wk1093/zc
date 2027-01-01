@@ -1,0 +1,111 @@
+// Formatted output built on z::reflect (the printing functions are z::io's). Every argument carries its type, so
+// placeholders need no type letters:
+//
+//     fmt::println("{} has {} items ({:.1}% full)", name, n, pct);
+//
+// Placeholders: `{}` next argument, `{2}` argument 2, and after a colon
+// `[[fill]align][+][#][0][width][.precision][type]` where align is `<`, `>`
+// or `^` and type is `?` (debug: quoted strings, struct fields), `x`/`X`/`o`/
+// `b` (radix), `e`/`f` (floats) or `t` (the argument's type name).
+// `{{` and `}}` are literal braces.
+ns z::fmt;
+
+import z;
+import z::reflect;
+import z::io;
+import z::string;
+import cstdio;
+
+void print(const char *f, ...args) {
+    io::print(f, args);
+}
+
+void println(const char *f, ...args) {
+    io::println(f, args);
+}
+
+void eprint(const char *f, ...args) {
+    io::eprint(f, args);
+}
+
+void eprintln(const char *f, ...args) {
+    io::eprintln(f, args);
+}
+
+void fprint(cstdio::FILE *out, const char *f, ...args) {
+    io::print(out, f, args);
+}
+
+void fprintln(cstdio::FILE *out, const char *f, ...args) {
+    io::println(out, f, args);
+}
+
+// A new heap string (release with z::free).
+char *format(const char *f, ...args) {
+    return reflect::sformat(f, args);
+}
+
+// Formats into `buf` (always NUL-terminated when size > 0). Returns the full
+// length, like snprintf, so a result >= size means the output was cut.
+size_t bufformat(char *buf, size_t size, const char *f, ...args) {
+    return reflect::format(buf, size, f, args);
+}
+
+// Appends to a string builder.
+void write(string::String *out, const char *f, ...args) {
+    out->pushf(f, args);
+}
+
+// Every argument formatted with `{}` and concatenated (release with z::free).
+char *concat(...args) {
+    string::String s = string::new();
+    for (size_t i = 0; i < args.count; i++) {
+        char small[128];
+        size_t n = reflect::format_value(small, sizeof(small), args.items[i]);
+        if (n < sizeof(small)) {
+            s.push_n(small, n);
+        } else {
+            char *big = (char *)z::malloc(n + 1);
+            if (!big) continue;
+            reflect::format_value(big, n + 1, args.items[i]);
+            s.push_n(big, n);
+            z::free(big);
+        }
+    }
+    return s.take();
+}
+
+// A byte count for people: 1536 -> "1.5 KiB" (release with z::free).
+char *bytes(unsigned long long n) {
+    const char *units[] = {"B", "KiB", "MiB", "GiB", "TiB", "PiB"};
+    double v = (double)n;
+    int u = 0;
+    while (v >= 1024 && u < 5) {
+        v /= 1024;
+        u++;
+    }
+    char buf[32];
+    if (u == 0) cstdio::snprintf(buf, sizeof(buf), "%llu B", n);
+    else cstdio::snprintf(buf, sizeof(buf), v < 10 ? "%.1f %s" : "%.0f %s", v, units[u]);
+    string::String s = string::from(buf);
+    return s.take();
+}
+
+// A duration in seconds for people: 0.0042 -> "4.2ms", 125 -> "2m5s".
+char *duration(double seconds) {
+    char buf[48];
+    if (seconds < 0.000001) cstdio::snprintf(buf, sizeof(buf), "%.0fns", seconds * 1e9);
+    else if (seconds < 0.001) cstdio::snprintf(buf, sizeof(buf), "%.1fus", seconds * 1e6);
+    else if (seconds < 1) cstdio::snprintf(buf, sizeof(buf), "%.1fms", seconds * 1e3);
+    else if (seconds < 60) cstdio::snprintf(buf, sizeof(buf), "%.2fs", seconds);
+    else {
+        long long total = (long long)seconds;
+        long long h = total / 3600;
+        long long m = (total / 60) % 60;
+        long long s = total % 60;
+        if (h) cstdio::snprintf(buf, sizeof(buf), "%lldh%lldm%llds", h, m, s);
+        else cstdio::snprintf(buf, sizeof(buf), "%lldm%llds", m, s);
+    }
+    string::String out = string::from(buf);
+    return out.take();
+}

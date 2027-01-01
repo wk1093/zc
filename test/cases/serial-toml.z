@@ -1,0 +1,48 @@
+// @backends: llvm c native
+import z::io;
+import z::reflect;
+import z::serial;
+import z::toml;
+import z::vec;
+
+struct Server { char *host; int port `toml:"port"`; };
+struct Owner { char *name; char *dob; };
+struct Config {
+    char *title `toml:"title"`;
+    Owner owner;
+    Server servers[2] `toml:"servers"`;
+    double ratio;
+    vec::Vec<int> ports `toml:"ports"`;
+    char *note `toml:"note,omitempty"`;
+    int enabled;
+};
+
+int c::main() {
+    const char *doc =
+        "# demo\n"
+        "title = \"TOML \\\"Example\\\"\"\n"
+        "ratio = 1_000.5e-3\n"
+        "ports = [ 8000, 0x1F41,\n  8002, ] # trailing\n"
+        "enabled = 1\n"
+        "\n[owner]\n"
+        "name = 'Tom Preston-Werner'\n"
+        "dob = 1979-05-27T07:32:00-08:00\n"
+        "\n[[servers]]\nhost = \"alpha\"\nport = 1\n"
+        "[[servers]]\nhost = \"beta\"\nport = 2\n";
+    Config cfg = {};
+    if (!toml::decode(doc, &cfg)) { io::printf("err: %s\n", serial::last_error()); return 1; }
+    io::println("{} | {} {} | {} {} | {} | {} {} | {}", cfg.title, cfg.owner.name, cfg.owner.dob,
+        cfg.servers[0].host, cfg.servers[1].port, cfg.ratio, cfg.ports.length, cfg.ports.get(1), cfg.enabled);
+    char *out = toml::encode(cfg);
+    io::printf("---\n%s---\n", out ? out : serial::last_error());
+    Config again = {};
+    io::printf("%d\n", toml::decode(out, &again));
+    io::printf("%s\n", toml::encode(again));
+    serial::Node *n = toml::parse("a.b.c = 1\na.d = \"\"\"\nmulti\\\n   line\"\"\"\n[x]\ny = {p = 1, q.r = [1, 'two']}\nz = inf\n");
+    if (!n) io::printf("err: %s\n", serial::last_error());
+    else io::printf("%s", toml::write(n));
+    io::printf("%d %s\n", toml::parse("a = 1\na = 2\n") != null, serial::last_error());
+    io::printf("%d %s\n", toml::parse("a = \n") != null, serial::last_error());
+    io::printf("%d %s\n", toml::parse("[t]\nx=1\n[t.x]\n") != null, serial::last_error());
+    return 0;
+}

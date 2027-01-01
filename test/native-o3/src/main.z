@@ -1,0 +1,149 @@
+import remote;
+
+struct Packet {
+    long x;
+    long y;
+    long z;
+    long w;
+};
+
+static Packet packet(long a, long b, long c, long d, long e, long f, long g, long h) {
+    Packet p = { a - h, b + g, c - f, d + e };
+    return p;
+}
+
+static long seventh(long a, long b, long c, long d, long e, long f, long g) {
+    return a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g;
+}
+
+static Packet invoke(Packet (*callback)(long, long, long, long, long, long, long, long)) {
+    return callback(10, 20, 30, 40, 50, 60, 70, 80);
+}
+
+static long leaf(long x) {
+    return x * 3;
+}
+
+static long zero(long x) {
+    return 0;
+}
+
+static long nested(long x) {
+    return leaf(x) + 1;
+}
+
+long c::hold(long x, long y) {
+    return nested(x) + y;
+}
+
+long c::hold_indirect(long (*callback)(long), long x, long y) {
+    return callback(x) + y;
+}
+
+#define STEPS(n) x = f(x + (n)); x = f(x + (n) + 1); x = f(x + (n) + 2); x = f(x + (n) + 3);
+
+static long select_path(int mode, long x, long (*f)(long)) {
+    switch (mode) {
+    case 0: return x + 1;
+    case 2: return x + 2;
+    case 3: return x + 3;
+    default: break;
+    }
+    STEPS(1)
+    STEPS(5)
+    STEPS(9)
+    STEPS(13)
+    STEPS(17)
+    STEPS(21)
+    STEPS(25)
+    STEPS(29)
+    STEPS(33)
+    STEPS(37)
+    return x;
+}
+
+long c::known_path(long x, long (*f)(long)) {
+    return select_path(0, x, f);
+}
+
+long c::general_path(int mode, long x, long (*f)(long)) {
+    return select_path(mode, x, f);
+}
+
+struct Big {
+    long a[8];
+};
+
+struct Tri {
+    long p;
+    long q;
+    long r;
+};
+
+// read-only by-value aggregate: the fast entry takes the caller's object
+static long sum_big(Big b) {
+    long s = 0;
+    for (int i = 0; i < 8; i++) s += b.a[i] * (i + 1);
+    return s;
+}
+
+// writes its copy: callers must still copy
+static long bump(Big b) {
+    b.a[0] += 5;
+    return b.a[0];
+}
+
+// the original is reachable through `p`: no copy elision
+static long peek(Big b, Big *p) {
+    p->a[0] = 99;
+    return b.a[0];
+}
+
+static long tri(Tri t) {
+    return t.p * 100 + t.q * 10 + t.r;
+}
+
+long c::big_calls(long x) {
+    Big b;
+    for (int i = 0; i < 8; i++) b.a[i] = x + i;
+    long s = sum_big(b);
+    long u = bump(b) + bump(b);
+    long v = peek(b, &b);
+    Tri t = { x, x + 1, x + 2 };
+    return s * 1000000 + u * 10000 + v * 100 + b.a[0] + tri(t);
+}
+
+// calls in tail position become jumps
+long c::tail_entry(long x) {
+    return nested(x + 1);
+}
+
+long c::pure_leaf(long x, long y) {
+    return x * y + 3;
+}
+
+// cross-module calls use the hidden fast entries and their clobber masks
+long cross(long x, long y) {
+    return remote::scale(x) + y;
+}
+
+long cross_spread(long x, long y) {
+    return remote::spread(x, y, 1, 2, 3, 4, 5);
+}
+
+int c::main() {
+    Packet direct = packet(1, 2, 3, 4, 5, 6, 7, 8);
+    Packet indirect = invoke(packet);
+    if (direct.x != -7 || direct.y != 9 || direct.z != -3 || direct.w != 9) return 1;
+    if (indirect.x != -70 || indirect.y != 90 || indirect.z != -30 || indirect.w != 90) return 2;
+    if (seventh(1, 2, 3, 4, 5, 6, 7) != 140) return 3;
+    if (c::hold(10, 7) != 38) return 4;
+    if (c::hold_indirect(leaf, 10, 7) != 37) return 5;
+    if (c::known_path(100, leaf) != 101 || c::general_path(0, 100, leaf) != 101) return 6;
+    if (c::general_path(1, 100, zero) != 0) return 7;
+    if (c::general_path(3, 100, zero) != 103) return 8;
+    if (c::big_calls(1) != 204 * 1000000 + 12 * 10000 + 1 * 100 + 99 + 123) return 9;
+    if (c::tail_entry(4) != 16 || c::pure_leaf(6, 7) != 45) return 10;
+    if (cross(2, 3) != 14 || cross_spread(2, 3) != 2 + 6 + 3 + 8 + 15 + 24 + 35) return 11;
+    return 0;
+}

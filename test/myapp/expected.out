@@ -1,0 +1,24 @@
+test1(5) (should be 10) = 10
+test1(3.14f) (should be 6.28) = 6.280000
+=== math tests ===
+3 + 4 = 7
+10 - 3: 7
+6 * 7: 42
+max(5, 9): 9
+clamp(15, 0, 10): 10
+=== string tests ===
+len("hello") = 5
+str_eq(abc,abc) = 1
+str_eq(abc,xyz) = 0
+=== struct tests ===
+StringView(hello world, len=11)
+StringView(zc lang, len=7)
+=== array tests ===
+[1, 2, 3, 4, 5] sum = 15
+=== result tests ===
+safe_div(10, 3): 3
+safe_div(5, 0): error: division by zero
+sqrt(16): 4
+sqrt(-4): error: negative input
+=== global tests ===
+bump: 76, counters: 11 20 35 41

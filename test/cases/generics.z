@@ -1,0 +1,27 @@
+import z::io;
+
+generic<T> {
+    struct Box { T value; };
+    T Box::get() { return self->value; }
+    void Box::set(T v) { self->value = v; }
+}
+
+generic<K, V> {
+    struct Pair { K key; V value; };
+    V Pair::second() { return self->value; }
+}
+
+static Box<int> make_box(int v) { Box<int> b; b.set(v); return b; }
+
+int c::main() {
+    Box<int> b = make_box(41);
+    Box<const char *> label = { "boxed" };
+    Pair<const char *, int> entry = { "answer", 42 };
+    Box<Box<int>> nested;
+    nested.value.value = 9;
+    Box<double> d;
+    d.set(2.5);
+    io::printf("%d %s %s=%d %d %.1f\n", b.get() + 1, label.get(), entry.key, entry.second(),
+               nested.value.get(), d.get());
+    return 0;
+}

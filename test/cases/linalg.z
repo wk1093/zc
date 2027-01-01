@@ -1,0 +1,29 @@
+import z::fmt;
+import z::linalg as la;
+
+int c::main() {
+    la::vec3 a = {1, 2, 3};
+    la::vec3 b = {4, 5, 6};
+    la::vec3 c = a + b * 2.0f;
+    fmt::println("c = {} {} {}", c.x, c.y, c.z);
+    fmt::println("dot = {}, cross.z = {}", la::dot(a, b), la::cross(a, b).z);
+    c += a;
+    c[0] = 100;
+    fmt::println("c = {} {} {} len={}", c[0], c.y, c.z, la::length((la::vec2){3, 4}));
+    fmt::println("eq {} ne {}", a == a, a != b);
+    la::mat4 m = la::translate((la::vec3){1, 2, 3}) * la::scale((la::vec3){2, 2, 2});
+    la::vec4 p = m * (la::vec4){1, 1, 1, 1};
+    fmt::println("p = {} {} {} {}", p.x, p.y, p.z, p.w);
+    option<la::mat4> inv = la::inverse(m);
+    la::vec4 q = inv.val * p;
+    fmt::println("has {} q = {} {} {} {}", inv.has, q.x, q.y, q.z, q.w);
+    la::mat3 r = {{{2, 0, 0}, {0, 3, 0}, {1, 1, 4}}};
+    fmt::println("det {} {}", la::determinant(r), la::determinant(la::mat4_identity() * 2.0f));
+    la::ivec2 iv = -(la::ivec2){3, -4};
+    fmt::println("iv {} {}", iv.x, iv.y);
+    fmt::println("{}", a);
+    la::ivec2 ni = la::ivec2::new(5, -6);
+    la::dvec4 nd = la::dvec4::new(1.5, 2, 3, 4);
+    fmt::println("new {} {} {} {} {}", ni.x, ni.y, la::vec2::new(1, 2) == (la::vec2){1, 2}, nd.x, nd.w);
+    return 0;
+}

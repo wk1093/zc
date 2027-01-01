@@ -1,0 +1,465 @@
+{
+  "name": "ZC (Z additions over C)",
+  "scopeName": "source.zc.injection",
+  "injectionSelector": "L:source.zc -string -comment",
+  "patterns": [
+    {
+      "include": "#field-tags"
+    },
+    {
+      "include": "#xdefine"
+    },
+    {
+      "include": "#generic-header"
+    },
+    {
+      "include": "#declarations"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#operator-overload"
+    },
+    {
+      "include": "#variadic-pack"
+    },
+    {
+      "include": "#result-and-option"
+    },
+    {
+      "include": "#generic-type"
+    },
+    {
+      "include": "#qualified-name"
+    },
+    {
+      "include": "#builtins"
+    }
+  ],
+  "repository": {
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.defer.zc",
+          "match": "\\bdefer\\b"
+        },
+        {
+          "name": "storage.type.function.closure.zc",
+          "match": "\\bfn\\b(?=\\s*[\\[(<])"
+        },
+        {
+          "name": "keyword.control.in.zc",
+          "match": "(?<=\\s)in\\b(?=\\s+[^\\s=;,)])"
+        },
+        {
+          "name": "support.function.enumerate.zc",
+          "match": "(?<=[^:]:)\\s*enumerate\\b(?=\\s*\\()"
+        },
+        {
+          "name": "storage.modifier.implicit.zc",
+          "match": "\\bimplicit\\b(?=\\s+[A-Za-z_:(])"
+        },
+        {
+          "name": "keyword.other.module.zc",
+          "match": "\\b(import|cdep|cextern|export|using|namespace)\\b"
+        },
+        {
+          "name": "keyword.other.import-as.zc",
+          "match": "(?<=\\s)as\\b(?=\\s*(::|[A-Za-z_]))"
+        },
+        {
+          "name": "keyword.control.test.zc",
+          "match": "^\\s*test\\b(?=\\s*(\"|\\{))"
+        },
+        {
+          "name": "support.function.expect.zc",
+          "match": "\\bexpect\\b(?=\\s*\\()"
+        },
+        {
+          "name": "variable.language.self.zc",
+          "match": "\\bself\\b"
+        },
+        {
+          "name": "storage.type.self.zc",
+          "match": "\\bSelf\\b"
+        },
+        {
+          "name": "keyword.control.label-address.zc",
+          "match": "&&(?=[A-Za-z_])"
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "name": "meta.namespace.declaration.zc",
+          "match": "^\\s*(ns)\\s+([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)\\s*(;)",
+          "captures": {
+            "1": {
+              "name": "keyword.other.namespace.zc"
+            },
+            "2": {
+              "name": "entity.name.namespace.zc"
+            },
+            "3": {
+              "name": "punctuation.terminator.statement.zc"
+            }
+          }
+        },
+        {
+          "name": "meta.import.zc",
+          "match": "\\b(import)\\s+([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)(?:\\s+(as)\\s+(::|[A-Za-z_][A-Za-z0-9_]*))?",
+          "captures": {
+            "1": {
+              "name": "keyword.other.import.zc"
+            },
+            "2": {
+              "name": "entity.name.namespace.zc"
+            },
+            "3": {
+              "name": "keyword.other.import-as.zc"
+            },
+            "4": {
+              "name": "entity.name.namespace.alias.zc"
+            }
+          }
+        },
+        {
+          "name": "meta.interface.declaration.zc",
+          "match": "\\b(interface)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.interface.zc"
+            },
+            "2": {
+              "name": "entity.name.type.interface.zc"
+            }
+          }
+        },
+        {
+          "name": "meta.enum-class.declaration.zc",
+          "match": "\\b(enum)\\s+(class)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.enum.zc"
+            },
+            "2": {
+              "name": "storage.modifier.class.zc"
+            },
+            "3": {
+              "name": "entity.name.type.enum.zc"
+            }
+          }
+        },
+        {
+          "name": "meta.function.static.zc",
+          "match": "\\b(static)\\b(?=[^;(){}=]*\\b[A-Za-z_][A-Za-z0-9_]*::[A-Za-z_][A-Za-z0-9_]*\\s*\\()",
+          "captures": {
+            "1": {
+              "name": "storage.modifier.static.zc"
+            }
+          }
+        }
+      ]
+    },
+    "generic-header": {
+      "patterns": [
+        {
+          "name": "meta.generic.header.zc",
+          "match": "\\b(generic)\\s*(<)([^<>{};]*)(>)",
+          "captures": {
+            "1": {
+              "name": "storage.modifier.generic.zc"
+            },
+            "2": {
+              "name": "punctuation.definition.generic.begin.zc"
+            },
+            "3": {
+              "patterns": [
+                {
+                  "name": "support.type.constraint.zc",
+                  "match": "(?<=:)\\s*[A-Za-z_][A-Za-z0-9_:]*"
+                },
+                {
+                  "name": "entity.name.type.parameter.zc",
+                  "match": "[A-Za-z_][A-Za-z0-9_]*"
+                }
+              ]
+            },
+            "4": {
+              "name": "punctuation.definition.generic.end.zc"
+            }
+          }
+        }
+      ]
+    },
+    "generic-type": {
+      "comment": "Name<T, U<V>> for capitalized names, so that `a < b` comparisons are left alone.",
+      "patterns": [
+        {
+          "name": "meta.generic.arguments.zc",
+          "begin": "\\b((?:[A-Za-z_][A-Za-z0-9_]*::)*)([A-Z][A-Za-z0-9_]*)(<)(?=[\\sA-Za-z0-9_:*,<>()\\[\\]&]*>)",
+          "beginCaptures": {
+            "1": {
+              "patterns": [
+                {
+                  "name": "entity.name.namespace.zc",
+                  "match": "[A-Za-z_][A-Za-z0-9_]*"
+                },
+                {
+                  "name": "punctuation.accessor.double-colon.zc",
+                  "match": "::"
+                }
+              ]
+            },
+            "2": {
+              "name": "entity.name.type.generic.zc"
+            },
+            "3": {
+              "name": "punctuation.definition.generic.begin.zc"
+            }
+          },
+          "end": ">",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.generic.end.zc"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#generic-type"
+            },
+            {
+              "include": "#result-and-option"
+            },
+            {
+              "include": "#qualified-name"
+            },
+            {
+              "include": "#builtins"
+            },
+            {
+              "name": "storage.type.zc",
+              "match": "\\b(const|volatile|unsigned|signed|char|short|int|long|float|double|void|struct|union|enum)\\b"
+            },
+            {
+              "name": "punctuation.separator.delimiter.zc",
+              "match": ","
+            }
+          ]
+        }
+      ]
+    },
+    "operator-overload": {
+      "patterns": [
+        {
+          "name": "meta.operator-overload.zc",
+          "match": "\\b(operator)\\s*(==|!=|<=|>=|\\+=|-=|\\*=|/=|%=|\\[\\]|<<|>>|[-+*/%<>!~^&|])",
+          "captures": {
+            "1": {
+              "name": "keyword.other.operator.zc"
+            },
+            "2": {
+              "name": "entity.name.function.operator.zc"
+            }
+          }
+        }
+      ]
+    },
+    "variadic-pack": {
+      "patterns": [
+        {
+          "name": "meta.parameter.pack.zc",
+          "match": "(\\.\\.\\.)([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.operator.variadic.zc"
+            },
+            "2": {
+              "name": "variable.parameter.pack.zc"
+            }
+          }
+        }
+      ]
+    },
+    "result-and-option": {
+      "patterns": [
+        {
+          "name": "storage.type.result.zc",
+          "match": "\\b(result|option)\\b(?=\\s*<)"
+        },
+        {
+          "name": "support.function.constructor.zc",
+          "match": "\\b(ok|err|some)\\b(?=\\s*\\()"
+        },
+        {
+          "name": "constant.language.none.zc",
+          "match": "\\bnone\\b"
+        },
+        {
+          "name": "support.function.unwrap-or.zc",
+          "match": "\\bunwrap_or\\b(?=\\s*\\()"
+        }
+      ]
+    },
+    "qualified-name": {
+      "patterns": [
+        {
+          "name": "meta.path.static-call.zc",
+          "match": "(?<=>)(::)([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "punctuation.accessor.double-colon.zc"
+            },
+            "2": {
+              "name": "entity.name.function.zc"
+            }
+          }
+        },
+        {
+          "name": "meta.path.zc",
+          "match": "\\b((?:[A-Za-z_][A-Za-z0-9_]*::)+)([A-Za-z_][A-Za-z0-9_]*)(?=\\s*\\()",
+          "captures": {
+            "1": {
+              "patterns": [
+                {
+                  "name": "support.other.namespace.c.zc",
+                  "match": "(?<![:\\w])c(?=::)"
+                },
+                {
+                  "name": "entity.name.type.zc",
+                  "match": "\\b[A-Z][A-Za-z0-9_]*(?=::)"
+                },
+                {
+                  "name": "entity.name.namespace.zc",
+                  "match": "[A-Za-z_][A-Za-z0-9_]*"
+                },
+                {
+                  "name": "punctuation.accessor.double-colon.zc",
+                  "match": "::"
+                }
+              ]
+            },
+            "2": {
+              "name": "entity.name.function.zc"
+            }
+          }
+        },
+        {
+          "name": "meta.path.zc",
+          "match": "\\b((?:[A-Za-z_][A-Za-z0-9_]*::)+)([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "patterns": [
+                {
+                  "name": "support.other.namespace.c.zc",
+                  "match": "(?<![:\\w])c(?=::)"
+                },
+                {
+                  "name": "entity.name.type.zc",
+                  "match": "\\b[A-Z][A-Za-z0-9_]*(?=::)"
+                },
+                {
+                  "name": "entity.name.namespace.zc",
+                  "match": "[A-Za-z_][A-Za-z0-9_]*"
+                },
+                {
+                  "name": "punctuation.accessor.double-colon.zc",
+                  "match": "::"
+                }
+              ]
+            },
+            "2": {
+              "name": "entity.name.type.or.variable.zc"
+            }
+          }
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.embed.zc",
+          "match": "@embed(?:_str)?\\b"
+        },
+        {
+          "name": "storage.type.builtin.zc",
+          "match": "\\b(bool|str|size_t|ssize_t|ptrdiff_t|wchar_t|max_align_t|int(?:8|16|32|64)_t|uint(?:8|16|32|64)_t|int_(?:least|fast)(?:8|16|32|64)_t|uint_(?:least|fast)(?:8|16|32|64)_t|intptr_t|uintptr_t|intmax_t|uintmax_t)\\b"
+        },
+        {
+          "name": "constant.language.zc",
+          "match": "\\b(null|true|false)\\b"
+        },
+        {
+          "name": "support.variable.va-args.zc",
+          "match": "\\b(__VA_ARGS__|__VA_OPT__)\\b"
+        }
+      ]
+    },
+    "xdefine": {
+      "patterns": [
+        {
+          "name": "meta.preprocessor.xdefine.zc",
+          "begin": "^\\s*(#\\s*Xdefine)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "beginCaptures": {
+            "1": {
+              "name": "keyword.control.directive.define.zc"
+            },
+            "2": {
+              "name": "entity.name.function.preprocessor.zc"
+            }
+          },
+          "end": "(?<!\\\\)$",
+          "patterns": [
+            {
+              "include": "#builtins"
+            },
+            {
+              "include": "#qualified-name"
+            },
+            {
+              "include": "source.c"
+            }
+          ]
+        }
+      ]
+    },
+    "field-tags": {
+      "comment": "Struct field tags: int id `json:\"id\" yaml:\"ident\"`;",
+      "patterns": [
+        {
+          "name": "string.quoted.other.tag.zc",
+          "begin": "`",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.tag.begin.zc"
+            }
+          },
+          "end": "`",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.tag.end.zc"
+            }
+          },
+          "patterns": [
+            {
+              "match": "([A-Za-z_][A-Za-z0-9_-]*)(:)(\"(?:[^\"\\\\]|\\\\.)*\")",
+              "captures": {
+                "1": {
+                  "name": "entity.other.attribute-name.tag.zc"
+                },
+                "2": {
+                  "name": "punctuation.separator.key-value.zc"
+                },
+                "3": {
+                  "name": "string.quoted.double.tag-value.zc"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

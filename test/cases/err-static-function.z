@@ -1,0 +1,10 @@
+// @backends: llvm c native
+// @error
+struct Point { int x; };
+static Point Point::new() { Point p = { 0 }; return p; }
+
+int c::main() {
+    Point p = Point::new();
+    p.new();
+    return 0;
+}

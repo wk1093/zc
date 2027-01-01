@@ -1,0 +1,800 @@
+// Format-independent serialization. Values are converted to and from a
+// `serial::Node` tree using their runtime type information, and each format
+// (z::json, z::toml, z::yaml, z::msgpack) only reads and writes nodes.
+//
+// Struct fields are named by their tag for the format (`json:"id"`), falling
+// back to the field name. Tag options:
+//   `json:"-"`            the field is never encoded or decoded
+//   `json:"id,omitempty"` the field is left out when it holds its zero value
+// See docs/serialization.md.
+ns z::serial;
+
+import z;
+import z::reflect;
+import cstring;
+import cstdlib;
+import cstdio;
+
+#Xdefine SERIAL_NULL   0
+#Xdefine SERIAL_BOOL   1
+#Xdefine SERIAL_INT    2
+#Xdefine SERIAL_FLOAT  3
+#Xdefine SERIAL_STRING 4
+#Xdefine SERIAL_ARRAY  5
+#Xdefine SERIAL_OBJECT 6
+
+#define MAX_DEPTH 256
+
+struct Node {
+    int kind;               // SERIAL_*
+    int is_unsigned;        // SERIAL_INT: `i` holds an unsigned value
+    int b;                  // SERIAL_BOOL
+    long long i;            // SERIAL_INT
+    double f;               // SERIAL_FLOAT
+    char *s;                // SERIAL_STRING (NUL-terminated, may contain NULs)
+    size_t len;             // SERIAL_STRING: bytes in `s`
+    Node **items;           // SERIAL_ARRAY / SERIAL_OBJECT: values
+    char **keys;            // SERIAL_OBJECT: keys, parallel to `items`
+    size_t count;
+    size_t cap;
+};
+
+// ---- Errors ----
+
+static char g_error[512];
+static char g_path[256];
+
+// The message of the last failed encode, decode or parse.
+const char *last_error() {
+    return g_error;
+}
+
+// Records an error (`{}` placeholders, as reflect::format); always returns 0.
+int fail(const char *fmt, ...args) {
+    char msg[400];
+    reflect::format(msg, sizeof(msg), fmt, args);
+    if (g_path[0]) cstdio::snprintf(g_error, sizeof(g_error), "%s: %s", g_path, msg);
+    else cstdio::snprintf(g_error, sizeof(g_error), "%s", msg);
+    return 0;
+}
+
+void clear_error() {
+    g_error[0] = 0;
+    g_path[0] = 0;
+}
+
+static size_t path_push_name(const char *name) {
+    size_t at = cstring::strlen(g_path);
+    if (at) cstdio::snprintf(g_path + at, sizeof(g_path) - at, ".%s", name);
+    else cstdio::snprintf(g_path, sizeof(g_path), "%s", name);
+    return at;
+}
+
+static size_t path_push_index(size_t index) {
+    size_t at = cstring::strlen(g_path);
+    cstdio::snprintf(g_path + at, sizeof(g_path) - at, "[%zu]", index);
+    return at;
+}
+
+static void path_pop(size_t at) {
+    if (at < sizeof(g_path)) g_path[at] = 0;
+}
+
+// ---- Nodes ----
+
+static char *copy_n(const char *s, size_t n) {
+    char *out = (char *)z::malloc(n + 1);
+    if (!out) return null;
+    if (n) cstring::memcpy(out, s, n);
+    out[n] = 0;
+    return out;
+}
+
+static Node *node_new(int kind) {
+    Node *n = (Node *)z::calloc(1, sizeof(Node));
+    n->kind = kind;
+    return n;
+}
+
+Node *new_null() {
+    return node_new(SERIAL_NULL);
+}
+
+Node *new_bool(int value) {
+    Node *n = node_new(SERIAL_BOOL);
+    n->b = value != 0;
+    return n;
+}
+
+Node *new_int(long long value) {
+    Node *n = node_new(SERIAL_INT);
+    n->i = value;
+    return n;
+}
+
+Node *new_uint(unsigned long long value) {
+    Node *n = node_new(SERIAL_INT);
+    n->i = (long long)value;
+    n->is_unsigned = value > 0x7fffffffffffffffULL;
+    return n;
+}
+
+Node *new_float(double value) {
+    Node *n = node_new(SERIAL_FLOAT);
+    n->f = value;
+    return n;
+}
+
+Node *new_string_n(const char *text, size_t len) {
+    Node *n = node_new(SERIAL_STRING);
+    n->s = copy_n(text ? text : "", text ? len : 0);
+    n->len = text ? len : 0;
+    return n;
+}
+
+Node *new_string(const char *text) {
+    return new_string_n(text, text ? cstring::strlen(text) : 0);
+}
+
+Node *new_array() {
+    return node_new(SERIAL_ARRAY);
+}
+
+Node *new_object() {
+    return node_new(SERIAL_OBJECT);
+}
+
+void Node::free();
+
+static void grow(Node *n) {
+    if (n->count < n->cap) return;
+    size_t cap = n->cap ? n->cap * 2 : 4;
+    n->items = (Node **)z::realloc(n->items, cap * sizeof(Node *));
+    if (n->kind == SERIAL_OBJECT) n->keys = (char **)z::realloc(n->keys, cap * sizeof(char *));
+    n->cap = cap;
+}
+
+// Appends to an array.
+void Node::push(Node *value) {
+    if (self->kind != SERIAL_ARRAY || !value) return;
+    grow(self);
+    self->items[self->count++] = value;
+}
+
+// Sets `key` of an object, replacing (and freeing) a previous value.
+void Node::set(const char *key, Node *value) {
+    if (self->kind != SERIAL_OBJECT || !value) return;
+    for (size_t i = 0; i < self->count; i++) {
+        if (cstring::strcmp(self->keys[i], key) == 0) {
+            self->items[i]->free();
+            self->items[i] = value;
+            return;
+        }
+    }
+    grow(self);
+    self->keys[self->count] = copy_n(key, cstring::strlen(key));
+    self->items[self->count++] = value;
+}
+
+// The value of `key` in an object, or null.
+Node *Node::get(const char *key) {
+    if (self->kind != SERIAL_OBJECT) return null;
+    for (size_t i = 0; i < self->count; i++) {
+        if (cstring::strcmp(self->keys[i], key) == 0) return self->items[i];
+    }
+    return null;
+}
+
+// Element `index` of an array (or the value of entry `index` of an object).
+Node *Node::at(size_t index) {
+    if ((self->kind != SERIAL_ARRAY && self->kind != SERIAL_OBJECT) || index >= self->count) return null;
+    return self->items[index];
+}
+
+// Key `index` of an object.
+const char *Node::key(size_t index) {
+    if (self->kind != SERIAL_OBJECT || index >= self->count) return null;
+    return self->keys[index];
+}
+
+size_t Node::len() {
+    if (self->kind == SERIAL_STRING) return self->len;
+    if (self->kind == SERIAL_ARRAY || self->kind == SERIAL_OBJECT) return self->count;
+    return 0;
+}
+
+int Node::is_null() {
+    return self->kind == SERIAL_NULL;
+}
+
+int Node::as_bool() {
+    if (self->kind == SERIAL_BOOL) return self->b;
+    if (self->kind == SERIAL_INT) return self->i != 0;
+    return 0;
+}
+
+long long Node::as_int() {
+    if (self->kind == SERIAL_INT) return self->i;
+    if (self->kind == SERIAL_FLOAT) return (long long)self->f;
+    if (self->kind == SERIAL_BOOL) return self->b;
+    return 0;
+}
+
+double Node::as_float() {
+    if (self->kind == SERIAL_FLOAT) return self->f;
+    if (self->kind == SERIAL_INT) return self->is_unsigned ? (double)(unsigned long long)self->i : (double)self->i;
+    return 0.0;
+}
+
+// The text of a string node, or null.
+const char *Node::as_str() {
+    return self->kind == SERIAL_STRING ? self->s : null;
+}
+
+// Frees the node, its children and keys.
+void Node::free() {
+    for (size_t i = 0; i < self->count; i++) {
+        if (self->items[i]) self->items[i]->free();
+        if (self->keys) z::free(self->keys[i]);
+    }
+    z::free(self->items);
+    z::free(self->keys);
+    z::free(self->s);
+    z::free(self);
+}
+
+const char *kind_name(int kind) {
+    switch (kind) {
+    case SERIAL_NULL: return "null";
+    case SERIAL_BOOL: return "a boolean";
+    case SERIAL_INT: return "an integer";
+    case SERIAL_FLOAT: return "a float";
+    case SERIAL_STRING: return "a string";
+    case SERIAL_ARRAY: return "an array";
+    case SERIAL_OBJECT: return "an object";
+    }
+    return "an unknown value";
+}
+
+// ---- Field names ----
+
+// The serialized name of a field for the tag key `tagkey`, in `buf`.
+// Returns 0 if the field is skipped (`-`).
+int field_name(const reflect::Field *f, const char *tagkey, char *buf, size_t size, int *omitempty) {
+    const char *v;
+    size_t n;
+    if (omitempty) *omitempty = 0;
+    if (tagkey && reflect::tag_lookup(f->tag, tagkey, &v, &n)) {
+        const char *comma = (const char *)cstring::memchr(v, ',', n);
+        size_t name_len = comma ? (size_t)(comma - v) : n;
+        if (name_len == 1 && v[0] == '-' && !comma) return 0;
+        if (omitempty) *omitempty = reflect::tag_option(f, tagkey, "omitempty");
+        if (name_len) {
+            if (name_len >= size) name_len = size - 1;
+            cstring::memcpy(buf, v, name_len);
+            buf[name_len] = 0;
+            return 1;
+        }
+    }
+    cstdio::snprintf(buf, size, "%s", f->name);
+    return 1;
+}
+
+// A vector shaped like `z::vec::Vec<T>`: {T *data; size_t length; size_t capacity;}.
+// Detected by layout, since instances are named after the instantiating module.
+static int is_vec(const reflect::TypeInfo *t) {
+    if (!t || t->kind != reflect::Z_KIND_STRUCT || t->count != 3 || !t->fields) return 0;
+    if (t->flags & (reflect::Z_FLAG_TUPLE | reflect::Z_FLAG_SLICE)) return 0;
+    const reflect::Field *f = t->fields;
+    return f[0].type && f[0].type->kind == reflect::Z_KIND_POINTER && f[0].type->elem &&
+           f[0].type->elem->size && cstring::strcmp(f[0].name, "data") == 0 &&
+           cstring::strcmp(f[1].name, "length") == 0 && cstring::strcmp(f[2].name, "capacity") == 0 &&
+           f[1].type && f[1].type->kind == reflect::Z_KIND_UINT && f[1].type->size == sizeof(size_t) &&
+           f[2].type && f[2].type->kind == reflect::Z_KIND_UINT && f[2].type->size == sizeof(size_t);
+}
+
+static int all_zero(const void *data, size_t n) {
+    const unsigned char *p = (const unsigned char *)data;
+    for (size_t i = 0; i < n; i++) if (p[i]) return 0;
+    return 1;
+}
+
+static int is_empty(reflect::Any v) {
+    const reflect::TypeInfo *t = v.type;
+    if (!t || !v.data) return 1;
+    if (reflect::is_string(t)) {
+        const char *s = reflect::as_str(v);
+        return !s || !s[0];
+    }
+    if (reflect::is_slice(t)) return reflect::slice_len(v) == 0;
+    if (is_vec(t)) return *(size_t *)((char *)v.data + t->fields[1].offset) == 0;
+    if (t->kind == reflect::Z_KIND_ARRAY) return t->count == 0;
+    if (t->kind == reflect::Z_KIND_STRUCT || t->kind == reflect::Z_KIND_UNION) return 0;
+    return all_zero(v.data, t->size);
+}
+
+// ---- Encoding ----
+
+static Node *encode(reflect::Any v, const char *tk, int depth);
+
+static int encode_fields(Node *obj, reflect::Any v, const char *tk, int depth) {
+    const reflect::TypeInfo *t = v.type;
+    for (unsigned int i = 0; i < t->count; i++) {
+        const reflect::Field *f = &t->fields[i];
+        if (!f->type) continue;
+        if (!f->name[0]) {
+            // An anonymous struct member: its fields are inlined.
+            reflect::Any inner = reflect::field(v, i);
+            if (reflect::is_record(inner.type) && inner.data && inner.type->fields &&
+                !(inner.type->flags & (reflect::Z_FLAG_TUPLE | reflect::Z_FLAG_SLICE))) {
+                if (!encode_fields(obj, inner, tk, depth + 1)) return 0;
+            }
+            continue;
+        }
+        char name[128];
+        int omit;
+        if (!field_name(f, tk, name, sizeof(name), &omit)) continue;
+        Node *child;
+        size_t mark = path_push_name(f->name);
+        if (f->bit_width) {
+            long long value = reflect::field_int(v, i);
+            if (omit && value == 0) { path_pop(mark); continue; }
+            child = f->type->kind == reflect::Z_KIND_BOOL ? new_bool(value != 0) : new_int(value);
+        } else {
+            reflect::Any fv = reflect::field(v, i);
+            if (omit && is_empty(fv)) { path_pop(mark); continue; }
+            child = encode(fv, tk, depth + 1);
+        }
+        if (!child) return 0;
+        path_pop(mark);
+        obj->set(name, child);
+    }
+    return 1;
+}
+
+static Node *encode_seq(reflect::Any v, size_t n, const reflect::TypeInfo *et, char *base, const char *tk, int depth) {
+    Node *arr = new_array();
+    for (size_t i = 0; i < n; i++) {
+        size_t mark = path_push_index(i);
+        Node *child = encode(reflect::make(et, base + i * et->size), tk, depth + 1);
+        if (!child) { arr->free(); return null; }
+        path_pop(mark);
+        arr->push(child);
+    }
+    return arr;
+}
+
+static Node *encode(reflect::Any v, const char *tk, int depth) {
+    const reflect::TypeInfo *t = v.type;
+    if (depth > MAX_DEPTH) {
+        g_path[0] = 0;
+        fail("value nested more than {} levels deep (is there a pointer cycle?)", MAX_DEPTH);
+        return null;
+    }
+    if (!t) { fail("missing type information"); return null; }
+    if (!v.data) return new_null();
+    switch (t->kind) {
+    case reflect::Z_KIND_BOOL:
+        return new_bool(reflect::as_int(v) != 0);
+    case reflect::Z_KIND_INT:
+        return new_int(reflect::as_int(v));
+    case reflect::Z_KIND_UINT:
+        return new_uint(reflect::as_uint(v));
+    case reflect::Z_KIND_FLOAT:
+        return new_float(reflect::as_float(v));
+    case reflect::Z_KIND_ENUM: {
+        const char *name = reflect::enum_name(t, reflect::as_int(v));
+        if (name) return new_string(name);
+        return new_int(reflect::as_int(v));
+    }
+    case reflect::Z_KIND_POINTER: {
+        if (reflect::is_string(t)) {
+            const char *s = reflect::as_str(v);
+            return s ? new_string(s) : new_null();
+        }
+        void *p = *(void **)v.data;
+        if (!p) return new_null();
+        const reflect::TypeInfo *et = t->elem;
+        if (!et || et->kind == reflect::Z_KIND_VOID || et->kind == reflect::Z_KIND_FUNCTION || et->kind == reflect::Z_KIND_OPAQUE) {
+            fail("cannot serialize a value of type `{}`", t->display);
+            return null;
+        }
+        return encode(reflect::deref(v), tk, depth + 1);
+    }
+    case reflect::Z_KIND_ARRAY: {
+        if (reflect::is_string(t)) {
+            const char *s = (const char *)v.data;
+            size_t n = 0;
+            while (n < t->count && s[n]) n++;
+            return new_string_n(s, n);
+        }
+        if (!t->elem) { fail("cannot serialize a value of type `{}`", t->display); return null; }
+        return encode_seq(v, t->count, t->elem, (char *)v.data, tk, depth);
+    }
+    case reflect::Z_KIND_STRUCT: {
+        if (reflect::is_slice(t)) {
+            const reflect::TypeInfo *et = t->fields[0].type->elem;
+            size_t n = reflect::slice_len(v);
+            char *data = *(char **)((char *)v.data + t->fields[0].offset);
+            if (reflect::is_char(et) && et->size == 1) return new_string_n(data, n);
+            return encode_seq(v, n, et, data, tk, depth);
+        }
+        if (is_vec(t)) {
+            const reflect::TypeInfo *et = t->fields[0].type->elem;
+            char *data = *(char **)((char *)v.data + t->fields[0].offset);
+            size_t n = *(size_t *)((char *)v.data + t->fields[1].offset);
+            return encode_seq(v, n, et, data, tk, depth);
+        }
+        if (!t->fields && t->count == 0 && (t->flags & reflect::Z_FLAG_SHALLOW)) {
+            fail("no field information for `{}`", t->display);
+            return null;
+        }
+        if (reflect::is_tuple(t)) {
+            Node *arr = new_array();
+            for (unsigned int i = 0; i < t->count; i++) {
+                size_t mark = path_push_index(i);
+                Node *child = encode(reflect::field(v, i), tk, depth + 1);
+                if (!child) { arr->free(); return null; }
+                path_pop(mark);
+                arr->push(child);
+            }
+            return arr;
+        }
+        Node *obj = new_object();
+        if (!encode_fields(obj, v, tk, depth)) {
+            obj->free();
+            return null;
+        }
+        return obj;
+    }
+    }
+    fail("cannot serialize a value of type `{}`", t->display);
+    return null;
+}
+
+// Converts `v` to a node tree; field tags are looked up under `tagkey`
+// (e.g. "json"; null uses the field names). Returns null on error.
+Node *to_node(reflect::Any v, const char *tagkey) {
+    clear_error();
+    return encode(v, tagkey, 0);
+}
+
+// to_node() of the first argument: `serial::value(user, "json")`.
+Node *value(const char *tagkey, ...args) {
+    if (!args.count) {
+        clear_error();
+        fail("no value given");
+        return null;
+    }
+    return to_node(args.items[0], tagkey);
+}
+
+// ---- Decoding ----
+
+static int decode(const Node *n, reflect::Any v, const char *tk, int depth);
+
+static int lower(int c) {
+    return c >= 'A' && c <= 'Z' ? c + 32 : c;
+}
+
+static int same_fold(const char *a, const char *b) {
+    while (*a && *b) {
+        if (lower(*a) != lower(*b)) return 0;
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+// Finds the field of `v` (or of its anonymous members) serialized as `key`.
+static int find_field(reflect::Any v, const char *key, const char *tk, int fold, reflect::Any *owner, unsigned int *index) {
+    const reflect::TypeInfo *t = v.type;
+    for (unsigned int i = 0; i < t->count; i++) {
+        const reflect::Field *f = &t->fields[i];
+        if (!f->type) continue;
+        if (!f->name[0]) {
+            reflect::Any inner = reflect::field(v, i);
+            if (reflect::is_record(inner.type) && inner.data && inner.type->fields &&
+                find_field(inner, key, tk, fold, owner, index)) return 1;
+            continue;
+        }
+        char name[128];
+        if (!field_name(f, tk, name, sizeof(name), null)) continue;
+        if (fold ? same_fold(name, key) : cstring::strcmp(name, key) == 0) {
+            *owner = v;
+            *index = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int decode_int(const Node *n, reflect::Any v, const reflect::TypeInfo *t) {
+    long long value;
+    int is_uns = 0;
+    if (n->kind == SERIAL_INT) {
+        value = n->i;
+        is_uns = n->is_unsigned;
+    } else if (n->kind == SERIAL_FLOAT && n->f == (double)(long long)n->f) {
+        value = (long long)n->f;
+    } else if (n->kind == SERIAL_BOOL && t->kind == reflect::Z_KIND_BOOL) {
+        value = n->b;
+    } else if (n->kind == SERIAL_STRING && reflect::is_char(t) && n->len == 1) {
+        value = (unsigned char)n->s[0];
+    } else {
+        return fail("expected {} for `{}`, found {}", t->kind == reflect::Z_KIND_BOOL ? "a boolean" : "an integer",
+                    t->display, kind_name(n->kind));
+    }
+    if (t->kind == reflect::Z_KIND_BOOL) return reflect::set_int(v, value != 0);
+    size_t bits = t->size * 8;
+    if (t->kind == reflect::Z_KIND_INT) {
+        if (is_uns) return fail("{} is out of range for `{}`", (unsigned long long)value, t->display);
+        if (bits < 64) {
+            long long lo = -(1LL << (bits - 1));
+            long long hi = (1LL << (bits - 1)) - 1;
+            if (value < lo || value > hi) return fail("{} is out of range for `{}`", value, t->display);
+        }
+    } else {
+        if (value < 0 && !is_uns) return fail("{} is out of range for `{}`", value, t->display);
+        if (bits < 64 && (unsigned long long)value > (1ULL << bits) - 1) {
+            return fail("{} is out of range for `{}`", (unsigned long long)value, t->display);
+        }
+    }
+    return reflect::set_int(v, value);
+}
+
+static int decode_seq(const Node *n, char *base, const reflect::TypeInfo *et, const char *tk, int depth) {
+    for (size_t i = 0; i < n->count; i++) {
+        size_t mark = path_push_index(i);
+        if (!decode(n->items[i], reflect::make(et, base + i * et->size), tk, depth + 1)) return 0;
+        path_pop(mark);
+    }
+    return 1;
+}
+
+static char *alloc_elems(size_t count, size_t size) {
+    return (char *)z::calloc(count ? count : 1, size ? size : 1);
+}
+
+static int decode(const Node *n, reflect::Any v, const char *tk, int depth) {
+    const reflect::TypeInfo *t = v.type;
+    if (depth > MAX_DEPTH) return fail("value nested too deeply");
+    if (!t || !v.data) return fail("nowhere to store the value");
+    switch (t->kind) {
+    case reflect::Z_KIND_BOOL:
+    case reflect::Z_KIND_INT:
+    case reflect::Z_KIND_UINT:
+        return decode_int(n, v, t);
+    case reflect::Z_KIND_FLOAT:
+        if (n->kind != SERIAL_INT && n->kind != SERIAL_FLOAT) {
+            return fail("expected a number for `{}`, found {}", t->display, kind_name(n->kind));
+        }
+        return reflect::set_float(v, n->as_float());
+    case reflect::Z_KIND_ENUM:
+        if (n->kind == SERIAL_STRING) {
+            long long value;
+            if (!reflect::enum_value(t, n->s, &value)) {
+                return fail("`{}` is not an enumerator of `{}`", n->s, t->display);
+            }
+            return reflect::set_int(v, value);
+        }
+        if (n->kind == SERIAL_INT) return reflect::set_int(v, n->i);
+        return fail("expected an enumerator name for `{}`, found {}", t->display, kind_name(n->kind));
+    case reflect::Z_KIND_POINTER: {
+        if (n->kind == SERIAL_NULL) return reflect::set_ptr(v, null);
+        if (reflect::is_string(t)) {
+            if (n->kind != SERIAL_STRING) return fail("expected a string for `{}`, found {}", t->display, kind_name(n->kind));
+            return reflect::set_ptr(v, copy_n(n->s, n->len));
+        }
+        const reflect::TypeInfo *et = t->elem;
+        if (!et || et->kind == reflect::Z_KIND_VOID || et->kind == reflect::Z_KIND_FUNCTION || et->kind == reflect::Z_KIND_OPAQUE) {
+            return fail("cannot deserialize into `{}`", t->display);
+        }
+        void *p = *(void **)v.data;
+        int fresh = !p;
+        if (fresh) p = alloc_elems(1, et->size);
+        if (!decode(n, reflect::make(et, p), tk, depth + 1)) {
+            if (fresh) z::free(p);
+            return 0;
+        }
+        return reflect::set_ptr(v, p);
+    }
+    case reflect::Z_KIND_ARRAY: {
+        if (reflect::is_string(t)) {
+            if (n->kind != SERIAL_STRING) return fail("expected a string for `{}`, found {}", t->display, kind_name(n->kind));
+            if (t->count && n->len >= t->count) {
+                return fail("string of {} bytes does not fit in `{}`", n->len, t->display);
+            }
+            return reflect::set_str(v, n->s);
+        }
+        if (n->kind != SERIAL_ARRAY) return fail("expected an array for `{}`, found {}", t->display, kind_name(n->kind));
+        if (n->count > t->count) return fail("{} elements do not fit in `{}`", n->count, t->display);
+        cstring::memset(v.data, 0, t->size);
+        return decode_seq(n, (char *)v.data, t->elem, tk, depth);
+    }
+    case reflect::Z_KIND_STRUCT: {
+        if (reflect::is_slice(t) || is_vec(t)) {
+            const reflect::TypeInfo *et = t->fields[0].type->elem;
+            char **data = (char **)((char *)v.data + t->fields[0].offset);
+            size_t *length = (size_t *)((char *)v.data + t->fields[1].offset);
+            int vec = is_vec(t);
+            if (n->kind == SERIAL_NULL) {
+                *data = null;
+                *length = 0;
+                if (vec) *(size_t *)((char *)v.data + t->fields[2].offset) = 0;
+                return 1;
+            }
+            if (!vec && n->kind == SERIAL_STRING && reflect::is_char(et) && et->size == 1) {
+                *data = copy_n(n->s, n->len);
+                *length = n->len;
+                return 1;
+            }
+            if (n->kind != SERIAL_ARRAY) return fail("expected an array for `{}`, found {}", t->display, kind_name(n->kind));
+            char *items = alloc_elems(n->count, et->size);
+            if (!decode_seq(n, items, et, tk, depth)) {
+                z::free(items);
+                return 0;
+            }
+            *data = items;
+            *length = n->count;
+            if (vec) *(size_t *)((char *)v.data + t->fields[2].offset) = n->count;
+            return 1;
+        }
+        if (!t->fields && (t->flags & reflect::Z_FLAG_SHALLOW)) return fail("no field information for `{}`", t->display);
+        if (reflect::is_tuple(t)) {
+            if (n->kind != SERIAL_ARRAY || n->count != t->count) {
+                return fail("expected an array of {} elements for `{}`", t->count, t->display);
+            }
+            for (unsigned int i = 0; i < t->count; i++) {
+                size_t mark = path_push_index(i);
+                if (!decode(n->items[i], reflect::field(v, i), tk, depth + 1)) return 0;
+                path_pop(mark);
+            }
+            return 1;
+        }
+        if (n->kind != SERIAL_OBJECT) return fail("expected an object for `{}`, found {}", t->display, kind_name(n->kind));
+        for (size_t k = 0; k < n->count; k++) {
+            reflect::Any owner;
+            unsigned int index;
+            if (!find_field(v, n->keys[k], tk, 0, &owner, &index) &&
+                !find_field(v, n->keys[k], tk, 1, &owner, &index)) continue;
+            const reflect::Field *f = &owner.type->fields[index];
+            size_t mark = path_push_name(f->name);
+            if (f->bit_width) {
+                const Node *item = n->items[k];
+                if (item->kind != SERIAL_INT && item->kind != SERIAL_BOOL) {
+                    return fail("expected an integer for `{}`, found {}", f->type->display, kind_name(item->kind));
+                }
+                reflect::set_field_int(owner, index, item->as_int());
+            } else if (!decode(n->items[k], reflect::field(owner, index), tk, depth + 1)) {
+                return 0;
+            }
+            path_pop(mark);
+        }
+        return 1;
+    }
+    }
+    return fail("cannot deserialize into `{}`", t->display);
+}
+
+// Stores the node tree `n` into the value `target` points at (its `data` must
+// be writable). Pointers, slices and vectors are allocated with z::malloc;
+// struct members absent from `n` keep their values. Returns 1 on success.
+int from_node(const Node *n, reflect::Any target, const char *tagkey) {
+    clear_error();
+    if (!n) return fail("no value to decode");
+    return decode(n, target, tagkey, 0);
+}
+
+// from_node() into `*args[0]`, which must be a pointer: `serial::assign(n, "json", &user)`.
+int assign(const Node *n, const char *tagkey, ...args) {
+    clear_error();
+    if (!args.count || !reflect::is_pointer(args.items[0].type)) {
+        return fail("decoding needs a pointer to the destination");
+    }
+    reflect::Any target = reflect::deref(args.items[0]);
+    if (!target.data) return fail("decoding into a null pointer");
+    return from_node(n, target, tagkey);
+}
+
+// The destination of a decode call: `*args[0]`, which must be a non-null pointer.
+int target_of(reflect::Args args, reflect::Any *out) {
+    clear_error();
+    if (!args.count || !reflect::is_pointer(args.items[0].type)) {
+        return fail("decoding needs a pointer to the destination (`decode(text, &value)`)");
+    }
+    *out = reflect::deref(args.items[0]);
+    if (!out->data) return fail("decoding into a null pointer");
+    return 1;
+}
+
+// ---- Shared helpers for text formats ----
+
+// Formats a float so that it reads back exactly and always looks like a float
+// ("1.0", not "1"). Returns 0 for NaN and infinities.
+int format_float(double f, char *buf, size_t size) {
+    if (f != f || f - f != 0.0) return 0;
+    for (int prec = 1; prec <= 17; prec++) {
+        cstdio::snprintf(buf, size, "%.*g", prec, f);
+        if (cstdlib::strtod(buf, null) == f) break;
+    }
+    if (cstring::strchr(buf, 'e') && f > -1e16 && f < 1e16 && (f >= 1e-4 || f <= -1e-4)) {
+        for (int prec = 0; prec <= 17; prec++) {
+            cstdio::snprintf(buf, size, "%.*f", prec, f);
+            if (cstdlib::strtod(buf, null) == f) break;
+        }
+    }
+    if (!cstring::strpbrk(buf, ".eEn")) {
+        size_t n = cstring::strlen(buf);
+        if (n + 3 <= size) {
+            buf[n] = '.';
+            buf[n + 1] = '0';
+            buf[n + 2] = 0;
+        }
+    }
+    return 1;
+}
+
+// Appends the UTF-8 encoding of `cp` to `out`; returns the byte count.
+int utf8_encode(unsigned int cp, char *out) {
+    if (cp < 0x80) { out[0] = (char)cp; return 1; }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+// Parses an integer literal with an optional sign, `0x`/`0o`/`0b` prefix and
+// (if `underscores`) `_` separators. Returns 1 and sets `out`/`is_unsigned` if
+// all of `text[0..n)` is consumed and the value fits in 64 bits.
+int parse_integer(const char *text, size_t n, int underscores, long long *out, int *is_unsigned) {
+    size_t i = 0;
+    int neg = 0;
+    if (i < n && (text[i] == '+' || text[i] == '-')) {
+        neg = text[i] == '-';
+        i++;
+    }
+    unsigned int base = 10;
+    if (i + 1 < n && text[i] == '0' && (text[i + 1] == 'x' || text[i + 1] == 'o' || text[i + 1] == 'b')) {
+        base = text[i + 1] == 'x' ? 16 : text[i + 1] == 'o' ? 8 : 2;
+        i += 2;
+    }
+    if (i >= n) return 0;
+    unsigned long long v = 0;
+    int digits = 0;
+    for (; i < n; i++) {
+        char c = text[i];
+        if (c == '_' && underscores && digits) continue;
+        unsigned int d;
+        if (c >= '0' && c <= '9') d = (unsigned int)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (unsigned int)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (unsigned int)(c - 'A' + 10);
+        else return 0;
+        if (d >= base) return 0;
+        if (v > (0xffffffffffffffffULL - d) / base) return 0;
+        v = v * base + d;
+        digits++;
+    }
+    if (!digits) return 0;
+    *is_unsigned = 0;
+    if (neg) {
+        if (v > 0x8000000000000000ULL) return 0;
+        *out = (long long)(0 - v);
+    } else {
+        *out = (long long)v;
+        *is_unsigned = v > 0x7fffffffffffffffULL;
+    }
+    return 1;
+}

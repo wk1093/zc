@@ -1,0 +1,12 @@
+[project]
+name = hellotriangle
+target = exe
+output = hellotriangle
+
+[build]
+src = src
+out = build
+
+[deps]
+glfw = path:../lib/glfw
+glad = path:../lib/glad46core

@@ -1,0 +1,24 @@
+// @backends: llvm c native
+import z::io;
+import z::reflect;
+
+struct Point { int x; int y; };
+
+static int count(...args) { return (int)args.count; }
+
+static void describe(const char *label, ...args) {
+    io::printf("%s:", label);
+    for (size_t i = 0; i < args.count; i++) {
+        reflect::Any a = args.items[i];
+        io::print(" {:t}={}", a, a);
+    }
+    io::printf("\n");
+}
+
+int c::main() {
+    Point p = { 3, 4 };
+    describe("vals", 1, 2.5, 'c', "str", p);
+    io::println("{} + {} = {}", 2, 3, 2 + 3);
+    io::printf("%d %d\n", count(), count(1, "a", 2.0));
+    return 0;
+}

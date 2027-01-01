@@ -1,0 +1,14 @@
+[bindgen]
+module = zc::clang
+headers = clang-c/Index.h
+
+include_dirs =
+
+defines =
+
+allow =
+
+# Exclude system structs that would conflict with C library types
+deny = tm,itimerspec,timespec,CXFileUniqueID
+
+prepend_comment = true

@@ -1,0 +1,2854 @@
+ns zc::translate;
+
+cdep "stdio.h";
+cdep "stdlib.h";
+cdep "unistd.h";
+
+import z;
+import z::io;
+import z::string;
+import z::vec;
+import zc::compiler as ::;
+import zc::mangle as ::;
+import zc::syntax as ::;
+import zc::semantic as ::;
+import zc::front::ast;
+import zc::front::parse;
+import zc::front::cheader;
+import zc::front::types;
+import zc::front::check;
+import zc::zir;
+import zc::front::lower;
+import zc::zir_front;
+import zc::pp;
+
+using namespace z;
+using namespace zc;
+
+struct TranslateAlias {
+    char *alias;
+    char *ns_str;
+};
+
+struct TranslateFuncMap {
+    char *source_name;
+    char *mangled_name;
+    Thing *thing;
+    int is_native;
+    int is_static;     // file-private; must not be written to the .sym file
+    int defined;       // set once this entry's own definition has been rewritten
+};
+
+struct TranslateStructMap {
+    char *name;
+    char *mangled;
+};
+
+struct TranslateImportEmission {
+    size_t start;
+    char *text;
+};
+
+struct TranslateGlobal {
+    char *name;
+    char *symbol;
+    Thing *type;
+};
+
+struct TranslateInput {
+    const char *source;
+    const char *source_name;
+    const char **search_dirs;
+    size_t      num_search_dirs;
+    const char *project_ns;
+    Namespace  *ns;
+    const char **include_dirs;  // C include directories, for `#include`
+    size_t      num_include_dirs;
+    const char **clang_args;    // target/include/define flags for parsing C headers
+    size_t      num_clang_args;
+    int         operators;      // the module may define operator overloads
+    int         implicit_casts; // the module may define implicit conversions
+};
+
+struct TranslateOutput {
+    Thing **new_things;
+    size_t  num_new_things;
+    char   *export_cdeps;      // newline-separated headers re-exported to importers
+    char   *native_globals;    // newline-separated `extern c::x;` names
+    char   *header_paths;      // newline-separated files read by libclang
+    char   *error;
+    char   *warnings;          // \x1e-separated checker warnings (diag.z records)
+    void   *zmod;              // ZMod * from the typed front end
+};
+
+static void translate_alias_free(TranslateAlias *a) {
+    if (!a) return;
+    if (a->alias) z::free(a->alias);
+    if (a->ns_str) z::free(a->ns_str);
+}
+
+static void translate_struct_map_free(TranslateStructMap *m) {
+    if (!m) return;
+    if (m->name) z::free(m->name);
+    if (m->mangled) z::free(m->mangled);
+}
+
+static const TranslateGlobal *translate_find_global(const vec::Vec<TranslateGlobal> *globals, const char *name) {
+    for (size_t i = 0; i < globals->length; i++) {
+        if (string::cmp(globals->data[i].name, name) == 0) return &globals->data[i];
+    }
+    return null;
+}
+
+static char *translate_trim_span(const char *start, size_t length) {
+    const char *end = start + length;
+    while (start < end && (*start == ' ' || *start == '\t' || *start == '\n' || *start == '\r')) start++;
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\n' || end[-1] == '\r')) end--;
+    return string::ndup(start, (size_t)(end - start));
+}
+
+static char *translate_trim_dup(const char *s) {
+    return s ? translate_trim_span(s, string::len(s)) : string::dup("");
+}
+
+static char *translate_macro_spelling(const char *source, size_t start, size_t end) {
+    mangle::StrBuf spelling; spelling.init();
+    for (size_t i = start; i < end; i++) {
+        if (source[i] == '\\') {
+            size_t next = i + 1;
+            if (next < end && source[next] == '\r') next++;
+            if (next < end && source[next] == '\n') {
+                i = next;
+                continue;
+            }
+        }
+        spelling.push_char(source[i] == '\n' || source[i] == '\r' ? ' ' : source[i]);
+    }
+    char *result = translate_trim_dup(spelling.as_str());
+    spelling.drop();
+    return result;
+}
+
+static char *translate_find_last_scope(const char *s) {
+    const char *last = null;
+    for (const char *p = s; p && p[0] && p[1]; p++) {
+        if (p[0] == ':' && p[1] == ':') last = p;
+    }
+    return (char *)last;
+}
+
+static int translate_is_ident_char(char c) {
+    return ((c >= 'A' && c <= 'Z') ||
+            (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') ||
+            c == '_');
+}
+
+static int translate_push_span(mangle::StrBuf *out, const char *source, size_t start, size_t end) {
+    char *text = string::ndup(source + start, end - start);
+    if (!text) return 0;
+    out->push(text);
+    z::free(text);
+    return 1;
+}
+
+static void translate_push_line_filename(mangle::StrBuf *buf, const char *source_name) {
+    for (const char *p = source_name ? source_name : ""; *p; p++) {
+        if (*p == '\\' || *p == '"') buf->push_char('\\');
+        buf->push_char(*p);
+    }
+}
+
+static void translate_next_token(SyntaxLexer *lexer, SyntaxToken *token) {
+    do {
+        syntax_lexer_next(lexer, token);
+    } while (token->kind == 1 || token->kind == 2);
+}
+
+static int translate_significant_token(SyntaxLexer *lexer, SyntaxToken *token) {
+    do {
+        syntax_lexer_next(lexer, token);
+    } while (token->kind == 1 || token->kind == 2);
+    return token->kind != 0;
+}
+
+static int translate_directive_start(const char *source, const SyntaxToken *token) {
+    return token->directive_id &&
+        (syntax_token_matches(source, token, "#") || syntax_token_matches(source, token, "%:"));
+}
+
+static size_t translate_macro_parameter(const char *source, SyntaxToken token, char **parameters, size_t count) {
+    if (token.kind == 3) {
+        for (size_t i = 0; i < count; i++) {
+            if (syntax_token_matches(source, &token, parameters[i])) return i;
+        }
+    }
+    return count;
+}
+
+static void translate_stringify_macro_arg(mangle::StrBuf *out, const char *argument) {
+    SyntaxLexer lexer;
+    syntax_lexer_init(&lexer, argument);
+    SyntaxToken token;
+    out->push_char('"');
+    int separated = 0;
+    int wrote_token = 0;
+    while (1) {
+        syntax_lexer_next(&lexer, &token);
+        if (!token.kind) break;
+        if (token.kind == 1 || token.kind == 2) {
+            separated = 1;
+            continue;
+        }
+        if (separated && wrote_token) out->push_char(' ');
+        for (size_t i = token.start; i < token.start + token.length; i++) {
+            char byte = argument[i];
+            if (byte == '\\' || byte == '"') out->push_char('\\');
+            out->push_char(byte);
+        }
+        wrote_token = 1;
+        separated = 0;
+    }
+    out->push_char('"');
+}
+
+static int translate_blank(const char *s) {
+    for (; s && *s; s++) {
+        if (*s != ' ' && *s != '\t' && *s != '\n' && *s != '\r') return 0;
+    }
+    return 1;
+}
+
+// Expands a macro body. When `variadic` is set the last parameter collects the
+// variadic arguments: `__VA_OPT__(x)` expands to `x` only if they are non-empty,
+// and `, ## args` drops the comma when they are empty (GNU).
+static char *translate_expand_macro_body(const char *body, char **parameters, char **arguments, size_t count,
+                                         int variadic) {
+    SyntaxLexer lexer;
+    syntax_lexer_init(&lexer, body);
+    SyntaxToken token;
+    mangle::StrBuf out; out.init();
+    size_t copied = 0;
+    int paste = 0;
+    int ok = 1;
+    int va_empty = variadic && count && translate_blank(arguments[count - 1]);
+    while (ok) {
+        translate_next_token(&lexer, &token);
+        if (!token.kind) break;
+        if (syntax_token_matches(body, &token, "##") || syntax_token_matches(body, &token, "%:%:")) {
+            ok = copied && !paste;
+            paste = 1;
+            copied = lexer.offset;
+            continue;
+        }
+        int pasted = paste;
+        if (!paste) ok = translate_push_span(&out, body, copied, token.start);
+        paste = 0;
+        if (!ok) break;
+        if (variadic && syntax_token_matches(body, &token, "__VA_OPT__")) {
+            SyntaxToken open;
+            translate_next_token(&lexer, &open);
+            ok = syntax_token_matches(body, &open, "(");
+            size_t from = lexer.offset, to = from;
+            int depth = 1;
+            while (ok && depth) {
+                translate_next_token(&lexer, &token);
+                if (!token.kind) { ok = 0; break; }
+                if (syntax_token_matches(body, &token, "(")) depth++;
+                else if (syntax_token_matches(body, &token, ")")) depth--;
+                to = token.start;
+            }
+            if (ok && !va_empty) {
+                char *inner = string::ndup(body + from, to - from);
+                char *expanded = translate_expand_macro_body(inner, parameters, arguments, count, variadic);
+                z::free(inner);
+                ok = expanded != null;
+                if (ok) { out.push(expanded); z::free(expanded); }
+            }
+        } else if (syntax_token_matches(body, &token, "#") || syntax_token_matches(body, &token, "%:")) {
+            translate_next_token(&lexer, &token);
+            size_t index = translate_macro_parameter(body, token, parameters, count);
+            ok = index < count;
+            if (ok) translate_stringify_macro_arg(&out, arguments[index]);
+        } else {
+            size_t index = translate_macro_parameter(body, token, parameters, count);
+            if (index < count) {
+                if (pasted && va_empty && index == count - 1) {
+                    // `, ## __VA_ARGS__` with no variadic arguments: drop the comma.
+                    while (out.len && (out.data[out.len - 1] == ' ' || out.data[out.len - 1] == '\t')) out.len--;
+                    if (out.len && out.data[out.len - 1] == ',') out.len--;
+                    out.data[out.len] = 0;
+                }
+                out.push(arguments[index]);
+            } else {
+                ok = translate_push_span(&out, body, token.start, lexer.offset);
+            }
+        }
+        copied = lexer.offset;
+    }
+    if (ok && !paste) out.push(body + copied);
+    char *result = ok && !paste ? out.take() : null;
+    out.drop();
+    return result;
+}
+
+static char **translate_split_csv_dup(const char *s, size_t *out_count) {
+    vec::Vec<char *> parts = vec::Vec<char *>::new();
+    const char *p = s ? s : "";
+    const char *seg = p;
+    while (1) {
+        if (*p == ',' || *p == '\0') {
+            char *tok = translate_trim_span(seg, (size_t)(p - seg));
+            if (tok && *tok) parts.push(tok);
+            else if (tok) z::free(tok);
+            if (!*p) break;
+            seg = p + 1;
+        }
+        p++;
+    }
+    *out_count = parts.length;
+    char **arr = parts.data;
+    parts.data = null;
+    parts.free();
+    return arr;
+}
+
+// A macro Thing stores `name (params) body`.
+static int translate_macro_parts(const char *strg, char **out_name, char **out_params, char **out_body) {
+    *out_name = null; *out_params = null; *out_body = null;
+    if (!strg || !*strg) return 0;
+    const char *sp = string::chr(strg, ' ');
+    if (!sp) return 0;
+    char *name = string::ndup(strg, (size_t)(sp - strg));
+    const char *rest = sp + 1;
+    while (*rest == ' ') rest++;
+    if (*rest == '=') {
+        // object-like: `NAME = body`; params stay null
+        *out_name = name;
+        *out_body = translate_trim_dup(rest + 1);
+        return 1;
+    }
+    if (*rest != '(') { z::free(name); return 0; }
+    int depth = 0;
+    const char *scan = rest;
+    const char *close = null;
+    while (*scan) {
+        if (*scan == '(') depth++;
+        else if (*scan == ')') {
+            depth--;
+            if (depth == 0) { close = scan; break; }
+        }
+        scan++;
+    }
+    if (!close) { z::free(name); return 0; }
+    *out_name = name;
+    *out_params = string::ndup(rest + 1, (size_t)(close - (rest + 1)));
+    *out_body = translate_trim_dup(close + 1);
+    return 1;
+}
+
+// One imported macro under one of the qualified names it can be spelled with.
+struct TranslateMacro {
+    char *qualified;
+    char **parameters;
+    size_t count;
+    int variadic;
+    int object_like;
+    char *body;
+};
+
+static TranslateMacro *translate_macro_new(const char *qualified, const char *params_csv, const char *body) {
+    TranslateMacro *m = (TranslateMacro *)c::calloc(1, sizeof(TranslateMacro));
+    if (!m) return null;
+    m->qualified = string::dup(qualified);
+    m->body = string::dup(body ? body : "");
+    m->object_like = !params_csv;
+    m->parameters = m->object_like ? null : translate_split_csv_dup(params_csv, &m->count);
+    if (m->count) {
+        char *last = m->parameters[m->count - 1];
+        size_t n = string::len(last);
+        if (string::cmp(last, "...") == 0) {
+            m->variadic = 1;
+            z::free(last);
+            m->parameters[m->count - 1] = string::dup("__VA_ARGS__");
+        } else if (n > 3 && string::cmp(last + n - 3, "...") == 0) {
+            // GNU named variadic parameter: `args...` is used as `args`.
+            m->variadic = 1;
+            size_t k = n - 3;
+            while (k && (last[k - 1] == ' ' || last[k - 1] == '\t')) k--;
+            m->parameters[m->count - 1] = string::ndup(last, k);
+            z::free(last);
+        }
+    }
+    return m;
+}
+
+static void translate_macro_free(TranslateMacro *m) {
+    if (!m) return;
+    for (size_t i = 0; i < m->count; i++) z::free(m->parameters[i]);
+    if (m->parameters) z::free(m->parameters);
+    z::free(m->qualified);
+    z::free(m->body);
+    z::free(m);
+}
+
+// Expands every use of the imported macros in `macros` (qualified name ->
+// TranslateMacro) in a single pass over the source.
+// A 64Ki-bit Bloom filter of the identifier-like runs in `source` (strings
+// and comments included, which only over-approximates).
+static unsigned int translate_ident_hash(const char *s, size_t n) {
+    unsigned int h = 2166136261u;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (unsigned char)s[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static int translate_ident_char(char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' ||
+           (unsigned char)ch >= 128;
+}
+
+static void translate_ident_bloom(const char *source, unsigned long long *bits) {
+    for (size_t i = 0; i < 1024; i++) bits[i] = 0;
+    const char *p = source;
+    while (*p) {
+        if (!translate_ident_char(*p)) { p++; continue; }
+        const char *start = p;
+        while (translate_ident_char(*p)) p++;
+        unsigned int h = translate_ident_hash(start, (size_t)(p - start));
+        bits[(h >> 6) & 1023] |= 1ULL << (h & 63);
+        h = (h >> 16) | (h << 16);
+        bits[(h >> 6) & 1023] |= 1ULL << (h & 63);
+    }
+}
+
+static int translate_bloom_has(const unsigned long long *bits, const char *name, size_t n) {
+    unsigned int h = translate_ident_hash(name, n);
+    if (!(bits[(h >> 6) & 1023] & (1ULL << (h & 63)))) return 0;
+    h = (h >> 16) | (h << 16);
+    return (bits[(h >> 6) & 1023] & (1ULL << (h & 63))) != 0;
+}
+
+static void translate_bloom_add(unsigned long long *bits, const char *name, size_t n) {
+    unsigned int h = translate_ident_hash(name, n);
+    bits[(h >> 6) & 1023] |= 1ULL << (h & 63);
+    h = (h >> 16) | (h << 16);
+    bits[(h >> 6) & 1023] |= 1ULL << (h & 63);
+}
+
+// Whether some identifier-like run of `text` may start a macro path.
+static int translate_mentions(const unsigned long long *heads, const char *text) {
+    const char *p = text;
+    while (*p) {
+        if (!translate_ident_char(*p)) { p++; continue; }
+        const char *start = p;
+        while (translate_ident_char(*p)) p++;
+        if (translate_bloom_has(heads, start, (size_t)(p - start))) return 1;
+    }
+    return 0;
+}
+
+// Expands the macros of `macros` (whose paths start with identifiers in the
+// `heads` filter) in one pass over `source`. Sets *expanded when expanded
+// text may hold further macro uses, so another pass is needed.
+static char *translate_expand_token_macros(char *source, zc::front::types::SMap *macros,
+                                           const unsigned long long *heads, int *expanded, char **error) {
+    SyntaxLexer lexer;
+    syntax_lexer_init(&lexer, source);
+    mangle::StrBuf output; output.init();
+    SyntaxToken name;
+    size_t copied = 0;
+    int ok = 1;
+    while (ok) {
+        syntax_lexer_next(&lexer, &name);
+        if (!name.kind) break;
+        if (name.kind != 3 || name.directive_id) continue;
+        int head = translate_bloom_has(heads, source + name.start, name.length);
+        syntax_lexer_path(&lexer, &name);
+        if (!head) continue;
+        char *path = syntax_path_dup(source, &name);
+        if (!path) {
+            ok = 0;
+            break;
+        }
+        TranslateMacro *macro = (TranslateMacro *)zc::front::types::smap_get(macros, path);
+        z::free(path);
+        if (!macro) continue;
+        const char *qualified = macro->qualified;
+        const char *body = macro->body;
+        char **parameters = macro->parameters;
+        size_t count = macro->count;
+        int variadic = macro->variadic;
+        if (variadic && !parameters[count - 1]) {
+            ok = 0;
+            break;
+        }
+        if (macro->object_like) {
+            ok = translate_push_span(&output, source, copied, name.start);
+            if (ok) {
+                output.push(body);
+                copied = lexer.offset;
+                if (translate_mentions(heads, body)) *expanded = 1;
+            }
+            continue;
+        }
+        SyntaxLexer probe = lexer;
+        SyntaxToken token;
+        do {
+            syntax_lexer_next(&probe, &token);
+        } while (token.kind == 1 || token.kind == 2);
+        if (!syntax_token_matches(source, &token, "(")) continue;
+        vec::Vec<char *> args = vec::Vec<char *>::new();
+        size_t start = probe.offset;
+        size_t depth = 1;
+        int content = 0;
+        while (ok && depth) {
+            syntax_lexer_next(&probe, &token);
+            if (!token.kind || token.kind == 8 || token.directive_id) break;
+            if (token.kind == 1 || token.kind == 2) continue;
+            if (syntax_token_matches(source, &token, "(") || syntax_token_matches(source, &token, "[") ||
+                syntax_token_matches(source, &token, "{")) {
+                depth++;
+            } else if (syntax_token_matches(source, &token, ")") || syntax_token_matches(source, &token, "]") ||
+                       syntax_token_matches(source, &token, "}")) {
+                depth--;
+            }
+            if (!depth || (depth == 1 && syntax_token_matches(source, &token, ","))) {
+                if (content || depth || args.length || count) {
+                    char *arg = translate_macro_spelling(source, start, token.start);
+                    size_t previous = args.length;
+                    if (arg) args.push(arg);
+                    if (args.length == previous) {
+                        if (arg) z::free(arg);
+                        ok = 0;
+                    }
+                }
+                start = probe.offset;
+                content = 0;
+            } else content = 1;
+        }
+        if (ok && !depth && variadic && args.length >= count - 1) {
+            mangle::StrBuf extra; extra.init();
+            for (size_t i = count - 1; i < args.length; i++) {
+                if (i != count - 1) extra.push(", ");
+                extra.push(args.data[i]);
+                z::free(args.data[i]);
+            }
+            args.length = count - 1;
+            char *joined = extra.take();
+            if (joined) args.push(joined);
+            if (args.length != count) {
+                if (joined) z::free(joined);
+                ok = 0;
+            }
+        }
+        if (ok && !depth && args.length == count) {
+            char *expansion = translate_expand_macro_body(body, parameters, args.data, count, variadic);
+            ok = expansion && translate_push_span(&output, source, copied, name.start);
+            if (ok) {
+                output.push(expansion);
+                for (size_t i = name.start; i < probe.offset; i++) {
+                    if (source[i] == '\n') output.push_char('\n');
+                }
+                copied = probe.offset;
+                lexer = probe;
+                if (translate_mentions(heads, expansion)) *expanded = 1;
+            }
+            if (expansion) z::free(expansion);
+        } else if (ok) {
+            char detail[512];
+            io::format(detail, sizeof(detail), "%zu:%zu: %s in macro '%s'",
+                       syntax_source_line(source, name.line), name.column,
+                       depth ? "unterminated argument list" : "incorrect number of arguments", qualified);
+            *error = string::dup(detail);
+            ok = 0;
+        }
+        for (size_t i = 0; i < args.length; i++) z::free(args.data[i]);
+        args.free();
+    }
+    if (ok) output.push(source + copied);
+    z::free(source);
+    char *result = ok ? output.take() : null;
+    output.drop();
+    return result;
+}
+
+static int translate_module_matches(const char *module, const char *specified, const char *project) {
+    if (string::cmp(module, specified) == 0) return 1;
+    if (!project || !*project) return 0;
+    size_t length = string::len(project);
+    return string::strncmp(module, project, length) == 0 &&
+        module[length] == ':' && module[length + 1] == ':' &&
+        string::cmp(module + length + 2, specified) == 0;
+}
+
+static int translate_push_alias(vec::Vec<TranslateAlias> *aliases, const char *alias, const char *ns_str) {
+    for (size_t i = 0; i < aliases->length; i++) {
+        if (string::cmp(aliases->data[i].alias, alias) == 0 && string::cmp(aliases->data[i].ns_str, ns_str) == 0) return 1;
+    }
+    TranslateAlias a;
+    a.alias = string::dup(alias);
+    a.ns_str = string::dup(ns_str);
+    size_t count = aliases->length;
+    if (a.alias && a.ns_str) aliases->push(a);
+    if (aliases->length != count) return 1;
+    translate_alias_free(&a);
+    return 0;
+}
+
+// `using namespace N;` makes an imported module named N usable without a
+// qualifier, and modules nested in N usable by their path relative to N.
+static int translate_apply_using(const char *source, vec::Vec<TranslateAlias> *aliases) {
+    SyntaxModuleScanner scanner;
+    syntax_module_init(&scanner, source);
+    SyntaxExternal *external;
+    int ok = 1;
+    size_t imported = aliases->length;
+    while (ok && (external = syntax_module_next(&scanner)) != null) {
+        char *name = external->kind == 4 ? syntax_path_dup(source, &external->name) : null;
+        syntax_external_free(external);
+        if (!name) continue;
+        size_t name_len = string::len(name);
+        for (size_t i = 0; ok && i < imported; i++) {
+            const char *ns_str = aliases->data[i].ns_str;
+            const char *alias = aliases->data[i].alias;
+            if (string::cmp(alias, name) == 0 || string::cmp(ns_str, name) == 0) {
+                char *target = string::dup(ns_str);
+                ok = target && translate_push_alias(aliases, "::", target);
+                if (target) z::free(target);
+            } else if (string::ncmp(ns_str, name, name_len) == 0 && ns_str[name_len] == ':' &&
+                       ns_str[name_len + 1] == ':') {
+                char *target = string::dup(ns_str);
+                ok = target && translate_push_alias(aliases, target + name_len + 2, target);
+                if (target) z::free(target);
+            }
+        }
+        z::free(name);
+    }
+    if (scanner.parser.error) ok = 0;
+    syntax_module_drop(&scanner);
+    return ok;
+}
+
+static int translate_collect_aliases(const char *source, vec::Vec<TranslateAlias> *aliases) {
+    SyntaxModuleScanner scanner;
+    syntax_module_init(&scanner, source);
+    SyntaxExternal *external;
+    int ok = 1;
+    while ((external = syntax_module_next(&scanner)) != null) {
+        if (external->kind == 2) {
+            TranslateAlias a;
+            a.ns_str = syntax_path_dup(source, &external->name);
+            a.alias = external->alias.length ? syntax_path_dup(source, &external->alias) : null;
+            if (a.ns_str && !external->alias.length) {
+                char *last = translate_find_last_scope(a.ns_str);
+                a.alias = string::dup(last ? last + 2 : a.ns_str);
+            }
+            if (a.alias && a.ns_str) {
+                size_t count = aliases->length;
+                aliases->push(a);
+                if (aliases->length == count) {
+                    translate_alias_free(&a);
+                    ok = 0;
+                }
+            } else {
+                translate_alias_free(&a);
+                ok = 0;
+            }
+        }
+        syntax_external_free(external);
+        if (!ok) break;
+    }
+    if (scanner.parser.error) ok = 0;
+    syntax_module_drop(&scanner);
+    if (ok) ok = translate_apply_using(source, aliases);
+    return ok;
+}
+
+static int translate_is_exported_struct_name(const vec::Vec<Thing *> *exports, const char *name) {
+    for (size_t i = 0; i < exports->length; i++) {
+        Thing *t = exports->data[i];
+        if (t && t->type == THING_STRUCT && t->strg && string::cmp(t->strg, name) == 0) return 1;
+    }
+    return 0;
+}
+
+// Typedefs are transparent aliases: the target of local typedef `name`, unless
+// it is a self-reference such as `typedef enum Color Color`.
+static const Thing *translate_local_alias_target(const vec::Vec<Thing *> *exports, const char *name) {
+    for (size_t i = 0; i < exports->length; i++) {
+        Thing *t = exports->data[i];
+        if (!t || t->type != THING_TYPEDEF || !t->strg || !t->thing || string::cmp(t->strg, name) != 0) continue;
+        const Thing *target = t->thing;
+        if (target->type == THING_TYPE && !target->thing && !target->ns &&
+            string::cmp(target->strg, name) == 0) continue;
+        return target;
+    }
+    return null;
+}
+
+// Replaces local typedef names in `t` by their targets, leaving struct names
+// alone; used to see through typedefs when picking overloads.
+static void translate_resolve_local_aliases(Thing *t, const vec::Vec<Thing *> *exports, int depth) {
+    if (!t || !exports || depth > 32) return;
+    if (t->thing) translate_resolve_local_aliases(t->thing, exports, depth);
+    for (size_t i = 0; i < t->num_things; i++) translate_resolve_local_aliases(t->things[i], exports, depth);
+    if (t->type != THING_TYPE || t->ns || t->thing || !t->strg || !translate_is_ident_char(t->strg[0])) return;
+    if (translate_is_exported_struct_name(exports, t->strg)) return;
+    const Thing *target = translate_local_alias_target(exports, t->strg);
+    if (!target || target->type == THING_STRUCT) return;
+    Thing *copy = thing_clone(target);
+    if (!copy) return;
+    z::free(t->strg);
+    t->strg = copy->strg;
+    t->ns = copy->ns;
+    t->thing = copy->thing;
+    if (!t->num_things) {
+        t->things = copy->things;
+        t->num_things = copy->num_things;
+        copy->things = null;
+    }
+    t->type = THING_TYPE;
+    if (copy->things) {
+        for (size_t i = 0; i < copy->num_things; i++) thing_free(copy->things[i]);
+        z::free(copy->things);
+    }
+    z::free(copy);
+    translate_resolve_local_aliases(t, exports, depth + 1);
+}
+
+static unsigned long translate_hash_string(const char *s) {
+    unsigned long h = 5381;
+    for (const char *p = s ? s : ""; *p; p++) h = ((h << 5) + h) + (unsigned long)(unsigned char)(*p);
+    return h;
+}
+
+// Headers re-exported to importers, one per line.
+char *translate_export_cdep_list(const char *source) {
+    mangle::StrBuf out; out.init();
+    SyntaxModuleScanner scanner;
+    syntax_module_init(&scanner, source);
+    SyntaxExternal *external;
+    int ok = 1;
+    while ((external = syntax_module_next(&scanner)) != null) {
+        if (external->kind == 3 && external->exported) {
+            SyntaxToken header = external->name;
+            if (header.length < 2 || source[header.start] != '"' ||
+                source[header.start + header.length - 1] != '"') {
+                ok = 0;
+            } else if (header.length > 2) {
+                char *name = string::ndup(source + header.start + 1, header.length - 2);
+                if (!name) ok = 0;
+                else {
+                    if (out.len) out.push("\n");
+                    out.push(name);
+                    z::free(name);
+                }
+            }
+        }
+        syntax_external_free(external);
+        if (!ok) break;
+    }
+    if (scanner.parser.error) ok = 0;
+    syntax_module_drop(&scanner);
+    if (!ok) {
+        out.drop();
+        return null;
+    }
+    return out.take();
+}
+
+static char *translate_collect_export_cdeps(const char *list) {
+    mangle::StrBuf out; out.init();
+    const char *p = list;
+    while (p && *p) {
+        const char *eol = string::chr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : string::len(p);
+        if (len) {
+            if (out.len) out.push("\n");
+            out.push("CDEP=");
+            char *hdr = string::ndup(p, len);
+            out.push(hdr ? hdr : "");
+            if (hdr) z::free(hdr);
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    return out.take();
+}
+
+// The `_ZZmeta_<hash>` payload importers and the build read back from
+// objects: namespace, exported types/globals/macros and re-exported cdeps.
+static char *translate_metadata_payload(const Namespace *ns, const vec::Vec<Thing *> *exports, const char *cdep_list,
+                                        char *sym, size_t sym_size) {
+    char *ns_name = ns_to_str(ns);
+    unsigned long h = translate_hash_string(ns_name ? ns_name : "");
+    io::format(sym, sym_size, "_ZZmeta_%08lx", h & 0xfffffffful);
+
+    mangle::StrBuf payload; payload.init();
+    payload.push("NS=");
+    payload.push(ns_name ? ns_name : "");
+
+    for (size_t i = 0; i < exports->length; i++) {
+        Thing *t = exports->data[i];
+        if (!t) continue;
+        if (t->type == THING_STRUCT || t->type == THING_TYPEDEF || (t->type == THING_VAR && t->ns)) {
+            Mangler *m = mangler_new();
+            char *mg = m.mangle(t);
+            mangler_free(m);
+            if (mg && *mg) {
+                payload.push("\n");
+                if (t->type == THING_STRUCT) payload.push("STRUCT=");
+                else if (t->type == THING_TYPEDEF) payload.push("TYPEDEF=");
+                else payload.push("GLOBAL=");
+                payload.push(mg);
+            }
+            if (mg) z::free(mg);
+        } else if (t->type == THING_MACRO && t->strg && t->strg[0] == '@') {
+            payload.push("\nSPECIAL=");
+            payload.push(t->strg);
+        } else if (t->type == THING_MACRO) {
+            const char *name_end = string::chr(t->strg ? t->strg : "", ' ');
+            size_t name_len = name_end
+                ? (size_t)(name_end - t->strg)
+                : string::len(t->strg ? t->strg : "");
+            char *name = string::ndup(t->strg ? t->strg : "", name_len);
+            Mangler *m = mangler_new();
+            char *encoded = m.basic_mangle(name ? name : "", "M", t->ns);
+            mangler_free(m);
+            payload.push("\nMACRO=");
+            payload.push("_Z");
+            payload.push(encoded ? encoded : "");
+            if (name_end) payload.push(name_end + 1);
+            if (name) z::free(name);
+            if (encoded) z::free(encoded);
+        }
+    }
+
+    char *cdeps = translate_collect_export_cdeps(cdep_list);
+    if (cdeps && *cdeps) {
+        payload.push("\n");
+        payload.push(cdeps);
+    }
+    if (ns_name) z::free(ns_name);
+    if (cdeps) z::free(cdeps);
+    return payload.take();
+}
+
+static char *translate_rewrite_xdefines(char *source, const Namespace *ns,
+                                       vec::Vec<Thing *> *exports, char **error) {
+    mangle::StrBuf out; out.init();
+    SyntaxLexer lexer;
+    syntax_lexer_init(&lexer, source);
+    SyntaxToken token;
+    SyntaxToken directive;
+    size_t copied = 0;
+    const char *failure = null;
+    while (!failure) {
+        translate_next_token(&lexer, &token);
+        if (!token.kind) break;
+        if (!translate_directive_start(source, &token)) continue;
+        SyntaxLexer probe = lexer;
+        translate_next_token(&probe, &directive);
+        size_t id = token.directive_id;
+        if (directive.directive_id == id && (syntax_token_matches(source, &directive, "Xgeneric") ||
+                                             syntax_token_matches(source, &directive, "Xendgeneric"))) {
+            failure = "`#Xgeneric` blocks were removed; write `generic<T> { ... }` instead";
+            break;
+        }
+        if (directive.directive_id != id || !syntax_token_matches(source, &directive, "Xdefine")) continue;
+        lexer = probe;
+        if (!translate_push_span(&out, source, copied, directive.start)) {
+            failure = "could not emit #Xdefine";
+            break;
+        }
+        out.push("define");
+        copied = lexer.offset;
+        SyntaxToken name;
+        SyntaxToken open;
+        translate_next_token(&probe, &name);
+        if (name.directive_id != id || name.kind != 3) {
+            failure = "expected macro name after #Xdefine";
+            break;
+        }
+        SyntaxLexer after_name_lexer = probe;
+        translate_next_token(&probe, &open);
+        size_t after_name = name.start + name.length;
+        int function_like = open.directive_id == id && syntax_token_matches(source, &open, "(");
+        while (function_like && after_name < open.start) {
+            if (source[after_name] != '\\') break;
+            after_name++;
+            if (source[after_name] == '\r') after_name++;
+            if (source[after_name] != '\n') break;
+            after_name++;
+        }
+        if (!function_like || after_name != open.start) {
+            // Object-like macro: export as `NAME = body`.
+            probe = after_name_lexer;
+            size_t body_start = probe.offset;
+            size_t end = body_start;
+            while (1) {
+                translate_next_token(&probe, &token);
+                if (!token.kind || token.directive_id != id) break;
+                end = probe.offset;
+            }
+            char *spelling = syntax_path_dup(source, &name);
+            char *body = translate_macro_spelling(source, body_start, end);
+            mangle::StrBuf payload; payload.init();
+            if (spelling) payload.push(spelling);
+            payload.push(" = ");
+            if (body) payload.push(body);
+            Thing *macro = spelling && body ? thing_new(THING_MACRO, payload.as_str(), ns_clone(ns)) : null;
+            payload.drop();
+            if (spelling) z::free(spelling);
+            if (body) z::free(body);
+            size_t previous = exports->length;
+            if (macro) exports->push(macro);
+            if (exports->length == previous) {
+                if (macro) thing_free(macro);
+                failure = "could not export #Xdefine";
+            }
+            continue;
+        }
+
+        SyntaxToken close;
+        do {
+            translate_next_token(&probe, &close);
+        } while (close.kind && close.directive_id == id && !syntax_token_matches(source, &close, ")"));
+        if (close.directive_id != id || !syntax_token_matches(source, &close, ")")) {
+            failure = "expected ) after macro parameters";
+            break;
+        }
+        size_t body_start = probe.offset;
+        size_t end = body_start;
+        while (1) {
+            translate_next_token(&probe, &token);
+            if (!token.kind || token.directive_id != id) break;
+            end = probe.offset;
+        }
+        char *spelling = syntax_path_dup(source, &name);
+        char *params = translate_macro_spelling(source, open.start + open.length, close.start);
+        char *body = translate_macro_spelling(source, body_start, end);
+        mangle::StrBuf payload; payload.init();
+        if (spelling) payload.push(spelling);
+        payload.push(" (");
+        if (params) payload.push(params);
+        payload.push(") ");
+        if (body) payload.push(body);
+        Thing *macro = spelling && params && body ? thing_new(THING_MACRO, payload.as_str(), ns_clone(ns)) : null;
+        payload.drop();
+        if (spelling) z::free(spelling);
+        if (params) z::free(params);
+        if (body) z::free(body);
+        size_t previous = exports->length;
+        if (macro) exports->push(macro);
+        if (exports->length == previous) {
+            if (macro) thing_free(macro);
+            failure = "could not export #Xdefine";
+        }
+    }
+    if (failure) {
+        char detail[256];
+        io::format(detail, sizeof(detail), "%zu:%zu: %s",
+                   syntax_source_line(source, directive.line), directive.column, failure);
+        *error = string::dup(detail);
+    } else out.push(source + copied);
+    z::free(source);
+    char *result = failure ? null : out.take();
+    out.drop();
+    return result;
+}
+
+struct TranslateBinding {
+    char *name;
+    Thing *type;
+    TranslateBinding *next;
+};
+
+struct TranslateCallEmitter {
+    const char *source;
+    vec::Vec<TranslateFuncMap> *functions;
+    const vec::Vec<Thing *> *local_symbols;
+    const vec::Vec<Thing *> *imported_symbols;
+    const vec::Vec<TranslateStructMap> *local_types;
+    const vec::Vec<TranslateStructMap> *dependency_types;
+    const vec::Vec<TranslateStructMap> *native_names;
+    const vec::Vec<TranslateGlobal> *globals;
+    const Namespace *ns;
+    const vec::Vec<TranslateAlias> *aliases;
+    const char *project_ns;
+    TranslateBinding *bindings;
+    mangle::StrBuf *output;
+    mangle::StrBuf *native_globals;
+    mangle::StrBuf *sum_definitions;
+    vec::Vec<char *> *sum_ids;
+    size_t written;
+    const char *error;
+    size_t error_line;
+    size_t error_column;
+    const char *return_sumtype;
+    const char *expected_sumtype;      // sum type expected by expected_expr (initializer, argument, ...)
+    SyntaxExpr *expected_expr;
+    int unwrap_or_used;
+    int pack_declared;
+    int portable_c;
+    vec::Vec<Thing *> *owned_types;    // types synthesized by translate_expression_type
+};
+
+static TranslateBinding *translate_find_binding(TranslateCallEmitter *emitter, const char *name) {
+    for (TranslateBinding *binding = emitter->bindings; binding; binding = binding->next) {
+        if (string::cmp(binding->name, name) == 0) return binding;
+    }
+    return null;
+}
+
+static void translate_call_error(TranslateCallEmitter *emitter, SyntaxToken token, const char *message) {
+    if (emitter->error) return;
+    emitter->error = message;
+    emitter->error_line = token.line;
+    emitter->error_column = token.column;
+}
+
+static const char *translate_type_spelling(const vec::Vec<TranslateStructMap> *types, const char *name) {
+    for (size_t i = 0; i < types->length; i++) {
+        const TranslateStructMap *entry = &types->data[i];
+        if (string::cmp(name, entry->name) == 0) return entry->mangled;
+    }
+    return null;
+}
+
+static int translate_sum_expr_type(const Thing *type) {
+    return type && type->thing &&
+        (string::cmp(type->strg, "result") == 0 || string::cmp(type->strg, "option") == 0);
+}
+
+static int translate_add_type_spelling(vec::Vec<TranslateStructMap> *types,
+                                       const char *qualifier, const char *name, const char *spelling) {
+    if (!spelling) return 0;
+    mangle::StrBuf path; path.init();
+    if (qualifier && *qualifier && string::cmp(qualifier, "::") != 0) {
+        path.push(qualifier);
+        path.push("::");
+    }
+    path.push(name);
+    if (translate_type_spelling(types, path.as_str())) {
+        path.drop();
+        return 1;
+    }
+    TranslateStructMap entry;
+    entry.name = path.take();
+    entry.mangled = string::dup(spelling);
+    size_t count = types->length;
+    if (entry.name && entry.mangled) types->push(entry);
+    if (types->length != count) return 1;
+    translate_struct_map_free(&entry);
+    return 0;
+}
+
+static SyntaxToken translate_callee_name(const char *source, SyntaxExpr *expr) {
+    SyntaxToken name = expr->token;
+    SyntaxExpr *part = expr;
+    while (part->kind == 8 && syntax_token_matches(source, &part->operator_token, "::")) {
+        part = part->left;
+    }
+    if (part->kind != 1 || part->token.kind != 3) {
+        name.length = 0;
+        return name;
+    }
+    name = part->token;
+    name.length = expr->token.start + expr->token.length - name.start;
+    return name;
+}
+
+static const Thing *translate_unqualified_type(const Thing *type) {
+    while (type && (string::cmp(type->strg, "const") == 0 ||
+                    string::cmp(type->strg, "volatile") == 0)) type = type->thing;
+    return type;
+}
+
+// The parameter type introduced by `...name`: z::reflect::Args.
+static int translate_is_pack_type(const Thing *type) {
+    type = translate_unqualified_type(type);
+    if (!type || type->thing || string::cmp(type->strg, "Args") != 0 || !type->ns) return 0;
+    char *ns = ns_to_str(type->ns);
+    int pack = ns && string::cmp(ns, "z::reflect") == 0;
+    if (ns) z::free(ns);
+    return pack;
+}
+
+static int translate_type_match(const Thing *left, const Thing *right) {
+    if (!left || !right) return left == right;
+    int pointers = (left->strg[0] == '[' || string::cmp(left->strg, "*") == 0) &&
+                   (right->strg[0] == '[' || string::cmp(right->strg, "*") == 0);
+    if (!pointers && string::cmp(left->strg, right->strg) != 0) return 0;
+    if (left->ns && right->ns) {
+        char *a = ns_to_str(left->ns);
+        char *b = ns_to_str(right->ns);
+        int equal = a && b && string::cmp(a, b) == 0;
+        if (a) z::free(a);
+        if (b) z::free(b);
+        if (!equal) return 0;
+    }
+    return translate_type_match(left->thing, right->thing);
+}
+
+static int translate_type_conversion(const Thing *param, const Thing *arg) {
+    param = translate_unqualified_type(param);
+    arg = translate_unqualified_type(arg);
+    if (!param || !arg) return 0;
+    if (translate_type_match(param, arg)) return 3;
+    if ((param->strg[0] == '[' || string::cmp(param->strg, "*") == 0) &&
+        (arg->strg[0] == '[' || string::cmp(arg->strg, "*") == 0)) {
+        const Thing *dest = translate_unqualified_type(param->thing);
+        const Thing *src = translate_unqualified_type(arg->thing);
+        if (translate_type_match(dest, src)) return 2;
+        if (dest && src && (string::cmp(dest->strg, "void") == 0 ||
+                            string::cmp(src->strg, "void") == 0)) return 1;
+    }
+    return 0;
+}
+
+static const Thing *translate_expression_type(TranslateCallEmitter *emitter, SyntaxExpr *expr);
+
+// C spelling of z::reflect::Args as seen from this file, or null when the
+// module does not import z::reflect.
+static const char *translate_pack_spelling(TranslateCallEmitter *emitter) {
+    const char *spelling = translate_type_spelling(emitter->dependency_types, "z::reflect::Args");
+    if (spelling) return spelling;
+    char *ns = ns_to_str(emitter->ns);
+    if (ns && string::cmp(ns, "z::reflect") == 0) spelling = translate_type_spelling(emitter->local_types, "Args");
+    if (ns) z::free(ns);
+    return spelling;
+}
+
+// Whether the type of an expression is a typed pack, so passing it as the
+// last argument forwards the pack instead of wrapping it in a new one.
+static int translate_is_pack_value(TranslateCallEmitter *emitter, const Thing *type) {
+    type = translate_unqualified_type(type);
+    if (!type || type->thing) return 0;
+    if (translate_is_pack_type(type)) return 1;
+    if (string::cmp(type->strg, "Args") != 0) return 0;
+    const char *pack = translate_pack_spelling(emitter);
+    if (!pack) return 0;
+    mangle::StrBuf name; name.init();
+    if (type->ns && type->ns->num_parts) {
+        char *ns = ns_to_str(type->ns);
+        if (ns) name.push(ns);
+        if (ns) z::free(ns);
+        name.push("::");
+    }
+    name.push(type->strg);
+    const char *spelling = translate_type_spelling(emitter->local_types, name.as_str());
+    if (!spelling) spelling = translate_type_spelling(emitter->dependency_types, name.as_str());
+    name.drop();
+    return spelling && string::cmp(spelling, pack) == 0;
+}
+
+static int translate_takes_pack(const Thing *function) {
+    return function && function->num_things &&
+        translate_is_pack_type(function->things[function->num_things - 1]->thing);
+}
+
+static TranslateFuncMap *translate_resolve_ast_call(TranslateCallEmitter *emitter, SyntaxExpr *call,
+                                                   const char *spelling, size_t implicit) {
+    if (!implicit && translate_find_binding(emitter, spelling)) return null;
+    TranslateFuncMap *best = null;
+    TranslateFuncMap *first = null;
+    int best_score = -1;
+    for (size_t i = 0; i < emitter->functions->length; i++) {
+        TranslateFuncMap *candidate = &emitter->functions->data[i];
+        if (!candidate->thing || string::cmp(candidate->source_name, spelling) != 0) continue;
+        if (!first) first = candidate;
+        SyntaxExpr *arg = call->right;
+        size_t index = implicit;
+        if (index > candidate->thing->num_things) continue;
+        int score = 1;
+        size_t count = candidate->thing->num_things;
+        int pack = translate_takes_pack(candidate->thing);
+        for (; arg && index < count; arg = arg->next, index++) {
+            const Thing *param = candidate->thing->things[index]->thing;
+            if (string::cmp(param->strg, "...") == 0) break;
+            const Thing *actual = translate_expression_type(emitter, arg);
+            if (pack && index + 1 == count) {
+                if (arg->next || !translate_is_pack_value(emitter, actual)) break;
+                score += 4;
+                continue;
+            }
+            if (actual && translate_type_match(param, actual)) score += 4;
+            else if (actual) score += translate_type_conversion(param, actual);
+        }
+        int variadic = (pack && index + 1 == count) || (index < count &&
+            string::cmp(candidate->thing->things[index]->thing->strg, "...") == 0);
+        if (!variadic && (arg || index != candidate->thing->num_things)) continue;
+        if (!variadic) score++;
+        if (score > best_score) {
+            best = candidate;
+            best_score = score;
+        }
+    }
+    if (!best && first) {
+        translate_call_error(emitter, call->left->token, "no overload accepts this number of arguments");
+    }
+    return best;
+}
+
+static const Thing *translate_lookup_struct(const vec::Vec<Thing *> *symbols,
+                                            const char *name, int mangled) {
+    for (size_t i = 0; i < symbols->length; i++) {
+        Thing *symbol = symbols->data[i];
+        if (symbol->type != THING_STRUCT) continue;
+        if (!mangled) {
+            if (string::cmp(symbol->strg, name) == 0) return symbol;
+            continue;
+        }
+        Mangler *mangler = mangler_new();
+        if (!mangler) return null;
+        char *base = mangler->basic_mangle(symbol->strg, "S", symbol->ns);
+        mangler_free(mangler);
+        if (!base) return null;
+        size_t length = string::len(base);
+        int matches = string::ncmp(name + 2, base, length) == 0 &&
+                      name[length + 2] == 'E' && !name[length + 3];
+        z::free(base);
+        if (matches) return symbol;
+    }
+    return null;
+}
+
+static const char *translate_receiver_name(TranslateCallEmitter *emitter, const Thing *owner) {
+    if (!owner || owner->thing) return null;
+    if (!owner->ns && translate_type_spelling(emitter->local_types, owner->strg)) return owner->strg;
+    mangle::StrBuf spelling; spelling.init();
+    if (owner->ns) {
+        char *module = ns_to_str(owner->ns);
+        if (module) {
+            spelling.push(module);
+            spelling.push("::");
+            z::free(module);
+        }
+    }
+    spelling.push(owner->strg);
+    const char *name = translate_type_spelling(emitter->dependency_types, spelling.as_str());
+    spelling.drop();
+    return name ? name : owner->strg;
+}
+
+static const Thing *translate_find_field(TranslateCallEmitter *emitter, const char *owner,
+                                         SyntaxToken name) {
+    if (!owner) return null;
+    int mangled = string::ncmp(owner, "_Z", 2) == 0;
+    const Thing *structure = translate_lookup_struct(
+        mangled ? emitter->imported_symbols : emitter->local_symbols, owner, mangled);
+    if (!structure) return null;
+    for (size_t i = 0; i < structure->num_things; i++) {
+        const Thing *field = structure->things[i];
+        if (syntax_token_matches(emitter->source, &name, field->strg)) return field->thing;
+    }
+    return null;
+}
+
+static const Thing *translate_receiver_type(TranslateCallEmitter *emitter, SyntaxExpr *receiver,
+                                            int *pointer) {
+    const Thing *type = translate_unqualified_type(translate_expression_type(emitter, receiver));
+    if (type && string::cmp(type->strg, "*") == 0) {
+        *pointer = 1;
+        return translate_unqualified_type(type->thing);
+    }
+    *pointer = 0;
+    return type;
+}
+
+static TranslateFuncMap *translate_ast_call_target(TranslateCallEmitter *emitter, SyntaxExpr *expr,
+                                                   SyntaxToken *name, int *receiver_kind) {
+    SyntaxExpr *callee = expr->left;
+    *name = translate_callee_name(emitter->source, callee);
+    *receiver_kind = 0;
+    if (name->length) {
+        char *spelling = syntax_path_dup(emitter->source, name);
+        if (!spelling) {
+            translate_call_error(emitter, *name, "out of memory resolving function call");
+            return null;
+        }
+        TranslateFuncMap *target = translate_resolve_ast_call(emitter, expr, spelling, 0);
+        z::free(spelling);
+        return target;
+    }
+    if (callee->kind != 8 || syntax_token_matches(emitter->source, &callee->operator_token, "::")) {
+        return null;
+    }
+    int pointer = 0;
+    const Thing *owner = translate_receiver_type(emitter, callee->left, &pointer);
+    const char *owner_name = translate_receiver_name(emitter, owner);
+    if (!owner_name || translate_find_field(emitter, owner_name, callee->token)) return null;
+    char *member = syntax_path_dup(emitter->source, &callee->token);
+    if (!member) {
+        translate_call_error(emitter, callee->token, "out of memory resolving method call");
+        return null;
+    }
+    mangle::StrBuf spelling; spelling.init();
+    spelling.push(owner_name);
+    spelling.push("::");
+    spelling.push(member);
+    z::free(member);
+    TranslateFuncMap *target = translate_resolve_ast_call(emitter, expr, spelling.as_str(), 1);
+    spelling.drop();
+    if (target) *receiver_kind = pointer ? 2 : 1;
+    return target;
+}
+
+static const Thing *translate_own_type(TranslateCallEmitter *emitter, Thing *type) {
+    if (!type) return null;
+    size_t before = emitter->owned_types->length;
+    emitter->owned_types->push(type);
+    if (emitter->owned_types->length == before) {
+        thing_free(type);
+        return null;
+    }
+    return type;
+}
+
+static const Thing *translate_named_type(TranslateCallEmitter *emitter, const char *name) {
+    return translate_own_type(emitter, thing_new(THING_TYPE, name, null));
+}
+
+// Conversion rank of an arithmetic type: integers below 10 (after promotion
+// to int), floating types from 10. Zero for non-arithmetic types.
+static int translate_arithmetic_rank(const Thing *type, int *is_unsigned) {
+    type = translate_unqualified_type(type);
+    *is_unsigned = 0;
+    if (!type || type->ns) return 0;
+    if (string::cmp(type->strg, "unsigned") == 0) {
+        *is_unsigned = 1;
+        type = translate_unqualified_type(type->thing);
+        if (!type) return 2;
+    } else if (type->thing) return 0;
+    const char *n = type->strg;
+    if (string::ncmp(n, "c::", 3) == 0) n += 3;
+    if (!string::cmp(n, "char") || !string::cmp(n, "short") || !string::cmp(n, "bool") || !string::cmp(n, "_Bool") ||
+        !string::cmp(n, "int8_t") || !string::cmp(n, "int16_t") || !string::cmp(n, "uint8_t") || !string::cmp(n, "uint16_t")) {
+        *is_unsigned = 0;
+        return 1;
+    }
+    if (!string::cmp(n, "int") || !string::cmp(n, "int32_t")) return 2;
+    if (!string::cmp(n, "uint32_t")) { *is_unsigned = 1; return 2; }
+    if (!string::cmp(n, "long") || !string::cmp(n, "ssize_t") || !string::cmp(n, "ptrdiff_t") || !string::cmp(n, "intptr_t")) return 3;
+    if (!string::cmp(n, "size_t") || !string::cmp(n, "uintptr_t")) { *is_unsigned = 1; return 3; }
+    if (!string::cmp(n, "long long") || !string::cmp(n, "int64_t")) return 4;
+    if (!string::cmp(n, "uint64_t")) { *is_unsigned = 1; return 4; }
+    if (!string::cmp(n, "float")) return 10;
+    if (!string::cmp(n, "double")) return 11;
+    if (!string::cmp(n, "long double")) return 12;
+    return 0;
+}
+
+// The C usual arithmetic conversions; null when either side is unknown.
+static const Thing *translate_arithmetic_result(TranslateCallEmitter *emitter, const Thing *left,
+                                                const Thing *right) {
+    int lu = 0, ru = 0;
+    int lr = translate_arithmetic_rank(left, &lu);
+    int rr = translate_arithmetic_rank(right, &ru);
+    if (!lr || !rr) return null;
+    if (lr >= 10 || rr >= 10) return translate_unqualified_type(lr >= rr ? left : right);
+    if (lr < 2 && rr < 2) return translate_named_type(emitter, "int");
+    const Thing *wider = lr > rr ? left : (rr > lr ? right : (lu ? left : right));
+    if (lr == 1 && rr == 1) return translate_named_type(emitter, "int");
+    return translate_unqualified_type(lr < 2 ? right : (rr < 2 ? left : wider));
+}
+
+static const Thing *translate_pointer_to(TranslateCallEmitter *emitter, const Thing *target) {
+    Thing *pointer = thing_new(THING_TYPE, "*", null);
+    if (!pointer) return null;
+    pointer->thing = target ? thing_clone(target) : thing_new(THING_TYPE, "void", null);
+    return translate_own_type(emitter, pointer);
+}
+
+static int translate_expr_operator(TranslateCallEmitter *emitter, SyntaxExpr *expr, const char *op) {
+    return syntax_token_matches(emitter->source, &expr->operator_token, op) ||
+           syntax_token_matches(emitter->source, &expr->token, op);
+}
+
+static const Thing *translate_expression_type(TranslateCallEmitter *emitter, SyntaxExpr *expr) {
+    if (!expr || emitter->error) return null;
+    if (expr->kind == 9) {
+        // `(type) operand`: the type span includes the parentheses.
+        size_t after = 0;
+        const char *error = null;
+        Thing *type = semantic_read_type(emitter->source, expr->token.start + 1, expr->type_end - 1,
+                                         &after, &error);
+        if (type) translate_resolve_local_aliases(type, emitter->local_symbols, 0);
+        return translate_own_type(emitter, type);
+    }
+    if (expr->kind == 4) {
+        static const char *comparisons[] = {"==", "!=", "<", ">", "<=", ">=", "&&", "||"};
+        for (size_t i = 0; i < sizeof(comparisons) / sizeof(comparisons[0]); i++) {
+            if (translate_expr_operator(emitter, expr, comparisons[i])) return translate_named_type(emitter, "int");
+        }
+        if (translate_expr_operator(emitter, expr, ",")) return translate_expression_type(emitter, expr->right);
+        const Thing *left = translate_expression_type(emitter, expr->left);
+        const char *assignments[] = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="};
+        for (size_t i = 0; i < sizeof(assignments) / sizeof(assignments[0]); i++) {
+            if (translate_expr_operator(emitter, expr, assignments[i])) return left;
+        }
+        if (translate_expr_operator(emitter, expr, "<<") || translate_expr_operator(emitter, expr, ">>")) {
+            return translate_arithmetic_result(emitter, left, left);
+        }
+        const Thing *right = translate_expression_type(emitter, expr->right);
+        const Thing *ul = translate_unqualified_type(left);
+        const Thing *ur = translate_unqualified_type(right);
+        int lp = ul && (ul->strg[0] == '[' || string::cmp(ul->strg, "*") == 0);
+        int rp = ur && (ur->strg[0] == '[' || string::cmp(ur->strg, "*") == 0);
+        if (lp && rp && translate_expr_operator(emitter, expr, "-")) return translate_named_type(emitter, "long");
+        if (lp && !rp) return ul->strg[0] == '[' ? translate_pointer_to(emitter, ul->thing) : ul;
+        if (rp && !lp) return ur->strg[0] == '[' ? translate_pointer_to(emitter, ur->thing) : ur;
+        return translate_arithmetic_result(emitter, left, right);
+    }
+    if (expr->kind == 5) {
+        const Thing *then = translate_expression_type(emitter, expr->right);
+        const Thing *otherwise = translate_expression_type(emitter, expr->third);
+        const Thing *common = translate_arithmetic_result(emitter, then, otherwise);
+        return common ? common : (then ? then : otherwise);
+    }
+    if (expr->kind == 3) return translate_expression_type(emitter, expr->left);
+    if (expr->kind == 2) {
+        if (translate_expr_operator(emitter, expr, "&")) {
+            const Thing *operand = translate_expression_type(emitter, expr->left);
+            return operand ? translate_pointer_to(emitter, operand) : null;
+        }
+        if (translate_expr_operator(emitter, expr, "!")) return translate_named_type(emitter, "int");
+        if (translate_expr_operator(emitter, expr, "sizeof") || translate_expr_operator(emitter, expr, "_Alignof") ||
+            translate_expr_operator(emitter, expr, "alignof")) {
+            return translate_named_type(emitter, "size_t");
+        }
+        if (translate_expr_operator(emitter, expr, "-") || translate_expr_operator(emitter, expr, "+") ||
+            translate_expr_operator(emitter, expr, "~")) {
+            const Thing *operand = translate_expression_type(emitter, expr->left);
+            return translate_arithmetic_result(emitter, operand, operand);
+        }
+        if (translate_expr_operator(emitter, expr, "++") || translate_expr_operator(emitter, expr, "--")) {
+            return translate_expression_type(emitter, expr->left);
+        }
+    }
+    if (expr->kind == 1) {
+        if (expr->token.kind == 3) {
+            char *name = syntax_path_dup(emitter->source, &expr->token);
+            if (!name) {
+                translate_call_error(emitter, expr->token, "out of memory resolving identifier");
+                return null;
+            }
+            TranslateBinding *binding = translate_find_binding(emitter, name);
+            const TranslateGlobal *global = binding ? null : translate_find_global(emitter->globals, name);
+            z::free(name);
+            return binding ? binding->type : (global ? global->type : null);
+        }
+        if (expr->token.kind == 4 || expr->token.kind == 6) {
+            static Thing integer = {.strg = "int"};
+            static Thing single = {.strg = "float"};
+            static Thing real = {.strg = "double"};
+            if (expr->token.kind == 6) return &integer;
+            const char *text = emitter->source + expr->token.start;
+            size_t length = expr->token.length;
+            int hex = length > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X');
+            for (size_t i = 0; i < length; i++) {
+                char ch = text[i];
+                if (ch == '.' || (hex && (ch == 'p' || ch == 'P')) ||
+                    (!hex && (ch == 'e' || ch == 'E'))) {
+                    return text[length - 1] == 'f' || text[length - 1] == 'F' ? &single : &real;
+                }
+            }
+            return &integer;
+        }
+    }
+    if (expr->kind == 11 || (expr->kind == 1 && expr->token.kind == 5)) {
+        static Thing character = {.strg = "char"};
+        static Thing immutable = {.strg = "const"};
+        static Thing string = {.strg = "*"};
+        immutable.thing = &character;
+        string.thing = &immutable;
+        return &string;
+    }
+    if (expr->kind == 6) {
+        if (expr->left->kind == 1 && expr->right &&
+            syntax_token_matches(emitter->source, &expr->left->token, "unwrap_or")) {
+            const Thing *sum = translate_unqualified_type(translate_expression_type(emitter, expr->right));
+            return translate_sum_expr_type(sum) ? sum->thing : null;
+        }
+        SyntaxToken name;
+        int receiver_kind = 0;
+        TranslateFuncMap *target = translate_ast_call_target(emitter, expr, &name, &receiver_kind);
+        return target ? target->thing->thing : null;
+    }
+    if (expr->kind == 8 && syntax_token_matches(emitter->source, &expr->operator_token, "::")) {
+        SyntaxToken path = translate_callee_name(emitter->source, expr);
+        char *name = path.length ? syntax_path_dup(emitter->source, &path) : null;
+        const TranslateGlobal *global = name ? translate_find_global(emitter->globals, name) : null;
+        if (name) z::free(name);
+        return global ? global->type : null;
+    }
+    if (expr->kind == 8) {
+        int pointer = 0;
+        const Thing *owner = translate_receiver_type(emitter, expr->left, &pointer);
+        if (owner && (string::cmp(owner->strg, "result") == 0 || string::cmp(owner->strg, "option") == 0)) {
+            if (syntax_token_matches(emitter->source, &expr->token, "val")) return owner->thing;
+            if (syntax_token_matches(emitter->source, &expr->token, "errmsg")) {
+                Thing *text = thing_new(THING_TYPE, "*", null);
+                if (text) {
+                    text->thing = thing_new(THING_TYPE, "const", null);
+                    if (text->thing) text->thing->thing = thing_new(THING_TYPE, "char", null);
+                }
+                return translate_own_type(emitter, text);
+            }
+            return translate_named_type(emitter, "int");
+        }
+        return translate_find_field(emitter, translate_receiver_name(emitter, owner), expr->token);
+    }
+    if (expr->kind == 7 || (expr->kind == 2 &&
+                           syntax_token_matches(emitter->source, &expr->token, "*"))) {
+        const Thing *base = translate_unqualified_type(translate_expression_type(emitter, expr->left));
+        if (base && (base->strg[0] == '[' || string::cmp(base->strg, "*") == 0)) return base->thing;
+    }
+    return null;
+}
+
+// Keep token boundaries and source lines when removing comments.
+static char *translate_strip_comments(const char *source) {
+    mangle::StrBuf out; out.init();
+    SyntaxLexer lexer;
+    syntax_lexer_init(&lexer, source);
+    SyntaxToken token;
+    while (1) {
+        syntax_lexer_next(&lexer, &token);
+        if (syntax_token_is_end(&token)) break;
+        int comment = syntax_token_is_comment(&token);
+        for (size_t i = 0; i < token.length; i++) {
+            char ch = lexer.source[token.start + i];
+            if (!comment) out.push_char(ch);
+            else if (ch == '\n') {
+                if (lexer.directive) out.push_char('\\');
+                out.push_char(ch);
+            } else out.push_char(ch == '\r' ? '\r' : ' ');
+        }
+    }
+    return out.take();
+}
+
+static char *translate_ns_to_sym_filename(const char *ns) {
+    if (!ns) return string::dup("module.sym");
+    char *out = string::dup(ns);
+    if (!out) return null;
+    for (char *p = out; p[0] && p[1]; p++) {
+        if (p[0] == ':' && p[1] == ':') {
+            *p = '.';
+            string::mem_move(p + 1, p + 2, string::len(p + 2) + 1);
+        }
+    }
+    char *full = string::concat(out, ".sym");
+    z::free(out);
+    return full;
+}
+
+static char *translate_find_sym_path(
+    const char *ns_str,
+    const char **search_dirs,
+    size_t num_search_dirs,
+    const char *project_ns,
+    char **out_archive_ns,
+    char **out_ns)
+{
+    if (out_archive_ns) *out_archive_ns = null;
+    if (out_ns) *out_ns = null;
+    vec::Vec<char *> candidates = vec::Vec<char *>::new();
+    candidates.push(string::dup(ns_str));
+    size_t project_ns_len = project_ns ? string::len(project_ns) : 0;
+    int has_project_prefix = project_ns_len
+        && string::ncmp(ns_str, project_ns, project_ns_len) == 0
+        && (ns_str[project_ns_len] == '\0' || ns_str[project_ns_len] == ':');
+    if (project_ns_len && !has_project_prefix) {
+        char *tmp = string::concat(project_ns, "::");
+        char *full = string::concat(tmp, ns_str);
+        z::free(tmp);
+        candidates.push(full);
+    }
+
+    for (size_t i = 0; i < candidates.length; i++) {
+        char *sym_name = translate_ns_to_sym_filename(candidates.data[i]);
+        for (size_t d = 0; d < num_search_dirs; d++) {
+            mangle::StrBuf path; path.init();
+            path.push(search_dirs[d]);
+            if (search_dirs[d][string::len(search_dirs[d]) - 1] != '/') path.push("/");
+            path.push(sym_name);
+            char *candidate = path.take();
+            void *f = io::open_read(candidate);
+            if (f) {
+                io::close(f);
+                z::free(sym_name);
+                if (out_ns) *out_ns = string::dup(candidates.data[i]);
+                for (size_t k = 0; k < candidates.length; k++) z::free(candidates.data[k]);
+                candidates.free();
+                return candidate;
+            }
+            z::free(candidate);
+        }
+        z::free(sym_name);
+    }
+
+    for (size_t i = 0; i < candidates.length; i++) {
+        const char *scope = string::find(candidates.data[i], "::");
+        char *lib_base = scope
+            ? string::ndup(candidates.data[i], (size_t)(scope - candidates.data[i]))
+            : string::dup(candidates.data[i]);
+        if (!lib_base) continue;
+        char *prefixed = string::concat("lib", lib_base);
+        char *lib_archive = string::concat(prefixed, ".a");
+        char *plain_archive = string::concat(lib_base, ".a");
+        z::free(prefixed);
+        z::free(lib_base);
+        for (size_t d = 0; d < num_search_dirs; d++) {
+            const char *names[2] = {lib_archive, plain_archive};
+            for (size_t n = 0; n < 2; n++) {
+                mangle::StrBuf path; path.init();
+                path.push(search_dirs[d]);
+                size_t dir_len = string::len(search_dirs[d]);
+                if (dir_len && search_dirs[d][dir_len - 1] != '/') path.push("/");
+                path.push(names[n]);
+                char *candidate = path.take();
+                void *f = io::open_read(candidate);
+                if (f) {
+                    io::close(f);
+                    if (out_archive_ns) *out_archive_ns = string::dup(candidates.data[i]);
+                    if (out_ns) *out_ns = string::dup(candidates.data[i]);
+                    z::free(lib_archive);
+                    z::free(plain_archive);
+                    for (size_t k = 0; k < candidates.length; k++) z::free(candidates.data[k]);
+                    candidates.free();
+                    return candidate;
+                }
+                z::free(candidate);
+            }
+        }
+        z::free(lib_archive);
+        z::free(plain_archive);
+    }
+
+    for (size_t k = 0; k < candidates.length; k++) z::free(candidates.data[k]);
+    candidates.free();
+    return null;
+}
+
+// .sym files loaded during one translate_source call, keyed by path and module.
+// Both import passes read the same files; the cache is dropped at the end of
+// the call so a long-lived process (the LSP) never sees stale metadata.
+struct TranslateSymEntry {
+    char *key;
+    SymFile *sf;
+};
+
+static vec::Vec<TranslateSymEntry> translate_sym_cache;
+static int translate_sym_cache_ready = 0;
+
+static SymFile *translate_load_sym(const char *sym_path, const char *module_ns) {
+    if (!translate_sym_cache_ready) {
+        translate_sym_cache = vec::Vec<TranslateSymEntry>::new();
+        translate_sym_cache_ready = 1;
+    }
+    size_t len = string::len(sym_path);
+    int is_archive = len >= 2 && string::cmp(sym_path + len - 2, ".a") == 0;
+    mangle::StrBuf key; key.init();
+    key.push(sym_path);
+    if (is_archive) {
+        key.push_char('\n');
+        key.push(module_ns);
+    }
+    for (size_t i = 0; i < translate_sym_cache.length; i++) {
+        if (string::cmp(translate_sym_cache.data[i].key, key.as_str()) == 0) {
+            key.drop();
+            return translate_sym_cache.data[i].sf;
+        }
+    }
+    result<zc::compiler::SymFile *> loaded = is_archive ? archive_sym_file_load(sym_path, module_ns) : sym_file_load(sym_path);
+    TranslateSymEntry entry;
+    entry.key = key.take();
+    entry.sf = loaded.error ? null : loaded.val;
+    translate_sym_cache.push(entry);
+    return entry.sf;
+}
+
+static void translate_sym_cache_clear() {
+    if (!translate_sym_cache_ready) return;
+    for (size_t i = 0; i < translate_sym_cache.length; i++) {
+        z::free(translate_sym_cache.data[i].key);
+        if (translate_sym_cache.data[i].sf) {
+            sym_file_free(translate_sym_cache.data[i].sf);
+            z::free(translate_sym_cache.data[i].sf);
+        }
+    }
+    translate_sym_cache.length = 0;
+}
+
+// Loads the .sym metadata of `import path;` for the typed front end.
+static int translate_front_load_import(const TranslateInput *input, zc::front::ast::FArena *a, const char *path,
+                                       const char *alias, zc::front::check::FImport *out, char **message) {
+    char *archive_ns = null;
+    char *ns = null;
+    char *sym_path = translate_find_sym_path(path, input->search_dirs, input->num_search_dirs, input->project_ns,
+                                             &archive_ns, &ns);
+    SymFile *sf = null;
+    if (sym_path) {
+        sf = translate_load_sym(sym_path, archive_ns ? archive_ns : path);
+        z::free(sym_path);
+    }
+    if (archive_ns) z::free(archive_ns);
+    if (!sf) {
+        if (ns) z::free(ns);
+        char detail[512];
+        io::format(detail, sizeof(detail), "could not load metadata for import '%s'", path);
+        *message = string::dup(detail);
+        return 0;
+    }
+    out->path = zc::front::ast::fa_str(a, path);
+    out->alias = alias ? zc::front::ast::fa_str(a, alias) : null;
+    out->ns = zc::front::ast::fa_str(a, ns ? ns : path);
+    if (ns) z::free(ns);
+    out->nthings = sf->num_things;
+    out->things = (Thing **)zc::front::ast::fa_alloc(a, sizeof(Thing *) * (sf->num_things ? sf->num_things : 1));
+    for (size_t i = 0; i < sf->num_things; i++) out->things[i] = thing_clone(sf->things[i]);
+    out->natives = sf->natives ? zc::front::ast::fa_str(a, sf->natives) : null;
+    return 1;
+}
+
+static int translate_resolve_imports(const TranslateInput *input, vec::Vec<Thing *> *loaded_syms,
+                                      vec::Vec<TranslateStructMap> *native_names,
+                                      vec::Vec<TranslateImportEmission> *emissions, char **message) {
+    SyntaxModuleScanner scanner;
+    syntax_module_init(&scanner, input->source);
+    const char *failure = null;
+    SyntaxExternal *external;
+    while ((external = syntax_module_next(&scanner)) != null) {
+        int kind = external->kind;
+        if (kind != 2 && kind != 3) {
+            syntax_external_free(external);
+            continue;
+        }
+        size_t start = external->token.start;
+        char *name = syntax_path_dup(input->source, &external->name);
+        char *alias = external->alias.length ? syntax_path_dup(input->source, &external->alias) : null;
+        size_t resume_line = external->token.line;
+        for (size_t offset = external->token.start; offset < external->end; offset++) {
+            if (input->source[offset] == '\n') resume_line++;
+        }
+        int need_alias = external->alias.length != 0;
+        size_t column = external->token.column;
+        size_t line = syntax_source_line(input->source, external->token.line);
+        resume_line = syntax_source_line(input->source, resume_line);
+        syntax_external_free(external);
+        if (!name || (need_alias && !alias)) {
+            if (name) z::free(name);
+            if (alias) z::free(alias);
+            failure = "out of memory resolving module directive";
+            break;
+        }
+        mangle::StrBuf out; out.init();
+        if (kind == 3) {
+            if (emissions) {
+                name[string::len(name) - 1] = '\0';
+                out.push("\n#include <");
+                out.push(name + 1);
+                out.push(">\n");
+                if (input->source_name) {
+                    out.push("#line ");
+                    out.push_size(resume_line);
+                    out.push(" \"");
+                    translate_push_line_filename(&out, input->source_name);
+                    out.push("\"\n");
+                }
+            }
+        } else {
+            const char *ns_str = name;
+            char *archive_ns = null;
+            char *sym_path = translate_find_sym_path(
+                ns_str,
+                input->search_dirs,
+                input->num_search_dirs,
+                input->project_ns,
+                &archive_ns,
+                null);
+            SymFile *sf = null;
+            if (sym_path) {
+                size_t len = string::len(sym_path);
+                int is_archive = len >= 2 && string::cmp(sym_path + len - 2, ".a") == 0;
+                sf = translate_load_sym(sym_path, archive_ns ? archive_ns : ns_str);
+                z::free(sym_path);
+                if (sf && is_archive && !sf->num_things) sf = null;
+            }
+            if (archive_ns) z::free(archive_ns);
+            if (!sf) {
+                char detail[512];
+                io::format(detail, sizeof(detail), "%zu:%zu: could not load metadata for import '%s'",
+                           line, column, ns_str);
+                *message = string::dup(detail);
+                failure = "could not load import metadata";
+            }
+            for (size_t i = 0; sf && !failure && i < sf->num_things; i++) {
+                Thing *symbol = thing_clone(sf->things[i]);
+                size_t count = loaded_syms->length;
+                if (symbol) loaded_syms->push(symbol);
+                if (loaded_syms->length == count) {
+                    if (symbol) thing_free(symbol);
+                    failure = "could not store imported symbol";
+                }
+            }
+            if (sf && native_names && sf->natives && *sf->natives) {
+                char *last = translate_find_last_scope(ns_str);
+                const char *alias_name = alias ? alias : (last ? last + 2 : ns_str);
+                const char *np = sf->natives;
+                while (*np && !failure) {
+                    const char *neol = string::chr(np, '\n');
+                    size_t nlen = neol ? (size_t)(neol - np) : string::len(np);
+                    if (nlen) {
+                        char *symbol = string::ndup(np, nlen);
+                        if (!symbol ||
+                            !translate_add_type_spelling(native_names, alias_name, symbol, symbol) ||
+                            !translate_add_type_spelling(native_names, ns_str, symbol, symbol)) {
+                            failure = "out of memory registering imported C symbol";
+                        }
+                        if (symbol) z::free(symbol);
+                    }
+                    np += nlen + (neol ? 1 : 0);
+                    if (!neol) break;
+                }
+            }
+            // The front end takes only the headers an import re-exports.
+            if (sf && !failure && emissions && sf->cdeps) {
+                for (const char *p = sf->cdeps; *p;) {
+                    const char *eol = string::chr(p, '\n');
+                    size_t n = eol ? (size_t)(eol - p) : string::len(p);
+                    if (n) {
+                        out.push("\n#include <");
+                        char *hdr = string::ndup(p, n);
+                        out.push(hdr);
+                        z::free(hdr);
+                        out.push(">");
+                    }
+                    if (!eol) break;
+                    p = eol + 1;
+                }
+                out.push("\n");
+            }
+        }
+        if (!failure && emissions) {
+            TranslateImportEmission emission;
+            emission.start = start;
+            emission.text = out.take();
+            size_t count = emissions->length;
+            if (emission.text) emissions->push(emission);
+            if (emissions->length == count) {
+                if (emission.text) z::free(emission.text);
+                failure = "could not store module directive";
+            }
+        }
+        out.drop();
+        z::free(name);
+        if (alias) z::free(alias);
+        if (failure) break;
+    }
+    if (!failure && scanner.parser.error) {
+        char detail[512];
+        failure = scanner.parser.error;
+        io::format(detail, sizeof(detail), "%zu:%zu: %s", syntax_source_line(input->source, scanner.parser.error_line),
+                   scanner.parser.error_column, failure);
+        *message = string::dup(detail);
+    }
+    syntax_module_drop(&scanner);
+    if (failure && !*message) *message = string::dup(failure);
+    return !failure;
+}
+
+void translate_output_free(TranslateOutput *out) {
+    if (!out) return;
+    for (size_t i = 0; i < out->num_new_things; i++) { thing_free(out->new_things[i]); }
+    if (out->new_things) { z::free(out->new_things); out->new_things = null; }
+    if (out->export_cdeps) { z::free(out->export_cdeps); out->export_cdeps = null; }
+    if (out->native_globals) { z::free(out->native_globals); out->native_globals = null; }
+    if (out->header_paths) { z::free(out->header_paths); out->header_paths = null; }
+    if (out->error) { z::free(out->error); out->error = null; }
+    if (out->warnings) { z::free(out->warnings); out->warnings = null; }
+    if (out->zmod) { zc::zir::zir_module_free((zc::zir::ZMod *)out->zmod); out->zmod = null; }
+}
+
+static int translate_needs_preprocessor(const char *source) {
+    SyntaxLexer lexer;
+    SyntaxToken token;
+    size_t directive_id = 0;
+    int directive_name = 0;
+    syntax_lexer_init(&lexer, source);
+    while (1) {
+        syntax_lexer_next(&lexer, &token);
+        if (token.kind == 0) return 0;
+        if (token.directive_id != directive_id) {
+            directive_id = token.directive_id;
+            directive_name = directive_id != 0;
+            continue;
+        }
+        if (!directive_name || token.kind == 1 || token.kind == 2) continue;
+        directive_name = 0;
+        if (token.kind == 3 &&
+            (syntax_token_matches(source, &token, "define") ||
+             syntax_token_matches(source, &token, "undef") ||
+             syntax_token_matches(source, &token, "if") ||
+             syntax_token_matches(source, &token, "ifdef") ||
+             syntax_token_matches(source, &token, "ifndef"))) return 1;
+    }
+}
+
+// Macros and conditional branches must be resolved before parsing.
+static char *translate_run_preprocessor(char *source, const TranslateInput *input, char **error) {
+    const char *source_name = input->source_name;
+    if (!translate_needs_preprocessor(source)) return source;
+
+    mangle::StrBuf escaped; escaped.init();
+    translate_push_line_filename(&escaped, source_name ? source_name : "<source>");
+    char *fast = pp::preprocess(source, escaped.as_str(), find_compiler(), input->clang_args, input->num_clang_args);
+    escaped.drop();
+    if (fast) {
+        z::free(source);
+        return fast;
+    }
+
+    char path[] = "/tmp/zc-pp-XXXXXX";
+    int fd = c::mkstemp(path);
+    if (fd < 0) {
+        *error = string::dup("failed to create preprocessor input");
+        z::free(source);
+        return null;
+    }
+    void *f = (void *)c::fdopen(fd, "w");
+    if (!f) {
+        c::close(fd);
+        c::unlink(path);
+        *error = string::dup("failed to open preprocessor input");
+        z::free(source);
+        return null;
+    }
+    mangle::StrBuf filename; filename.init();
+    translate_push_line_filename(&filename, source_name ? source_name : "<source>");
+    int write_failed = io::fprintf(f, "#line 1 \"%s\"\n%s", filename.as_str(), source) < 0;
+    filename.drop();
+    if (io::close(f) != 0) write_failed = 1;
+    if (write_failed) {
+        c::unlink(path);
+        *error = string::dup("failed to write preprocessor input");
+        z::free(source);
+        return null;
+    }
+
+    // the project's -D/-U cflags (e.g. from [profile.debug]) apply to Z code too
+    mangle::StrBuf defines; defines.init();
+    for (size_t i = 0; i < input->num_clang_args; i++) {
+        const char *a = input->clang_args[i];
+        if (string::ncmp(a, "-D", 2) != 0 && string::ncmp(a, "-U", 2) != 0) continue;
+        defines.push(" '");
+        for (const char *q = a; *q; q++) {
+            if (*q == '\'') defines.push("'\\''");
+            else { char one[2] = {*q, 0}; defines.push(one); }
+        }
+        defines.push("'");
+    }
+    result<char *> r = run_preproc(path, find_compiler(), defines.as_str());
+    defines.drop();
+    z::free(source);
+    if (c::unlink(path) != 0) {
+        if (!r.error && r.val) z::free(r.val);
+        if (r.error && r.errmsg) z::free((void *)r.errmsg);
+        *error = string::dup("failed to remove preprocessor input");
+        return null;
+    }
+    if (r.error) {
+        *error = string::dup(r.errmsg ? r.errmsg : "preprocessor failed");
+        if (r.errmsg) z::free((void *)r.errmsg);
+        return null;
+    }
+    return r.val;
+}
+
+static void translate_macro_add(zc::front::types::SMap *table, vec::Vec<TranslateMacro *> *all,
+                               unsigned long long *heads, const char *qualified, const char *params_csv,
+                               const char *body) {
+    // The first spelling registered wins, as when each macro was expanded in turn.
+    if (zc::front::types::smap_get(table, qualified)) return;
+    TranslateMacro *m = translate_macro_new(qualified, params_csv, body);
+    if (!m) return;
+    all->push(m);
+    zc::front::types::smap_put(table, qualified, m);
+    size_t n = 0;
+    while (qualified[n] && translate_ident_char(qualified[n])) n++;
+    translate_bloom_add(heads, qualified, n);
+}
+
+static char *translate_expand_imported_macros(char *source, const TranslateInput *input,
+    const vec::Vec<Thing *> *imported, const vec::Vec<TranslateAlias> *aliases,
+    int *expanded, char **error)
+{
+    zc::front::ast::FArena arena;
+    arena.head = null;
+    arena.embeds = null;
+    zc::front::types::SMap table;
+    zc::front::types::smap_init(&table, &arena);
+    vec::Vec<TranslateMacro *> all = vec::Vec<TranslateMacro *>::new();
+    int any_present = 0;
+    int idents_built = 0;
+    unsigned long long idents[1024];
+    unsigned long long heads[1024];
+    for (size_t i = 0; i < 1024; i++) heads[i] = 0;
+    for (size_t i = 0; source && i < imported->length; i++) {
+        Thing *t = imported->data[i];
+        if (!t || t->type != THING_MACRO || !t->strg) continue;
+        if (t->strg[0] == '@') continue;  // typed front end payloads
+
+        char *mname = null;
+        char *mparams = null;
+        char *mbody = null;
+        if (!translate_macro_parts(t->strg, &mname, &mparams, &mbody)) continue;
+        // Expansion re-lexes the module, so skip it unless some macro name
+        // occurs; once one does, the rest need no check.
+        if (!any_present) {
+            if (!idents_built) {
+                translate_ident_bloom(source, idents);
+                idents_built = 1;
+            }
+            if (!translate_bloom_has(idents, mname, string::len(mname))) {
+                z::free(mname); z::free(mparams); z::free(mbody);
+                continue;
+            }
+            any_present = 1;
+        }
+        char *tns = t->ns ? ns_to_str(t->ns) : string::dup("");
+
+        if (!tns) {
+            *error = string::dup("could not resolve imported macro namespace");
+            z::free(source);
+            source = null;
+        }
+        for (size_t a = 0; source && a < aliases->length; a++) {
+            const TranslateAlias *al = &aliases->data[a];
+            if (!translate_module_matches(tns, al->ns_str, input->project_ns)) continue;
+            mangle::StrBuf q; q.init();
+            if (al->alias && string::cmp(al->alias, "::") != 0) {
+                q.push(al->alias);
+                q.push("::");
+            }
+            q.push(mname);
+            translate_macro_add(&table, &all, heads, q.as_str(), mparams, mbody);
+            q.drop();
+            if (string::cmp(al->ns_str, tns) != 0 && string::cmp(al->alias, al->ns_str) != 0) {
+                mangle::StrBuf w; w.init();
+                w.push(al->ns_str);
+                w.push("::");
+                w.push(mname);
+                translate_macro_add(&table, &all, heads, w.as_str(), mparams, mbody);
+                w.drop();
+            }
+        }
+        if (source && *tns) {
+            mangle::StrBuf q; q.init();
+            q.push(tns);
+            q.push("::");
+            q.push(mname);
+            translate_macro_add(&table, &all, heads, q.as_str(), mparams, mbody);
+            q.drop();
+        }
+
+        if (tns) z::free(tns);
+        z::free(mname);
+        z::free(mparams);
+        z::free(mbody);
+    }
+    if (source && all.length) source = translate_expand_token_macros(source, &table, heads, expanded, error);
+    for (size_t i = 0; i < all.length; i++) translate_macro_free(all.data[i]);
+    all.free();
+    zc::front::ast::fa_free(&arena);
+    return source;
+}
+
+// `typedef struct { ... } Name;` -> `typedef struct Name { ... } Name;` so the
+// record gets a tag that can be mangled, exported and referenced by importers.
+static char *translate_name_anonymous_typedefs(char *source) {
+    SyntaxLexer lexer;
+    SyntaxToken token;
+    syntax_lexer_init(&lexer, source);
+    mangle::StrBuf out; out.init();
+    size_t copied = 0;
+    int changed = 0;
+    while (translate_significant_token(&lexer, &token)) {
+        if (token.directive_id || !syntax_token_matches(source, &token, "typedef")) continue;
+        SyntaxToken keyword;
+        if (!translate_significant_token(&lexer, &keyword)) break;
+        if (!syntax_token_matches(source, &keyword, "struct") &&
+            !syntax_token_matches(source, &keyword, "union") &&
+            !syntax_token_matches(source, &keyword, "enum")) continue;
+        SyntaxToken brace;
+        if (!translate_significant_token(&lexer, &brace)) break;
+        if (!syntax_token_matches(source, &brace, "{")) continue;
+        size_t depth = 1;
+        SyntaxToken t;
+        while (depth && translate_significant_token(&lexer, &t)) {
+            if (syntax_token_matches(source, &t, "{")) depth++;
+            else if (syntax_token_matches(source, &t, "}")) depth--;
+        }
+        if (depth) break;
+        SyntaxToken name;
+        if (!translate_significant_token(&lexer, &name)) break;
+        if (name.kind != 3) continue;
+        size_t insert = keyword.start + keyword.length;
+        translate_push_span(&out, source, copied, insert);
+        out.push(" ");
+        translate_push_span(&out, source, name.start, name.start + name.length);
+        copied = insert;
+        changed = 1;
+    }
+    if (!changed) {
+        out.drop();
+        return source;
+    }
+    translate_push_span(&out, source, copied, string::len(source));
+    z::free(source);
+    return out.take();
+}
+
+// `#include` directives are kept out of the Z preprocessing (headers are C, not
+// Z): each is blanked in place and collected as a line for the generated C.
+// Quoted headers found next to the source file are given an absolute path.
+static char *translate_hoist_includes(char *source, const char *source_name, mangle::StrBuf *includes) {
+    SyntaxLexer lexer;
+    SyntaxToken token;
+    syntax_lexer_init(&lexer, source);
+    char *directory = null;
+    while (translate_significant_token(&lexer, &token)) {
+        if (!translate_directive_start(source, &token)) continue;
+        size_t start = token.start;
+        size_t directive = token.directive_id;
+        SyntaxLexer probe = lexer;
+        SyntaxToken name;
+        if (!translate_significant_token(&probe, &name) || name.directive_id != directive ||
+            !syntax_token_matches(source, &name, "include")) continue;
+        SyntaxToken header;
+        if (!translate_significant_token(&probe, &header) || header.directive_id != directive) continue;
+        size_t end = header.start + header.length;
+        if (header.length < 2) continue;
+        lexer = probe;
+        char *spelling = string::ndup(source + header.start + 1, header.length - 2);
+        if (!spelling) continue;
+        includes->push("#include ");
+        int quoted = source[header.start] == '"';
+        char *resolved = null;
+        if (quoted && spelling[0] != '/') {
+            if (!directory) {
+                const char *slash = source_name ? string::rchr(source_name, '/') : null;
+                directory = slash ? string::ndup(source_name, (size_t)(slash - source_name)) : string::dup(".");
+            }
+            char *candidate = directory ? string::concat(directory, "/") : null;
+            char *path = candidate ? string::concat(candidate, spelling) : null;
+            if (candidate) z::free(candidate);
+            resolved = path ? c::realpath(path, null) : null;
+            if (path) z::free(path);
+        }
+        includes->push_char(quoted ? '"' : '<');
+        includes->push(resolved ? resolved : spelling);
+        includes->push(quoted ? "\"\n" : ">\n");
+        if (resolved) c::free(resolved);
+        z::free(spelling);
+        for (size_t i = start; i < end; i++) {
+            if (source[i] != '\n') source[i] = ' ';
+        }
+    }
+    if (directory) z::free(directory);
+    return source;
+}
+
+struct TranslateHeaderTypes {
+    char *key;
+    vec::Vec<char *> names;
+    TranslateHeaderTypes *next;
+};
+
+static TranslateHeaderTypes *translate_header_cache = null;
+
+static int translate_is_c_keyword(const char *source, const SyntaxToken *token) {
+    const char *keywords[] = {
+        "typedef", "struct", "union", "enum", "const", "volatile", "restrict", "__restrict", "signed",
+        "unsigned", "int", "long", "short", "char", "float", "double", "void", "_Bool", "extern", "static",
+        "inline", "__inline", "__extension__", "register", "auto", "_Complex", "__int128", "_Atomic"
+    };
+    for (size_t i = 0; i < sizeof(keywords) / sizeof(keywords[0]); i++) {
+        if (syntax_token_matches(source, token, keywords[i])) return 1;
+    }
+    return 0;
+}
+
+// Collects the names declared by top-level `typedef`s in preprocessed C.
+static void translate_scan_typedef_names(const char *text, vec::Vec<char *> *names) {
+    SyntaxLexer lexer;
+    SyntaxToken token;
+    syntax_lexer_init(&lexer, text);
+    int in_typedef = 0, braces = 0, parens = 0, brackets = 0, after_star = 0;
+    int typedef_braces = 0;
+    SyntaxToken name = {0}, pointer_name = {0};
+    while (translate_significant_token(&lexer, &token)) {
+        if (token.directive_id) continue;
+        if (syntax_token_matches(text, &token, "__attribute__") || syntax_token_matches(text, &token, "__attribute") ||
+            syntax_token_matches(text, &token, "__asm__") || syntax_token_matches(text, &token, "__asm") ||
+            syntax_token_matches(text, &token, "__declspec")) {
+            SyntaxLexer probe = lexer;
+            SyntaxToken open;
+            if (!translate_significant_token(&probe, &open) || !syntax_token_matches(text, &open, "(")) continue;
+            int depth = 1;
+            while (depth && translate_significant_token(&probe, &open)) {
+                if (syntax_token_matches(text, &open, "(")) depth++;
+                else if (syntax_token_matches(text, &open, ")")) depth--;
+            }
+            lexer = probe;
+            continue;
+        }
+        if (syntax_token_matches(text, &token, "{")) { braces++; continue; }
+        if (syntax_token_matches(text, &token, "}")) { if (braces) braces--; continue; }
+        if (!in_typedef) {
+            if (syntax_token_matches(text, &token, "typedef")) {
+                in_typedef = 1;
+                typedef_braces = braces;
+                parens = brackets = after_star = 0;
+                name.length = pointer_name.length = 0;
+            }
+            continue;
+        }
+        if (braces != typedef_braces) continue;
+        if (syntax_token_matches(text, &token, "(")) { parens++; after_star = 0; continue; }
+        if (syntax_token_matches(text, &token, ")")) { if (parens) parens--; continue; }
+        if (syntax_token_matches(text, &token, "[")) { brackets++; continue; }
+        if (syntax_token_matches(text, &token, "]")) { if (brackets) brackets--; continue; }
+        if (brackets) continue;
+        if (syntax_token_matches(text, &token, "*") || syntax_token_matches(text, &token, "^")) {
+            after_star = 1;
+            continue;
+        }
+        if (token.kind == 3 && !translate_is_c_keyword(text, &token)) {
+            if (!parens) name = token;
+            else if (after_star && !pointer_name.length) pointer_name = token;
+            after_star = 0;
+            continue;
+        }
+        if (!parens && (syntax_token_matches(text, &token, ",") || syntax_token_matches(text, &token, ";"))) {
+            SyntaxToken *found = pointer_name.length ? &pointer_name : (name.length ? &name : null);
+            if (found) {
+                char *copy = string::ndup(text + found->start, found->length);
+                if (copy) names->push(copy);
+            }
+            name.length = pointer_name.length = 0;
+            after_star = 0;
+            if (syntax_token_matches(text, &token, ";")) in_typedef = 0;
+            continue;
+        }
+        after_star = 0;
+    }
+}
+
+static int translate_cmp_cstr(const void *a, const void *b) {
+    return string::cmp(*(const char **)a, *(const char **)b);
+}
+
+// The typedef names declared by the hoisted headers, found by preprocessing
+// them with the C compiler. Cached per include set in memory and on disk
+// (validated against the headers' mtimes), and returned sorted.
+static const vec::Vec<char *> *translate_header_typedefs(const char *includes, const TranslateInput *input) {
+    for (TranslateHeaderTypes *cached = translate_header_cache; cached; cached = cached->next) {
+        if (string::cmp(cached->key, includes) == 0) return &cached->names;
+    }
+    TranslateHeaderTypes *entry = (TranslateHeaderTypes *)z::calloc(1, sizeof(TranslateHeaderTypes));
+    if (!entry) return null;
+    entry->key = string::dup(includes);
+    entry->names = vec::Vec<char *>::new();
+    const char *compiler = find_compiler();
+    mangle::StrBuf key; key.init();
+    key.push(includes);
+    key.push("\x01");
+    key.push(compiler);
+    for (size_t i = 0; i < input->num_include_dirs; i++) {
+        key.push("\x01");
+        key.push(input->include_dirs[i]);
+    }
+    char *cached_text = zc::front::cheader::cheader_text_cache_get("typedefs", key.as_str());
+    if (cached_text) {
+        char *line = cached_text;
+        while (*line) {
+            char *eol = string::chr(line, '\n');
+            size_t n = eol ? (size_t)(eol - line) : string::len(line);
+            if (n) {
+                char *copy = string::ndup(line, n);
+                if (copy) entry->names.push(copy);
+            }
+            if (!eol) break;
+            line = eol + 1;
+        }
+        z::free(cached_text);
+    } else {
+        char path[] = "/tmp/zc-inc-XXXXXX";
+        int fd = c::mkstemp(path);
+        void *f = fd >= 0 ? (void *)c::fdopen(fd, "w") : null;
+        char *depfile = string::concat(path, ".d");
+        if (f) {
+            io::fprintf(f, "%s", includes);
+            io::close(f);
+            mangle::StrBuf cmd; cmd.init();
+            cmd.push(compiler);
+            cmd.push(" -E -P -x c -MD -MF \"");
+            cmd.push(depfile);
+            cmd.push("\"");
+            for (size_t i = 0; i < input->num_include_dirs; i++) {
+                cmd.push(" -I\"");
+                cmd.push(input->include_dirs[i]);
+                cmd.push("\"");
+            }
+            cmd.push(" \"");
+            cmd.push(path);
+            cmd.push("\" 2>/dev/null");
+            void *pipe = io::popen(cmd.as_str(), "r");
+            cmd.drop();
+            if (pipe) {
+                mangle::StrBuf text; text.init();
+                char line[4096];
+                while (io::readline(pipe, line, sizeof(line)) > 0) text.push(line);
+                int status = io::pclose(pipe);
+                translate_scan_typedef_names(text.as_str(), &entry->names);
+                text.drop();
+                if (status == 0) {
+                    mangle::StrBuf out; out.init();
+                    for (size_t i = 0; i < entry->names.length; i++) {
+                        out.push(entry->names.data[i]);
+                        out.push("\n");
+                    }
+                    zc::front::cheader::cheader_text_cache_put("typedefs", key.as_str(), out.as_str(), depfile, path);
+                    out.drop();
+                }
+            }
+        } else if (fd >= 0) c::close(fd);
+        if (fd >= 0) c::unlink(path);
+        c::unlink(depfile);
+        z::free(depfile);
+    }
+    key.drop();
+    if (entry->names.length > 1) {
+        c::qsort(entry->names.data, entry->names.length, sizeof(char *), &translate_cmp_cstr);
+    }
+    entry->next = translate_header_cache;
+    translate_header_cache = entry;
+    return &entry->names;
+}
+
+// Binary search of the sorted `names` for the token's spelling.
+static int translate_names_contain(const vec::Vec<char *> *names, const char *source, const SyntaxToken *token) {
+    size_t lo = 0, hi = names->length;
+    const char *t = source + token->start;
+    size_t n = token->length;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const char *name = names->data[mid];
+        int d = string::strncmp(name, t, n);
+        if (d == 0) d = name[n] ? 1 : 0;
+        if (d == 0) return 1;
+        if (d < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return 0;
+}
+
+// Header typedef names (`time_t`, `va_list`) are C types: spell them `c::name`
+// so the Z parser sees a type and mangling treats them as native.
+static char *translate_qualify_header_types(char *source, const vec::Vec<char *> *names) {
+    if (!names || !names->length) return source;
+    mangle::StrBuf out; out.init();
+    SyntaxLexer lexer;
+    SyntaxToken token;
+    syntax_lexer_init(&lexer, source);
+    size_t copied = 0;
+    SyntaxToken previous = {0};
+    while (translate_significant_token(&lexer, &token)) {
+        SyntaxToken before = previous;
+        previous = token;
+        if (token.kind != 3 || token.directive_id) continue;
+        if (before.length && (syntax_token_matches(source, &before, "::") || syntax_token_matches(source, &before, ".") ||
+            syntax_token_matches(source, &before, "->") || syntax_token_matches(source, &before, "struct") ||
+            syntax_token_matches(source, &before, "union") || syntax_token_matches(source, &before, "enum"))) continue;
+        SyntaxLexer probe = lexer;
+        SyntaxToken next;
+        if (translate_significant_token(&probe, &next) && syntax_token_matches(source, &next, "::")) continue;
+        if (!translate_names_contain(names, source, &token)) continue;
+        char *spelling = string::ndup(source + token.start, token.length);
+        int native = spelling && syntax_is_implicit_native_type(spelling);
+        if (spelling) z::free(spelling);
+        if (native) continue;
+        translate_push_span(&out, source, copied, token.start);
+        out.push("c::");
+        copied = token.start;
+    }
+    if (!copied) {
+        out.drop();
+        return source;
+    }
+    out.push(source + copied);
+    z::free(source);
+    return out.take();
+}
+
+// Expand macros before parsing the translation unit.
+static char *translate_prepare_source(
+    char *source,
+    const TranslateInput *input,
+    vec::Vec<Thing *> *exports,
+    mangle::StrBuf *includes,
+    vec::Vec<Thing *> *imported,
+    vec::Vec<TranslateImportEmission> *emissions,
+    char **error)
+{
+    vec::Vec<TranslateAlias> aliases = vec::Vec<TranslateAlias>::new();
+    // Each pass re-lexes the whole module; a substring check skips the ones
+    // whose trigger cannot occur.
+    if (source && string::find(source, "include")) source = translate_hoist_includes(source, input->source_name, includes);
+    if (source && (string::find(source, "Xdefine") || string::find(source, "Xgeneric") || string::find(source, "Xendgeneric"))) {
+        source = translate_rewrite_xdefines(source, input->ns, exports, error);
+    }
+    if (source && string::chr(source, '#')) source = translate_run_preprocessor(source, input, error);
+    if (source && includes->len) {
+        source = translate_qualify_header_types(source, translate_header_typedefs(includes->as_str(), input));
+    }
+    if (source && string::find(source, "typedef")) source = translate_name_anonymous_typedefs(source);
+    if (source) {
+        TranslateInput preprocessed = *input;
+        preprocessed.source = source;
+        if (!translate_resolve_imports(&preprocessed, imported, null, emissions, error) ||
+            !translate_collect_aliases(source, &aliases)) {
+            z::free(source);
+            source = null;
+        }
+    }
+
+    for (size_t round = 0; source; round++) {
+        int expanded = 0;
+        source = translate_expand_imported_macros(source, input, imported, &aliases, &expanded, error);
+        if (!expanded) break;
+        if (source && round == 63) {
+            *error = string::dup("imported macro expansion exceeded 64 rounds");
+            z::free(source);
+            source = null;
+        }
+    }
+    if (!source && !*error) *error = string::dup("failed to expand macros");
+
+    for (size_t i = 0; i < aliases.length; i++) translate_alias_free(&aliases.data[i]);
+    aliases.free();
+    return source;
+}
+
+// Appends `#include ...` (without newline) unless the same line is already
+// there: headers without include guards must not be parsed twice.
+static void translate_push_include(mangle::StrBuf *hdr, const char *line) {
+    const char *text = hdr->as_str();
+    size_t n = string::len(line);
+    for (const char *p = string::find(text, line); p; p = string::find(p + 1, line)) {
+        if ((p == text || p[-1] == '\n') && (p[n] == '\n' || !p[n])) return;
+    }
+    hdr->push(line);
+    hdr->push("\n");
+}
+
+// A libclang error for the module's C headers. A missing header is reported
+// at its `cdep` line; anything else keeps libclang's location.
+static char *translate_header_error(const char *prepared, const char *herr) {
+    if (!herr) return string::dup("C headers: failed to parse");
+    const char *nf = string::find(herr, "' file not found");
+    const char *open = nf ? nf : null;
+    while (open && open > herr && open[-1] != '\'') open--;
+    if (nf && open > herr) {
+        size_t len = (size_t)(nf - open);
+        size_t line = 1;
+        const char *q = prepared;
+        while (q && *q) {
+            const char *eol = string::chr(q, '\n');
+            size_t n = eol ? (size_t)(eol - q) : string::len(q);
+            if (string::strncmp(q, "#line ", 6) == 0) {
+                line = 0;
+                for (const char *d = q + 6; *d >= '0' && *d <= '9'; d++) line = line * 10 + (size_t)(*d - '0');
+                q += n + (eol ? 1 : 0);
+                continue;
+            }
+            const char *at = string::find(q, "cdep \"");
+            if (at && at < q + n && string::strncmp(at + 6, open, len) == 0 && at[6 + len] == '"') {
+                char buf[512];
+                io::format(buf, sizeof(buf), "%zu:%zu: C header `%.*s` not found (add its directory to include_dirs)",
+                           line, (size_t)(at + 5 - q) + 1, (int)len, open);
+                return string::dup(buf);
+            }
+            line++;
+            q += n + (eol ? 1 : 0);
+        }
+    }
+    return string::concat("C headers: ", herr);
+}
+
+
+static void translate_record_header(c::CXFile file, c::CXSourceLocation *stack, unsigned len, c::CXClientData data) {
+    if (!len) return; // the synthetic main file
+    c::CXString name = c::clang_getFileName(file);
+    const char *path = c::clang_getCString(name);
+    mangle::StrBuf *paths = (mangle::StrBuf *)data;
+    if (path && *path) {
+        paths->push(path);
+        paths->push("\n");
+    }
+    c::clang_disposeString(name);
+}
+
+// Runs the typed front end (parse, check, lower) over the prepared source
+// and returns the ZIR module, or null with *err set ("line:col: message" for
+// errors in the source, *unsupported when the construct is simply not
+// handled yet). ZC_FRONT_PARSE=v|l|p traces it (verbose, lower, print ZIR).
+static zc::zir::ZMod *translate_front_end(const TranslateInput *input, const char *prepared, const char *includes,
+                                          vec::Vec<TranslateImportEmission> *module_emissions,
+                                          vec::Vec<Thing *> *loaded_syms, vec::Vec<Thing *> *exports,
+                                          const char *export_cdeps, size_t prep_exports,
+                                          vec::Vec<Thing *> *typed_exports, char **typed_natives,
+                                          char **header_paths, char **warnings, char **err, int *unsupported) {
+    *err = null;
+    *unsupported = 0;
+    const char *trace = c::getenv("ZC_FRONT_PARSE");
+    if (!trace) trace = "";
+    zc::zir::ZMod *zm = null;
+    zc::front::ast::FArena arena;
+    arena.head = null;
+    arena.embeds = null;
+    char *perr = null;
+    zc::front::ast::Loc ploc;
+    zc::front::parse::FNameSet *types = zc::front::parse::nameset_new(&arena);
+    zc::front::parse::nameset_add_natives(types);
+    mangle::StrBuf hdr; hdr.init();
+    hdr.push("#include <stddef.h>\n#include <stdint.h>\n#include <stdbool.h>\n#include <sys/types.h>\ntypedef __builtin_va_list __zc_va_list;\n");
+    hdr.push(includes);
+    for (size_t i = 0; i < module_emissions->length; i++) {
+        const char *t = module_emissions->data[i].text;
+        while (t && *t) {
+            const char *eol = string::chr(t, '\n');
+            size_t n = eol ? (size_t)(eol - t) : string::len(t);
+            if (n > 9 && string::strncmp(t, "#include ", 9) == 0) { char *l = string::ndup(t, n); translate_push_include(&hdr, l); z::free(l); }
+            t += n + (eol ? 1 : 0);
+        }
+    }
+    const char *q = prepared;
+    while (q && *q) {
+        const char *eol = string::chr(q, '\n');
+        size_t n = eol ? (size_t)(eol - q) : string::len(q);
+        const char *lq = q;
+        if (string::strncmp(lq, "export ", 7) == 0) lq += 7;
+        if (string::strncmp(lq, "cdep \"", 6) == 0) {
+            const char *e = string::chr(lq + 6, '"');
+            if (e) {
+                char *h = string::ndup(lq + 6, (size_t)(e - lq - 6));
+                char *open = string::concat("#include <", h);
+                char *l = string::concat(open, ">");
+                translate_push_include(&hdr, l);
+                z::free(l); z::free(open); z::free(h);
+            }
+        }
+        q += n + (eol ? 1 : 0);
+    }
+    vec::Vec<char *> hargs = vec::Vec<char *>::new();
+    int has_std = 0;
+    for (size_t i = 0; i < input->num_clang_args; i++) {
+        if (string::strncmp(input->clang_args[i], "-std=", 5) == 0) has_std = 1;
+        hargs.push((char *)input->clang_args[i]);
+    }
+    if (!has_std) hargs.push((char *)"-std=gnu2x");
+    if (!input->num_clang_args) {
+        for (size_t i = 0; i < input->num_include_dirs; i++) { hargs.push((char *)"-I"); hargs.push((char *)input->include_dirs[i]); }
+    }
+    char *herr = null;
+    zc::front::cheader::CHeader *ch = zc::front::cheader::cheader_open(&arena, hdr.as_str(), (const char **)hargs.data, (int)hargs.length, &herr);
+    if (!ch) {
+        hdr.drop();
+        hargs.free();
+        *err = translate_header_error(prepared, herr);
+        *unsupported = 1;
+        zc::front::ast::fa_free(&arena);
+        return null;
+    }
+    zc::front::cheader::cheader_add_type_names(ch, types);
+    for (size_t i = 0; i < loaded_syms->length; i++) {
+        Thing *t = loaded_syms->data[i];
+        if (!t || !t->strg || (t->type != THING_STRUCT && t->type != THING_TYPEDEF)) continue;
+        zc::front::parse::nameset_add_qualified(types, t->ns ? t->ns->parts : null,
+            t->ns ? t->ns->num_parts : 0, t->strg);
+    }
+    // Imported generic templates: `@zsrc generic ... s:Box,f:max,m:conv`.
+    for (size_t i = 0; i < loaded_syms->length; i++) {
+        Thing *t = loaded_syms->data[i];
+        if (!t || t->type != THING_MACRO || !t->strg || string::ncmp(t->strg, "@zsrc generic ", 14) != 0) continue;
+        char *f[6];
+        if (zc::front::check::zsrc_fields(&arena, t->strg, f, 6) != 6) continue;
+        if (!types->gens) types->gens = zc::front::parse::nameset_new(&arena);
+        for (char *p = f[5]; p && *p;) {
+            char *comma = string::chr(p, ',');
+            size_t n = comma ? (size_t)(comma - p) : string::len(p);
+            if (n > 2) {
+                char *name = zc::front::ast::fa_strn(&arena, p + 2, n - 2);
+                if (p[0] == 'm') {
+                    zc::front::parse::nameset_add(types->gens, name);
+                } else {
+                    zc::front::parse::nameset_add_qualified(types->gens, t->ns ? t->ns->parts : null, t->ns ? t->ns->num_parts : 0, name);
+                    if (p[0] == 's') zc::front::parse::nameset_add_qualified(types, t->ns ? t->ns->parts : null, t->ns ? t->ns->num_parts : 0, name);
+                }
+            }
+            if (!comma) break;
+            p = comma + 1;
+        }
+    }
+    zc::front::ast::Unit *fu = zc::front::parse::parse_unit(&arena, prepared, input->source_name, types, &perr, &ploc);
+    if (!fu) {
+        mangle::StrBuf m; m.init();
+        zc::zir::zir_buf_fmt(&m, "%d:%d: %s", ploc.line, ploc.col, perr ? perr : "parse error");
+        *err = m.take();
+    } else {
+        int nim = 0;
+        int cap = fu->decls.n + 16;
+        zc::front::check::FImport *ims = (zc::front::check::FImport *)zc::front::ast::fa_alloc(&arena, sizeof(zc::front::check::FImport) * (size_t)cap);
+        char *lerr = null;
+        for (int i = 0; i < fu->decls.n && !lerr; i++) {
+            zc::front::ast::Decl *d = (zc::front::ast::Decl *)fu->decls.v[i];
+            if (d->kind == 7) {
+                if (translate_front_load_import(input, &arena, d->path, d->alias, &ims[nim], &lerr)) nim++;
+            }
+        }
+        // Modules that exported inline functions were written against.
+        for (int i = 0; i < nim && !lerr; i++) {
+            for (size_t k = 0; k < ims[i].nthings; k++) {
+                Thing *t = ims[i].things[k];
+                char *f[5];
+                if (!t || t->type != THING_MACRO || !t->strg ||
+                    zc::front::check::zsrc_fields(&arena, t->strg, f, 5) != 5) continue;
+                for (char *p = f[3]; p && *p;) {
+                    char *semi = string::chr(p, ';');
+                    char *eq = string::chr(p, '=');
+                    if (!semi || !eq || eq > semi) break;
+                    char *ns = zc::front::ast::fa_strn(&arena, eq + 1, (size_t)(semi - eq - 1));
+                    p = semi + 1;
+                    int have = 0;
+                    for (int j = 0; j < nim && !have; j++) have = string::cmp(ims[j].ns, ns) == 0;
+                    if (have) continue;
+                    if (nim + 1 >= cap) {
+                        int ncap = cap * 2;
+                        zc::front::check::FImport *grown = (zc::front::check::FImport *)zc::front::ast::fa_alloc(&arena, sizeof(zc::front::check::FImport) * (size_t)ncap);
+                        for (int j = 0; j < nim; j++) grown[j] = ims[j];
+                        ims = grown;
+                        cap = ncap;
+                    }
+                    char *ignored = null;
+                    if (translate_front_load_import(input, &arena, ns, null, &ims[nim], &ignored)) {
+                        ims[nim].hidden = 1;
+                        nim++;
+                    } else if (ignored) {
+                        z::free(ignored);
+                    }
+                }
+            }
+        }
+        // Typed variadic calls (`fmt::println("{}", x)`) need z::reflect's
+        // Args/TypeInfo even when the module does not import it itself.
+        char *self_ns = input->ns ? ns_to_str(input->ns) : null;
+        int have_reflect = self_ns && string::cmp(self_ns, "z::reflect") == 0;
+        if (self_ns) z::free(self_ns);
+        for (int j = 0; j < nim && !have_reflect; j++) have_reflect = string::cmp(ims[j].ns, "z::reflect") == 0;
+        if (!lerr && !have_reflect && nim + 1 < cap) {
+            char *ignored = null;
+            if (translate_front_load_import(input, &arena, "z::reflect", null, &ims[nim], &ignored)) {
+                ims[nim].hidden = 1;
+                nim++;
+            } else if (ignored) {
+                z::free(ignored);
+            }
+        }
+        if (lerr) {
+            *err = string::concat("import: ", lerr);
+            *unsupported = 1;
+        } else {
+            zc::front::types::TyCtx *tc = zc::front::types::tyctx_new(&arena, zc::front::cheader::cheader_triple(ch));
+            tc->ch = ch;
+            char *full_ns = input->ns ? ns_to_str(input->ns) : string::dup("");
+            zc::front::check::Checker *ck = zc::front::check::checker_new(&arena, tc, ch, fu, full_ns, ims, nim);
+            ck->types = types;
+            ck->operators = input->operators;
+            ck->implicit_casts = input->implicit_casts;
+            z::free(full_ns);
+            int failed = zc::front::check::check_unit(ck);
+            char *warns = zc::front::check::check_warnings(ck);
+            if (warns) *warnings = string::dup(warns);
+            if (failed) {
+                *err = string::dup(ck->error);
+                *unsupported = ck->unsupported;
+            } else {
+                for (size_t i = 0; i < prep_exports && i < exports->length; i++) typed_exports->push(thing_clone(exports->data[i]));
+                for (int i = 0; i < ck->exports.n; i++) typed_exports->push(thing_clone((Thing *)ck->exports.v[i]));
+                mangle::StrBuf nat; nat.init();
+                for (int i = 0; i < ck->natives.n; i++) { nat.push((char *)ck->natives.v[i]); nat.push("\n"); }
+                *typed_natives = nat.take();
+            }
+            if (!*err) {
+                char meta_name[64];
+                meta_name[0] = 0;
+                char *meta = input->ns ? translate_metadata_payload(input->ns, typed_exports, export_cdeps, meta_name, sizeof(meta_name)) : null;
+                zm = zc::front::lower::lower_unit(ck, zc::front::cheader::cheader_triple(ch), input->source_name,
+                                                 meta_name, meta, err, unsupported);
+                if (meta) z::free(meta);
+                if (zm && !*err) {
+                    int need = 0;
+                    for (int i = 0; i < zm->nsyms && !need; i++) {
+                        zc::zir::ZSym *zs = &zm->syms[i];
+                        if (zs->referenced && !zs->defined) need = zc::front::cheader::cheader_needs_body(ch, zs->name);
+                    }
+                    char *cerr = null;
+                    if (need && !zir_front::zir_add_c_definitions(zm, hdr.as_str(), (const char **)hargs.data, (int)hargs.length, &cerr)) {
+                        *err = cerr ? string::dup(cerr) : string::dup("lowering C header definitions failed");
+                        if (cerr) z::free(cerr);
+                        zc::zir::zir_module_free(zm);
+                        zm = null;
+                    }
+                }
+                if (zm && string::chr(trace, 'p')) { char *pr = zc::zir::zir_print(zm); io::eprintf("%s", pr); z::free(pr); }
+            }
+        }
+    }
+    if (*trace) {
+        if (*err) io::eprintf("FRONT-FAIL %s:%s%s\n", input->source_name, *err, *unsupported ? " [unsupported]" : "");
+        else if (string::chr(trace, 'v')) io::eprintf("FRONT-OK %s (%d syms)\n", input->source_name, zm ? zm->nsyms : 0);
+    }
+    if (zm) {
+        mangle::StrBuf paths; paths.init();
+        c::clang_getInclusions(zc::front::cheader::cheader_tu(ch), translate_record_header, &paths);
+        zc::front::ast::PList *embeds = (zc::front::ast::PList *)arena.embeds;
+        for (int i = 0; embeds && i < embeds->n; i++) {
+            paths.push((char *)embeds->v[i]);
+            paths.push("\n");
+        }
+        *header_paths = paths.take();
+    }
+    zc::front::cheader::cheader_close(ch);
+    hdr.drop();
+    hargs.free();
+    zc::front::ast::fa_free(&arena);
+    return zm;
+}
+
+static TranslateOutput translate_source_uncached(const TranslateInput *input);
+
+TranslateOutput translate_source(const TranslateInput *input) {
+    translate_sym_cache_clear();
+    TranslateOutput out = translate_source_uncached(input);
+    translate_sym_cache_clear();
+    return out;
+}
+
+static TranslateOutput translate_source_uncached(const TranslateInput *input) {
+    TranslateOutput out;
+    out.new_things = null;
+    out.num_new_things = 0;
+    out.export_cdeps = null;
+    out.native_globals = null;
+    out.header_paths = null;
+    out.error = null;
+    out.warnings = null;
+    out.zmod = null;
+    if (!input || !input->source) {
+        out.error = string::dup("translate_source: null input");
+        return out;
+    }
+
+    char *nocomment = translate_strip_comments(input->source);
+    TranslateInput prep = *input;
+
+    vec::Vec<Thing *> exports = vec::Vec<Thing *>::new();
+
+    char *prepare_error = null;
+    mangle::StrBuf includes; includes.init();
+    vec::Vec<Thing *> loaded_syms = vec::Vec<Thing *>::new();
+    vec::Vec<TranslateImportEmission> module_emissions = vec::Vec<TranslateImportEmission>::new();
+    char *prepared = translate_prepare_source(nocomment, input, &exports, &includes, &loaded_syms, &module_emissions, &prepare_error);
+    if (!prepared) {
+        includes.drop();
+        for (size_t i = 0; i < loaded_syms.length; i++) thing_free(loaded_syms.data[i]);
+        loaded_syms.free();
+        for (size_t i = 0; i < module_emissions.length; i++) z::free(module_emissions.data[i].text);
+        module_emissions.free();
+        for (size_t i = 0; i < exports.length; i++) thing_free(exports.data[i]);
+        exports.free();
+        out.error = prepare_error ? prepare_error : string::dup("translate_source: failed to prepare source");
+        return out;
+    }
+
+    prep.source = prepared;
+    input = &prep;
+    if (c::getenv("ZC_DUMP_PREP")) io::eprintf("=====PREP\n%s\n=====END\n", prepared);
+    out.export_cdeps = translate_export_cdep_list(prepared);
+    if (!out.export_cdeps) {
+        for (size_t i = 0; i < exports.length; i++) thing_free(exports.data[i]);
+        exports.free();
+        z::free(prepared);
+        out.error = string::dup("translate_source: failed to collect exported C dependencies");
+        includes.drop();
+        for (size_t i = 0; i < loaded_syms.length; i++) thing_free(loaded_syms.data[i]);
+        loaded_syms.free();
+        for (size_t i = 0; i < module_emissions.length; i++) z::free(module_emissions.data[i].text);
+        module_emissions.free();
+        return out;
+    }
+
+    char *import_error = null;
+    char *front_error = null;
+    size_t prep_exports = exports.length;
+    vec::Vec<Thing *> typed_exports = vec::Vec<Thing *>::new();
+    char *typed_natives = null;
+    {
+        int funsup = 0;
+        out.zmod = (void *)translate_front_end(input, prepared, includes.as_str(), &module_emissions, &loaded_syms,
+                                       &exports, out.export_cdeps, prep_exports, &typed_exports, &typed_natives,
+                                       &out.header_paths, &out.warnings, &front_error, &funsup);
+        if (!out.zmod && !front_error) front_error = string::dup("translate_source: failed to analyze source");
+    }
+    includes.drop();
+    for (size_t i = 0; i < module_emissions.length; i++) z::free(module_emissions.data[i].text);
+    module_emissions.free();
+    for (size_t i = 0; i < exports.length; i++) thing_free(exports.data[i]);
+    exports.length = 0;
+    if (out.zmod) {
+        // The typed front end decides what the module exports.
+        for (size_t i = 0; i < typed_exports.length; i++) exports.push(typed_exports.data[i]);
+        typed_exports.length = 0;
+        out.native_globals = typed_natives;
+        typed_natives = null;
+    } else {
+        out.error = import_error ? import_error : front_error;
+        if (import_error && front_error) z::free(front_error);
+    }
+    if (typed_natives) z::free(typed_natives);
+    for (size_t i = 0; i < typed_exports.length; i++) thing_free(typed_exports.data[i]);
+    typed_exports.free();
+
+    if (exports.length) {
+        out.new_things = (Thing **)z::malloc(exports.length * sizeof(Thing *));
+        if (out.new_things) {
+            for (size_t i = 0; i < exports.length; i++) out.new_things[i] = exports.data[i];
+            out.num_new_things = exports.length;
+            exports.data = null;
+        }
+    }
+    for (size_t i = 0; i < loaded_syms.length; i++) thing_free(loaded_syms.data[i]);
+    loaded_syms.free();
+    exports.free();
+    z::free(prepared);
+    return out;
+}
+

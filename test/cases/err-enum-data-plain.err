@@ -1,0 +1,1 @@
+error: variants with data need `enum class Shape`; a plain `enum` only has named constants

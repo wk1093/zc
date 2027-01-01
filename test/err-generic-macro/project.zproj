@@ -1,0 +1,10 @@
+[project]
+name   = errgenericmacro
+target = exe
+output = errgenericmacro
+
+[build]
+src          = src
+out          = build
+include_dirs = include
+lib_dirs     = ../../zstd/build

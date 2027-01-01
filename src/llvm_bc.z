@@ -1,0 +1,1525 @@
+ns zc::llvm_bc;
+
+// In-memory LLVM module builder that writes bitcode directly.
+//
+// zir_llvm.z builds the module through this API and LLVM reads the result
+// with its bitcode reader, so no textual IR is printed or parsed on the way
+// to an object file. The writer emits format version 2 (relative value ids,
+// names in a string table) with opaque pointers, which every LLVM since 15
+// reads. Records are written unabbreviated except for byte strings.
+
+cdep "stdlib.h";
+cdep "string.h";
+
+import z;
+
+using namespace z;
+
+// Type codes
+#Xdefine BT_VOID 2
+#Xdefine BT_FLOAT 3
+#Xdefine BT_DOUBLE 4
+#Xdefine BT_INT 7
+#Xdefine BT_ARRAY 11
+#Xdefine BT_VECTOR 12
+#Xdefine BT_FP80 13
+#Xdefine BT_FP128 14
+#Xdefine BT_STRUCT 18
+#Xdefine BT_FUNCTION 21
+#Xdefine BT_PTR 25
+
+// Binary opcodes (float variants share add/sub/mul; fdiv = sdiv, frem = srem)
+#Xdefine BO_ADD 0
+#Xdefine BO_SUB 1
+#Xdefine BO_MUL 2
+#Xdefine BO_UDIV 3
+#Xdefine BO_SDIV 4
+#Xdefine BO_UREM 5
+#Xdefine BO_SREM 6
+#Xdefine BO_SHL 7
+#Xdefine BO_LSHR 8
+#Xdefine BO_ASHR 9
+#Xdefine BO_AND 10
+#Xdefine BO_OR 11
+#Xdefine BO_XOR 12
+
+// Cast opcodes
+#Xdefine BK_TRUNC 0
+#Xdefine BK_ZEXT 1
+#Xdefine BK_SEXT 2
+#Xdefine BK_FPTOUI 3
+#Xdefine BK_FPTOSI 4
+#Xdefine BK_UITOFP 5
+#Xdefine BK_SITOFP 6
+#Xdefine BK_FPTRUNC 7
+#Xdefine BK_FPEXT 8
+#Xdefine BK_PTRTOINT 9
+#Xdefine BK_INTTOPTR 10
+#Xdefine BK_BITCAST 11
+
+// Atomic orderings
+#Xdefine BA_MONOTONIC 2
+#Xdefine BA_ACQUIRE 3
+#Xdefine BA_RELEASE 4
+#Xdefine BA_ACQREL 5
+#Xdefine BA_SEQCST 6
+
+// Linkage
+#Xdefine BL_EXTERNAL 0
+#Xdefine BL_INTERNAL 3
+#Xdefine BL_PRIVATE 9
+#Xdefine BL_LINKONCE_ODR 19
+
+// Calling conventions
+#Xdefine BCC_C 0
+#Xdefine BCC_FAST 8
+
+// Comdat selection kinds
+#Xdefine BC_ANY 1
+#Xdefine BC_NODUPLICATES 4
+
+// Parameter attributes (BcAttrs.ext)
+#Xdefine BX_NONE 0
+#Xdefine BX_SEXT 1
+#Xdefine BX_ZEXT 2
+
+// Constant codes
+#define C_SETTYPE 1
+#define C_NULL 2
+#define C_UNDEF 3
+#define C_INTEGER 4
+#define C_FLOAT 6
+#define C_AGGREGATE 7
+#define C_STRING 8
+#define C_GEP_OLD 12
+#define C_POISON 26
+
+// Function codes
+#define F_DECLAREBLOCKS 1
+#define F_BINOP 2
+#define F_CAST 3
+#define F_RET 10
+#define F_BR 11
+#define F_SWITCH 12
+#define F_UNREACHABLE 15
+#define F_PHI 16
+#define F_ALLOCA 19
+#define F_LOAD 20
+#define F_VAARG 23
+#define F_EXTRACTVAL 26
+#define F_INSERTVAL 27
+#define F_CMP2 28
+#define F_CALL 34
+#define F_FENCE 36
+#define F_LOADATOMIC 41
+#define F_GEP 43
+#define F_STORE 44
+#define F_STOREATOMIC 45
+#define F_CMPXCHG 46
+#define F_UNOP 56
+#define F_ATOMICRMW 59
+
+// Value handles: kind << 28 | index. 0 is "no value".
+#define VK_GV 1
+#define VK_MC 2
+#define VK_FC 3
+#define VK_ARG 4
+#define VK_INST 5
+#define VK_ALIAS 6
+
+// Tagged operands of a buffered instruction record.
+#define T_LIT 0
+#define T_VAL 1
+#define T_VALTY 2
+#define T_ABS 3
+#define T_SVAL 4
+#define T_HDR 5
+#define T_BB 6
+
+struct BcBuf {
+    unsigned long long *v;
+    size_t n;
+    size_t cap;
+};
+
+static void oom() {
+    c::abort();
+}
+
+static void *grow(void *p, size_t n, size_t *cap, size_t elem) {
+    if (n < *cap) return p;
+    size_t next = *cap ? *cap * 2 : 16;
+    while (next <= n) next *= 2;
+    void *fresh = z::realloc(p, next * elem);
+    if (!fresh) oom();
+    *cap = next;
+    return fresh;
+}
+
+static void buf_push(BcBuf *b, unsigned long long x) {
+    if (b->n == b->cap) b->v = (unsigned long long *)grow(b->v, b->n, &b->cap, sizeof(unsigned long long));
+    b->v[b->n++] = x;
+}
+
+static void buf_free(BcBuf *b) {
+    if (b->v) z::free(b->v);
+    b->v = null;
+    b->n = 0;
+    b->cap = 0;
+}
+
+// Interns sequences of u64 (types, attribute groups, attribute lists).
+struct BcIntern {
+    BcBuf data;            // concatenated sequences
+    size_t *start;         // start of item i in data
+    int *len;
+    int n;
+    size_t cap;
+    int *hash;             // open addressing: item index + 1
+    int hcap;
+};
+
+static unsigned long long seq_hash(const unsigned long long *s, int n) {
+    unsigned long long h = 1469598103934665603ULL;
+    for (int i = 0; i < n; i++) {
+        h ^= s[i];
+        h *= 1099511628211ULL;
+        h ^= h >> 29;
+    }
+    return h;
+}
+
+static int intern_eq(BcIntern *t, int item, const unsigned long long *s, int n) {
+    if (t->len[item] != n) return 0;
+    const unsigned long long *o = t->data.v + t->start[item];
+    for (int i = 0; i < n; i++) {
+        if (o[i] != s[i]) return 0;
+    }
+    return 1;
+}
+
+static void intern_rehash(BcIntern *t) {
+    int cap = t->hcap ? t->hcap * 2 : 64;
+    int *h = (int *)z::malloc((size_t)cap * sizeof(int));
+    if (!h) oom();
+    c::memset(h, 0, (size_t)cap * sizeof(int));
+    for (int i = 0; i < t->n; i++) {
+        unsigned long long k = seq_hash(t->data.v + t->start[i], t->len[i]);
+        int slot = (int)(k & (unsigned long long)(cap - 1));
+        while (h[slot]) slot = (slot + 1) & (cap - 1);
+        h[slot] = i + 1;
+    }
+    if (t->hash) z::free(t->hash);
+    t->hash = h;
+    t->hcap = cap;
+}
+
+// Index of the sequence, adding it when new (*fresh is set then).
+static int intern(BcIntern *t, const unsigned long long *s, int n, int *fresh) {
+    if ((t->n + 1) * 2 > t->hcap) intern_rehash(t);
+    unsigned long long k = seq_hash(s, n);
+    int slot = (int)(k & (unsigned long long)(t->hcap - 1));
+    while (t->hash[slot]) {
+        int item = t->hash[slot] - 1;
+        if (intern_eq(t, item, s, n)) {
+            if (fresh) *fresh = 0;
+            return item;
+        }
+        slot = (slot + 1) & (t->hcap - 1);
+    }
+    if ((size_t)t->n >= t->cap) {
+        size_t cap = t->cap;
+        t->start = (size_t *)grow(t->start, (size_t)t->n, &cap, sizeof(size_t));
+        size_t cap2 = t->cap;
+        t->len = (int *)grow(t->len, (size_t)t->n, &cap2, sizeof(int));
+        t->cap = cap;
+    }
+    t->start[t->n] = t->data.n;
+    t->len[t->n] = n;
+    for (int i = 0; i < n; i++) buf_push(&t->data, s[i]);
+    t->hash[slot] = t->n + 1;
+    if (fresh) *fresh = 1;
+    return t->n++;
+}
+
+static void intern_free(BcIntern *t) {
+    buf_free(&t->data);
+    if (t->start) z::free(t->start);
+    if (t->len) z::free(t->len);
+    if (t->hash) z::free(t->hash);
+}
+
+static const unsigned long long *intern_item(BcIntern *t, int i, int *n) {
+    *n = t->len[i];
+    return t->data.v + t->start[i];
+}
+
+struct BcConst {
+    int ty;
+    int kind;
+    unsigned long long a;
+    unsigned long long b;
+    int *ops;
+    int nops;
+    unsigned char *bytes;
+    long long nbytes;
+};
+
+struct BcScope {
+    BcConst *c;
+    int n;
+    size_t cap;
+    BcIntern keys;         // scalar constants: key -> slot in key_const
+    int *key_const;
+    size_t key_cap;
+};
+
+struct BcFunc {
+    int gv;
+    int nargs;
+    int *arg_ty;
+    BcScope consts;
+    BcBuf *blocks;
+    int nblocks;
+    size_t capblocks;
+    int cur;
+    int *inst_ty;
+    int ninst;
+    size_t capinst;
+    int *inst_id;
+    int *layout;           // blocks in output order
+    int nlayout;
+    size_t caplayout;
+    int *placed;           // block -> position + 1
+    size_t capplaced;
+    int *alias;            // alias -> target handle (0 until bound)
+    int *alias_ty;
+    int nalias;
+    size_t capalias;
+    size_t capalias_ty;
+};
+
+struct BcGv {
+    int is_func;
+    size_t name_off;
+    size_t name_len;
+    int ty;                // value type (globals) or function type
+    int linkage;
+    long long align;
+    int section;           // 1-based, 0 = none
+    int comdat;            // 1-based, 0 = none
+    int tls;
+    int is_const;
+    int unnamed;
+    int init;              // module constant handle, 0 = declaration
+    int attrs;             // attribute list id (1-based)
+    int cc;                // calling convention (BCC_*)
+    int defined;
+    BcFunc *body;
+};
+
+struct BcMod {
+    BcIntern types;
+    BcIntern groups;       // [paramidx, attrs...]
+    BcIntern lists;        // [group ids...]
+    BcGv *gvs;
+    int ngvs;
+    size_t capgvs;
+    BcScope mconsts;
+    char *strtab;
+    size_t nstrtab;
+    size_t capstrtab;
+    BcBuf section_names;   // strtab-like: (offset << 32 | len)
+    char *sections;
+    size_t nsections_bytes;
+    size_t capsections;
+    BcBuf comdats;         // (offset << 32 | len), kind in comdat_kind
+    BcBuf comdat_kind;
+    BcFunc *f;
+    const char *triple;
+    const char *source_name;
+    int t_void;
+    int t_ptr;
+    int t_i1;
+    int t_i8;
+    int t_i32;
+    int t_i64;
+};
+
+// ---- Module ----
+
+static void scope_free(BcScope *s) {
+    if (s->c) z::free(s->c);
+    intern_free(&s->keys);
+    if (s->key_const) z::free(s->key_const);
+}
+
+static void func_free(BcFunc *f) {
+    if (f->arg_ty) z::free(f->arg_ty);
+    scope_free(&f->consts);
+    for (int i = 0; i < f->nblocks; i++) buf_free(&f->blocks[i]);
+    if (f->blocks) z::free(f->blocks);
+    if (f->inst_ty) z::free(f->inst_ty);
+    if (f->inst_id) z::free(f->inst_id);
+    if (f->layout) z::free(f->layout);
+    if (f->placed) z::free(f->placed);
+    if (f->alias) z::free(f->alias);
+    if (f->alias_ty) z::free(f->alias_ty);
+    z::free(f);
+}
+
+void bc_free(BcMod *b) {
+    intern_free(&b->types);
+    intern_free(&b->groups);
+    intern_free(&b->lists);
+    for (int i = 0; i < b->ngvs; i++) {
+        if (b->gvs[i].body) func_free(b->gvs[i].body);
+    }
+    if (b->gvs) z::free(b->gvs);
+    scope_free(&b->mconsts);
+    if (b->strtab) z::free(b->strtab);
+    buf_free(&b->section_names);
+    if (b->sections) z::free(b->sections);
+    buf_free(&b->comdats);
+    buf_free(&b->comdat_kind);
+    z::free(b);
+}
+
+static size_t strtab_add(BcMod *b, const char *s, size_t n) {
+    if (b->nstrtab + n + 1 > b->capstrtab) {
+        size_t cap = b->capstrtab ? b->capstrtab : 1024;
+        while (b->nstrtab + n + 1 > cap) cap *= 2;
+        char *fresh = (char *)z::realloc(b->strtab, cap);
+        if (!fresh) oom();
+        b->strtab = fresh;
+        b->capstrtab = cap;
+    }
+    size_t off = b->nstrtab;
+    c::memcpy(b->strtab + off, s, n);
+    b->nstrtab += n;
+    return off;
+}
+
+// ---- Types ----
+
+static int type_seq(BcMod *b, const unsigned long long *s, int n) {
+    return intern(&b->types, s, n, null);
+}
+
+int bc_void(BcMod *b) {
+    unsigned long long s[1] = {BT_VOID};
+    return type_seq(b, s, 1);
+}
+
+int bc_ptr(BcMod *b) {
+    unsigned long long s[2] = {BT_PTR, 0};
+    return type_seq(b, s, 2);
+}
+
+int bc_int(BcMod *b, int bits) {
+    unsigned long long s[2] = {BT_INT, (unsigned long long)bits};
+    return type_seq(b, s, 2);
+}
+
+// bits: 32, 64, 80 (x87) or 128 (IEEE quad)
+int bc_float(BcMod *b, int bits) {
+    unsigned long long s[1];
+    s[0] = bits == 32 ? BT_FLOAT : bits == 64 ? BT_DOUBLE : bits == 80 ? BT_FP80 : BT_FP128;
+    return type_seq(b, s, 1);
+}
+
+int bc_array(BcMod *b, long long n, int elem) {
+    unsigned long long s[3] = {BT_ARRAY, (unsigned long long)n, (unsigned long long)elem};
+    return type_seq(b, s, 3);
+}
+
+int bc_vector(BcMod *b, long long n, int elem) {
+    unsigned long long s[3] = {BT_VECTOR, (unsigned long long)n, (unsigned long long)elem};
+    return type_seq(b, s, 3);
+}
+
+int bc_struct(BcMod *b, const int *elems, int n, int packed) {
+    unsigned long long small[16];
+    unsigned long long *s = n + 2 <= 16 ? small : (unsigned long long *)z::malloc((size_t)(n + 2) * 8);
+    s[0] = BT_STRUCT;
+    s[1] = (unsigned long long)packed;
+    for (int i = 0; i < n; i++) s[i + 2] = (unsigned long long)elems[i];
+    int t = type_seq(b, s, n + 2);
+    if (s != small) z::free(s);
+    return t;
+}
+
+int bc_fn_type(BcMod *b, int ret, const int *params, int n, int vararg) {
+    unsigned long long small[32];
+    unsigned long long *s = n + 3 <= 32 ? small : (unsigned long long *)z::malloc((size_t)(n + 3) * 8);
+    s[0] = BT_FUNCTION;
+    s[1] = (unsigned long long)vararg;
+    s[2] = (unsigned long long)ret;
+    for (int i = 0; i < n; i++) s[i + 3] = (unsigned long long)params[i];
+    int t = type_seq(b, s, n + 3);
+    if (s != small) z::free(s);
+    return t;
+}
+
+BcMod *bc_new(const char *triple, const char *source_name) {
+    BcMod *b = (BcMod *)z::malloc(sizeof(BcMod));
+    if (!b) oom();
+    c::memset(b, 0, sizeof(BcMod));
+    b->triple = triple;
+    b->source_name = source_name;
+    // Type 0 is void, so 0 doubles as "no type" in callers.
+    b->t_void = bc_void(b);
+    b->t_ptr = bc_ptr(b);
+    b->t_i1 = bc_int(b, 1);
+    b->t_i8 = bc_int(b, 8);
+    b->t_i32 = bc_int(b, 32);
+    b->t_i64 = bc_int(b, 64);
+    return b;
+}
+
+static const unsigned long long *type_item(BcMod *b, int ty, int *n) {
+    return intern_item(&b->types, ty, n);
+}
+
+int bc_type_code(BcMod *b, int ty) {
+    int n;
+    return (int)type_item(b, ty, &n)[0];
+}
+
+int bc_int_bits(BcMod *b, int ty) {
+    int n;
+    const unsigned long long *s = type_item(b, ty, &n);
+    return s[0] == BT_INT ? (int)s[1] : 0;
+}
+
+// Element `idx` of a struct, array or vector type.
+static int type_elem(BcMod *b, int ty, int idx) {
+    int n;
+    const unsigned long long *s = type_item(b, ty, &n);
+    if (s[0] == BT_STRUCT) return (int)s[2 + idx];
+    if (s[0] == BT_ARRAY || s[0] == BT_VECTOR) return (int)s[2];
+    return b->t_void;
+}
+
+static int fn_ret(BcMod *b, int fnty) {
+    int n;
+    return (int)type_item(b, fnty, &n)[2];
+}
+
+static int fn_nparams(BcMod *b, int fnty) {
+    int n;
+    type_item(b, fnty, &n);
+    return n - 3;
+}
+
+static int fn_param(BcMod *b, int fnty, int i) {
+    int n;
+    return (int)type_item(b, fnty, &n)[3 + i];
+}
+
+// ---- Attributes ----
+
+// Attribute set of one parameter or return value.
+struct BcAttrs {
+    int ext;               // BX_*
+    int noalias;
+    int sret_ty;           // 0 = none
+    int byval_ty;          // 0 = none
+    long long align;
+    long long stackalign;
+};
+
+#define A_ENUM 0
+#define A_INT 1
+#define A_STR_KV 4
+#define A_TYPE 6
+
+static int attrs_empty(const BcAttrs *a) {
+    return a->ext == 0 && !a->noalias && !a->sret_ty && !a->byval_ty && !a->align && !a->stackalign;
+}
+
+static int group_of(BcMod *b, unsigned long long idx, const BcAttrs *a) {
+    unsigned long long s[24];
+    int n = 0;
+    s[n++] = idx;
+    if (a->ext == BX_SEXT) { s[n++] = A_ENUM; s[n++] = 24; }
+    if (a->ext == BX_ZEXT) { s[n++] = A_ENUM; s[n++] = 34; }
+    if (a->noalias) { s[n++] = A_ENUM; s[n++] = 9; }
+    if (a->sret_ty) { s[n++] = A_TYPE; s[n++] = 29; s[n++] = (unsigned long long)a->sret_ty; }
+    if (a->byval_ty) { s[n++] = A_TYPE; s[n++] = 3; s[n++] = (unsigned long long)a->byval_ty; }
+    if (a->align) { s[n++] = A_INT; s[n++] = 1; s[n++] = (unsigned long long)a->align; }
+    if (a->stackalign) { s[n++] = A_INT; s[n++] = 25; s[n++] = (unsigned long long)a->stackalign; }
+    return intern(&b->groups, s, n, null) + 1;
+}
+
+// The function attributes every definition gets: nounwind uwtable
+// "frame-pointer"="all".
+static int fn_group(BcMod *b) {
+    unsigned long long s[64];
+    int n = 0;
+    s[n++] = 0xFFFFFFFFULL;
+    s[n++] = A_ENUM; s[n++] = 18;
+    s[n++] = A_INT; s[n++] = 33; s[n++] = 2;
+    s[n++] = A_STR_KV;
+    const char *k = "frame-pointer";
+    for (const char *p = k; *p; p++) s[n++] = (unsigned long long)(unsigned char)*p;
+    s[n++] = 0;
+    s[n++] = 'a'; s[n++] = 'l'; s[n++] = 'l';
+    s[n++] = 0;
+    return intern(&b->groups, s, n, null) + 1;
+}
+
+// Attribute list id for a function or call site (0 = no attributes).
+int bc_attr_list(BcMod *b, int fn_attrs, const BcAttrs *ret, const BcAttrs *params, int n) {
+    unsigned long long small[64];
+    unsigned long long *s = n + 2 <= 64 ? small : (unsigned long long *)z::malloc((size_t)(n + 2) * 8);
+    int k = 0;
+    if (fn_attrs) s[k++] = (unsigned long long)fn_group(b);
+    if (ret && !attrs_empty(ret)) s[k++] = (unsigned long long)group_of(b, 0, ret);
+    for (int i = 0; i < n; i++) {
+        if (!attrs_empty(&params[i])) s[k++] = (unsigned long long)group_of(b, (unsigned long long)(i + 1), &params[i]);
+    }
+    int id = 0;
+    if (k > 0) id = intern(&b->lists, s, k, null) + 1;
+    if (s != small) z::free(s);
+    return id;
+}
+
+// ---- Globals ----
+
+static int gv_add(BcMod *b, const char *name, int is_func, int ty, int linkage) {
+    b->gvs = (BcGv *)grow(b->gvs, (size_t)b->ngvs, &b->capgvs, sizeof(BcGv));
+    BcGv *g = &b->gvs[b->ngvs];
+    c::memset(g, 0, sizeof(BcGv));
+    size_t len = c::strlen(name);
+    g->name_off = strtab_add(b, name, len);
+    g->name_len = len;
+    g->is_func = is_func;
+    g->ty = ty;
+    g->linkage = linkage;
+    return (VK_GV << 28) | b->ngvs++;
+}
+
+static BcGv *gv_of(BcMod *b, int h) {
+    return &b->gvs[h & 0x0FFFFFFF];
+}
+
+int bc_global(BcMod *b, const char *name, int ty, int linkage, long long align, int tls, int is_const) {
+    int h = gv_add(b, name, 0, ty, linkage);
+    BcGv *g = gv_of(b, h);
+    g->align = align;
+    g->tls = tls;
+    g->is_const = is_const;
+    return h;
+}
+
+void bc_global_init(BcMod *b, int gv, int init) {
+    gv_of(b, gv)->init = init;
+}
+
+void bc_global_unnamed_addr(BcMod *b, int gv) {
+    gv_of(b, gv)->unnamed = 1;
+}
+
+int bc_function(BcMod *b, const char *name, int fnty, int linkage, int attrs) {
+    int h = gv_add(b, name, 1, fnty, linkage);
+    gv_of(b, h)->attrs = attrs;
+    return h;
+}
+
+void bc_set_callconv(BcMod *b, int gv, int cc) {
+    gv_of(b, gv)->cc = cc;
+}
+
+int bc_section(BcMod *b, const char *name) {
+    size_t len = c::strlen(name);
+    if (b->nsections_bytes + len > b->capsections) {
+        size_t cap = b->capsections ? b->capsections : 1024;
+        while (b->nsections_bytes + len > cap) cap *= 2;
+        char *fresh = (char *)z::realloc(b->sections, cap);
+        if (!fresh) oom();
+        b->sections = fresh;
+        b->capsections = cap;
+    }
+    c::memcpy(b->sections + b->nsections_bytes, name, len);
+    buf_push(&b->section_names, ((unsigned long long)b->nsections_bytes << 32) | len);
+    b->nsections_bytes += len;
+    return (int)b->section_names.n;
+}
+
+void bc_set_section(BcMod *b, int gv, int section) {
+    gv_of(b, gv)->section = section;
+}
+
+// A comdat named like the global it is attached to.
+void bc_set_comdat(BcMod *b, int gv, int kind) {
+    BcGv *g = gv_of(b, gv);
+    buf_push(&b->comdats, ((unsigned long long)g->name_off << 32) | g->name_len);
+    buf_push(&b->comdat_kind, (unsigned long long)kind);
+    g->comdat = (int)b->comdats.n;
+}
+
+// ---- Values ----
+
+static BcScope *scope(BcMod *b) {
+    return b->f ? &b->f->consts : &b->mconsts;
+}
+
+static int const_handle(BcMod *b, int idx) {
+    return ((b->f ? VK_FC : VK_MC) << 28) | idx;
+}
+
+static int const_add(BcMod *b, BcConst k) {
+    BcScope *s = scope(b);
+    s->c = (BcConst *)grow(s->c, (size_t)s->n, &s->cap, sizeof(BcConst));
+    s->c[s->n] = k;
+    return const_handle(b, s->n++);
+}
+
+static int const_scalar(BcMod *b, int ty, int kind, unsigned long long a, unsigned long long bb) {
+    BcScope *s = scope(b);
+    unsigned long long key[4] = {(unsigned long long)ty, (unsigned long long)kind, a, bb};
+    int fresh = 0;
+    int slot = intern(&s->keys, key, 4, &fresh);
+    if (!fresh) return const_handle(b, s->key_const[slot]);
+    BcConst k;
+    c::memset(&k, 0, sizeof(BcConst));
+    k.ty = ty;
+    k.kind = kind;
+    k.a = a;
+    k.b = bb;
+    s->key_const = (int *)grow(s->key_const, (size_t)slot, &s->key_cap, sizeof(int));
+    s->key_const[slot] = s->n;
+    return const_add(b, k);
+}
+
+// Integer constant; `v` is sign extended from the type's width.
+int bc_const_int(BcMod *b, int ty, long long v) {
+    int bits = bc_int_bits(b, ty);
+    if (bits > 0 && bits < 64) {
+        int sh = 64 - bits;
+        v = (long long)((unsigned long long)v << sh) >> sh;
+    }
+    return const_scalar(b, ty, C_INTEGER, (unsigned long long)v, 0);
+}
+
+// Float constant from its bit pattern: w0 is the whole value for float and
+// double, the LLVM record words for x86_fp80 and fp128.
+int bc_const_float_bits(BcMod *b, int ty, unsigned long long w0, unsigned long long w1) {
+    return const_scalar(b, ty, C_FLOAT, w0, w1);
+}
+
+int bc_const_null(BcMod *b, int ty) {
+    return const_scalar(b, ty, C_NULL, 0, 0);
+}
+
+int bc_undef(BcMod *b, int ty) {
+    return const_scalar(b, ty, C_UNDEF, 0, 0);
+}
+
+int bc_poison(BcMod *b, int ty) {
+    return const_scalar(b, ty, C_POISON, 0, 0);
+}
+
+// [n x i8] byte string (module scope).
+int bc_const_bytes(BcMod *b, const unsigned char *bytes, long long n) {
+    BcConst k;
+    c::memset(&k, 0, sizeof(BcConst));
+    k.ty = bc_array(b, n, b->t_i8);
+    k.kind = C_STRING;
+    k.bytes = (unsigned char *)z::malloc(n > 0 ? (size_t)n : 1);
+    if (!k.bytes) oom();
+    if (n > 0) c::memcpy(k.bytes, bytes, (size_t)n);
+    k.nbytes = n;
+    return const_add(b, k);
+}
+
+int bc_const_aggregate(BcMod *b, int ty, const int *elems, int n) {
+    BcConst k;
+    c::memset(&k, 0, sizeof(BcConst));
+    k.ty = ty;
+    k.kind = C_AGGREGATE;
+    k.ops = (int *)z::malloc((size_t)(n > 0 ? n : 1) * sizeof(int));
+    if (!k.ops) oom();
+    for (int i = 0; i < n; i++) k.ops[i] = elems[i];
+    k.nops = n;
+    return const_add(b, k);
+}
+
+// getelementptr (i8, ptr base, i64 off) constant.
+int bc_const_gep_i8(BcMod *b, int base, long long off) {
+    int offc = bc_const_int(b, b->t_i64, off);
+    BcConst k;
+    c::memset(&k, 0, sizeof(BcConst));
+    k.ty = b->t_ptr;
+    k.kind = C_GEP_OLD;
+    k.ops = (int *)z::malloc(2 * sizeof(int));
+    if (!k.ops) oom();
+    k.ops[0] = base;
+    k.ops[1] = offc;
+    k.nops = 2;
+    return const_add(b, k);
+}
+
+// Type of a value handle.
+int bc_vty(BcMod *b, int h) {
+    int kind = h >> 28;
+    int idx = h & 0x0FFFFFFF;
+    if (kind == VK_GV) return b->t_ptr;
+    if (kind == VK_MC) return b->mconsts.c[idx].ty;
+    if (kind == VK_FC) return b->f->consts.c[idx].ty;
+    if (kind == VK_ARG) return b->f->arg_ty[idx];
+    if (kind == VK_INST) return b->f->inst_ty[idx];
+    if (kind == VK_ALIAS) return b->f->alias_ty[idx];
+    return b->t_void;
+}
+
+// ---- Function bodies ----
+
+// New block; it takes its place in the output the first time it becomes current.
+int bc_block(BcMod *b) {
+    BcFunc *f = b->f;
+    size_t capb = f->capblocks;
+    f->blocks = (BcBuf *)grow(f->blocks, (size_t)f->nblocks, &capb, sizeof(BcBuf));
+    f->capblocks = capb;
+    f->placed = (int *)grow(f->placed, (size_t)f->nblocks, &f->capplaced, sizeof(int));
+    c::memset(&f->blocks[f->nblocks], 0, sizeof(BcBuf));
+    f->placed[f->nblocks] = 0;
+    return f->nblocks++;
+}
+
+// A placeholder value of type `ty` for something defined later (bc_alias_set).
+int bc_alias(BcMod *b, int ty) {
+    BcFunc *f = b->f;
+    f->alias = (int *)grow(f->alias, (size_t)f->nalias, &f->capalias, sizeof(int));
+    f->alias_ty = (int *)grow(f->alias_ty, (size_t)f->nalias, &f->capalias_ty, sizeof(int));
+    f->alias[f->nalias] = 0;
+    f->alias_ty[f->nalias] = ty;
+    return (VK_ALIAS << 28) | f->nalias++;
+}
+
+void bc_alias_set(BcMod *b, int alias, int target) {
+    b->f->alias[alias & 0x0FFFFFFF] = target;
+}
+
+int bc_is_alias(int h) {
+    return (h >> 28) == VK_ALIAS;
+}
+
+void bc_set_block(BcMod *b, int bb) {
+    BcFunc *f = b->f;
+    f->cur = bb;
+    if (f->placed[bb]) return;
+    f->layout = (int *)grow(f->layout, (size_t)f->nlayout, &f->caplayout, sizeof(int));
+    f->layout[f->nlayout++] = bb;
+    f->placed[bb] = f->nlayout;
+}
+
+// Starts the body of function `gv`; returns the entry block (0).
+int bc_func_begin(BcMod *b, int gv) {
+    BcGv *g = gv_of(b, gv);
+    BcFunc *f = (BcFunc *)z::malloc(sizeof(BcFunc));
+    if (!f) oom();
+    c::memset(f, 0, sizeof(BcFunc));
+    f->gv = gv;
+    f->nargs = fn_nparams(b, g->ty);
+    f->arg_ty = (int *)z::malloc((size_t)(f->nargs + 1) * sizeof(int));
+    if (!f->arg_ty) oom();
+    for (int i = 0; i < f->nargs; i++) f->arg_ty[i] = fn_param(b, g->ty, i);
+    g->body = f;
+    g->defined = 1;
+    b->f = f;
+    int entry = bc_block(b);
+    bc_set_block(b, entry);
+    return entry;
+}
+
+void bc_func_end(BcMod *b) {
+    b->f = null;
+}
+
+int bc_arg(BcMod *b, int i) {
+    return (VK_ARG << 28) | i;
+}
+
+int bc_cur_block(BcMod *b) {
+    return b->f->cur;
+}
+
+static unsigned long long tag(int t, unsigned long long payload) {
+    return ((unsigned long long)t << 60) | payload;
+}
+
+// Starts a record in the current block; returns the result handle (0 when void).
+static int rec(BcMod *b, int code, int nops, int result_ty) {
+    BcFunc *f = b->f;
+    int has = result_ty != b->t_void;
+    int idx = 0;
+    if (has) {
+        f->inst_ty = (int *)grow(f->inst_ty, (size_t)f->ninst, &f->capinst, sizeof(int));
+        idx = f->ninst++;
+        f->inst_ty[idx] = result_ty;
+    }
+    unsigned long long hdr = (unsigned long long)code | ((unsigned long long)nops << 16) |
+                             ((unsigned long long)has << 32) | ((unsigned long long)idx << 33);
+    buf_push(&f->blocks[f->cur], tag(T_HDR, hdr));
+    return has ? ((VK_INST << 28) | idx) : 0;
+}
+
+static void op_lit(BcMod *b, unsigned long long v) {
+    buf_push(&b->f->blocks[b->f->cur], tag(T_LIT, v));
+}
+
+static void op_val(BcMod *b, int h) {
+    buf_push(&b->f->blocks[b->f->cur], tag(T_VAL, (unsigned long long)h));
+}
+
+static void op_valty(BcMod *b, int h) {
+    buf_push(&b->f->blocks[b->f->cur], tag(T_VALTY, (unsigned long long)h));
+}
+
+static void op_abs(BcMod *b, int h) {
+    buf_push(&b->f->blocks[b->f->cur], tag(T_ABS, (unsigned long long)h));
+}
+
+static void op_bb(BcMod *b, int bb) {
+    buf_push(&b->f->blocks[b->f->cur], tag(T_BB, (unsigned long long)bb));
+}
+
+static void op_sval(BcMod *b, int h) {
+    buf_push(&b->f->blocks[b->f->cur], tag(T_SVAL, (unsigned long long)h));
+}
+
+static unsigned long long enc_align(long long a) {
+    if (a <= 0) return 0;
+    unsigned long long n = 1;
+    while ((1LL << (n - 1)) < a) n++;
+    return n;
+}
+
+int bc_binop(BcMod *b, int opc, int x, int y) {
+    int r = rec(b, F_BINOP, 3, bc_vty(b, x));
+    op_valty(b, x);
+    op_val(b, y);
+    op_lit(b, (unsigned long long)opc);
+    return r;
+}
+
+int bc_fneg(BcMod *b, int x) {
+    int r = rec(b, F_UNOP, 2, bc_vty(b, x));
+    op_valty(b, x);
+    op_lit(b, 0);
+    return r;
+}
+
+// pred: LLVM CmpInst predicate (fcmp 1..14, icmp 32..41)
+int bc_cmp(BcMod *b, int pred, int x, int y) {
+    int r = rec(b, F_CMP2, 3, b->t_i1);
+    op_valty(b, x);
+    op_val(b, y);
+    op_lit(b, (unsigned long long)pred);
+    return r;
+}
+
+int bc_cast(BcMod *b, int opc, int x, int ty) {
+    int r = rec(b, F_CAST, 3, ty);
+    op_valty(b, x);
+    op_lit(b, (unsigned long long)ty);
+    op_lit(b, (unsigned long long)opc);
+    return r;
+}
+
+int bc_load(BcMod *b, int ty, int p, long long align, int vol) {
+    int r = rec(b, F_LOAD, 4, ty);
+    op_valty(b, p);
+    op_lit(b, (unsigned long long)ty);
+    op_lit(b, enc_align(align));
+    op_lit(b, (unsigned long long)(vol ? 1 : 0));
+    return r;
+}
+
+int bc_load_atomic(BcMod *b, int ty, int p, long long align, int ord) {
+    int r = rec(b, F_LOADATOMIC, 6, ty);
+    op_valty(b, p);
+    op_lit(b, (unsigned long long)ty);
+    op_lit(b, enc_align(align));
+    op_lit(b, 0);
+    op_lit(b, (unsigned long long)ord);
+    op_lit(b, 1);
+    return r;
+}
+
+void bc_store(BcMod *b, int v, int p, long long align, int vol) {
+    rec(b, F_STORE, 4, b->t_void);
+    op_valty(b, p);
+    op_valty(b, v);
+    op_lit(b, enc_align(align));
+    op_lit(b, (unsigned long long)(vol ? 1 : 0));
+}
+
+void bc_store_atomic(BcMod *b, int v, int p, long long align, int ord) {
+    rec(b, F_STOREATOMIC, 6, b->t_void);
+    op_valty(b, p);
+    op_valty(b, v);
+    op_lit(b, enc_align(align));
+    op_lit(b, 0);
+    op_lit(b, (unsigned long long)ord);
+    op_lit(b, 1);
+}
+
+// getelementptr srcty, ptr p, i64 idx
+int bc_gep(BcMod *b, int srcty, int p, int idx) {
+    int r = rec(b, F_GEP, 4, b->t_ptr);
+    op_lit(b, 0);
+    op_lit(b, (unsigned long long)srcty);
+    op_valty(b, p);
+    op_valty(b, idx);
+    return r;
+}
+
+// A call using calling convention `cc`, which must match the callee's.
+int bc_call_cc(BcMod *b, int fnty, int callee, const int *args, int n, int attrs, int cc) {
+    int np = fn_nparams(b, fnty);
+    int r = rec(b, F_CALL, 4 + n, fn_ret(b, fnty));
+    op_lit(b, (unsigned long long)attrs);
+    op_lit(b, (1ULL << 15) | ((unsigned long long)cc << 1));
+    op_lit(b, (unsigned long long)fnty);
+    op_valty(b, callee);
+    for (int i = 0; i < n; i++) {
+        if (i < np) op_val(b, args[i]);
+        else op_valty(b, args[i]);
+    }
+    return r;
+}
+
+int bc_call(BcMod *b, int fnty, int callee, const int *args, int n, int attrs) {
+    return bc_call_cc(b, fnty, callee, args, n, attrs, BCC_C);
+}
+
+int bc_vaarg(BcMod *b, int list, int ty) {
+    int r = rec(b, F_VAARG, 3, ty);
+    op_lit(b, (unsigned long long)b->t_ptr);
+    op_val(b, list);
+    op_lit(b, (unsigned long long)ty);
+    return r;
+}
+
+int bc_alloca(BcMod *b, int ty, int size, long long align) {
+    int r = rec(b, F_ALLOCA, 4, b->t_ptr);
+    unsigned long long a = enc_align(align);
+    op_lit(b, (unsigned long long)ty);
+    op_lit(b, (unsigned long long)bc_vty(b, size));
+    op_abs(b, size);
+    op_lit(b, (a & 31) | (1ULL << 6) | ((a >> 5) << 8));
+    return r;
+}
+
+void bc_br(BcMod *b, int bb) {
+    rec(b, F_BR, 1, b->t_void);
+    op_bb(b, bb);
+}
+
+void bc_condbr(BcMod *b, int cond, int t, int f) {
+    rec(b, F_BR, 3, b->t_void);
+    op_bb(b, t);
+    op_bb(b, f);
+    op_val(b, cond);
+}
+
+void bc_switch(BcMod *b, int cond, int dflt, const int *vals, const int *bbs, int n) {
+    rec(b, F_SWITCH, 3 + 2 * n, b->t_void);
+    op_lit(b, (unsigned long long)bc_vty(b, cond));
+    op_val(b, cond);
+    op_bb(b, dflt);
+    for (int i = 0; i < n; i++) {
+        op_abs(b, vals[i]);
+        op_bb(b, bbs[i]);
+    }
+}
+
+void bc_ret(BcMod *b, int v) {
+    if (!v) {
+        rec(b, F_RET, 0, b->t_void);
+        return;
+    }
+    rec(b, F_RET, 1, b->t_void);
+    op_valty(b, v);
+}
+
+void bc_unreachable(BcMod *b) {
+    rec(b, F_UNREACHABLE, 0, b->t_void);
+}
+
+int bc_phi(BcMod *b, int ty, const int *vals, const int *bbs, int n) {
+    int r = rec(b, F_PHI, 1 + 2 * n, ty);
+    op_lit(b, (unsigned long long)ty);
+    for (int i = 0; i < n; i++) {
+        op_sval(b, vals[i]);
+        op_bb(b, bbs[i]);
+    }
+    return r;
+}
+
+int bc_extractvalue(BcMod *b, int agg, int idx) {
+    int r = rec(b, F_EXTRACTVAL, 2, type_elem(b, bc_vty(b, agg), idx));
+    op_valty(b, agg);
+    op_lit(b, (unsigned long long)idx);
+    return r;
+}
+
+int bc_insertvalue(BcMod *b, int agg, int v, int idx) {
+    int r = rec(b, F_INSERTVAL, 3, bc_vty(b, agg));
+    op_valty(b, agg);
+    op_valty(b, v);
+    op_lit(b, (unsigned long long)idx);
+    return r;
+}
+
+// Yields { T, i1 } like LLVM's cmpxchg.
+int bc_cmpxchg(BcMod *b, int p, int cmp, int nv, int succ, int fail, int weak, long long align) {
+    int pair[2];
+    pair[0] = bc_vty(b, cmp);
+    pair[1] = b->t_i1;
+    int r = rec(b, F_CMPXCHG, 9, bc_struct(b, pair, 2, 0));
+    op_valty(b, p);
+    op_valty(b, cmp);
+    op_val(b, nv);
+    op_lit(b, 0);
+    op_lit(b, (unsigned long long)succ);
+    op_lit(b, 1);
+    op_lit(b, (unsigned long long)fail);
+    op_lit(b, (unsigned long long)(weak ? 1 : 0));
+    op_lit(b, enc_align(align));
+    return r;
+}
+
+// op: 0 xchg, 1 add, 2 sub, 3 and, 4 nand, 5 or, 6 xor
+int bc_atomicrmw(BcMod *b, int op, int p, int v, int ord, long long align) {
+    int r = rec(b, F_ATOMICRMW, 7, bc_vty(b, v));
+    op_valty(b, p);
+    op_valty(b, v);
+    op_lit(b, (unsigned long long)op);
+    op_lit(b, 0);
+    op_lit(b, (unsigned long long)ord);
+    op_lit(b, 1);
+    op_lit(b, enc_align(align));
+    return r;
+}
+
+void bc_fence(BcMod *b, int ord) {
+    rec(b, F_FENCE, 2, b->t_void);
+    op_lit(b, (unsigned long long)ord);
+    op_lit(b, 1);
+}
+
+// ---- Bitstream ----
+
+struct BitW {
+    unsigned int *w;
+    size_t n;
+    size_t cap;
+    unsigned long long cur;
+    int bits;
+    int width;
+    size_t stack_at[16];
+    int stack_width[16];
+    int depth;
+};
+
+static void w_word(BitW *s, unsigned int x) {
+    if (s->n == s->cap) s->w = (unsigned int *)grow(s->w, s->n, &s->cap, sizeof(unsigned int));
+    s->w[s->n++] = x;
+}
+
+static void w_emit(BitW *s, unsigned long long v, int n) {
+    s->cur |= v << s->bits;
+    s->bits += n;
+    if (s->bits >= 32) {
+        w_word(s, (unsigned int)s->cur);
+        s->cur >>= 32;
+        s->bits -= 32;
+    }
+}
+
+static void w_vbr(BitW *s, unsigned long long v, int n) {
+    unsigned long long hi = 1ULL << (n - 1);
+    while (v >= hi) {
+        w_emit(s, (v & (hi - 1)) | hi, n);
+        v >>= n - 1;
+    }
+    w_emit(s, v, n);
+}
+
+static void w_align(BitW *s) {
+    if (s->bits > 0) {
+        w_word(s, (unsigned int)s->cur);
+        s->cur = 0;
+        s->bits = 0;
+    }
+}
+
+static void w_enter(BitW *s, int id, int width) {
+    w_emit(s, 1, s->width);
+    w_vbr(s, (unsigned long long)id, 8);
+    w_vbr(s, (unsigned long long)width, 4);
+    w_align(s);
+    s->stack_at[s->depth] = s->n;
+    s->stack_width[s->depth] = s->width;
+    s->depth++;
+    w_word(s, 0);
+    s->width = width;
+}
+
+static void w_exit(BitW *s) {
+    w_emit(s, 0, s->width);
+    w_align(s);
+    s->depth--;
+    size_t at = s->stack_at[s->depth];
+    s->w[at] = (unsigned int)(s->n - at - 1);
+    s->width = s->stack_width[s->depth];
+}
+
+static void w_record(BitW *s, int code, const unsigned long long *ops, size_t n) {
+    w_emit(s, 3, s->width);
+    w_vbr(s, (unsigned long long)code, 6);
+    w_vbr(s, (unsigned long long)n, 6);
+    for (size_t i = 0; i < n; i++) w_vbr(s, ops[i], 6);
+}
+
+static void w_record_str(BitW *s, int code, const char *str, size_t n) {
+    w_emit(s, 3, s->width);
+    w_vbr(s, (unsigned long long)code, 6);
+    w_vbr(s, (unsigned long long)n, 6);
+    for (size_t i = 0; i < n; i++) w_vbr(s, (unsigned long long)(unsigned char)str[i], 6);
+}
+
+static void w_record1(BitW *s, int code, unsigned long long op) {
+    w_record(s, code, &op, 1);
+}
+
+static unsigned long long signed_vbr(long long v) {
+    if (v >= 0) return (unsigned long long)v << 1;
+    return ((0ULL - (unsigned long long)v) << 1) | 1;
+}
+
+// ---- Writer ----
+
+struct WCtx {
+    BcMod *b;
+    BitW s;
+    int *gv_id;
+    int nmc_base;          // id of module constant 0
+    int fbase;             // id of the current function's first argument
+    BcBuf tmp;
+};
+
+static int value_id(WCtx *x, int h) {
+    int kind = h >> 28;
+    int idx = h & 0x0FFFFFFF;
+    BcMod *b = x->b;
+    if (kind == VK_GV) return x->gv_id[idx];
+    if (kind == VK_MC) return x->nmc_base + idx;
+    if (kind == VK_ARG) return x->fbase + idx;
+    if (kind == VK_FC) return x->fbase + b->f->nargs + idx;
+    if (kind == VK_ALIAS) return value_id(x, b->f->alias[idx]);
+    return b->f->inst_id[idx];
+}
+
+static void write_types(WCtx *x) {
+    BcMod *b = x->b;
+    BitW *s = &x->s;
+    w_enter(s, 17, 4);
+    w_record1(s, 1, (unsigned long long)b->types.n);
+    for (int i = 0; i < b->types.n; i++) {
+        int n;
+        const unsigned long long *t = intern_item(&b->types, i, &n);
+        w_record(s, (int)t[0], t + 1, (size_t)(n - 1));
+    }
+    w_exit(s);
+}
+
+static void write_attrs(WCtx *x) {
+    BcMod *b = x->b;
+    BitW *s = &x->s;
+    if (b->groups.n == 0) return;
+    w_enter(s, 10, 3);
+    for (int i = 0; i < b->groups.n; i++) {
+        int n;
+        const unsigned long long *g = intern_item(&b->groups, i, &n);
+        x->tmp.n = 0;
+        buf_push(&x->tmp, (unsigned long long)(i + 1));
+        for (int k = 0; k < n; k++) buf_push(&x->tmp, g[k]);
+        w_record(s, 3, x->tmp.v, x->tmp.n);
+    }
+    w_exit(s);
+    w_enter(s, 9, 3);
+    for (int i = 0; i < b->lists.n; i++) {
+        int n;
+        const unsigned long long *l = intern_item(&b->lists, i, &n);
+        w_record(s, 2, l, (size_t)n);
+    }
+    w_exit(s);
+}
+
+static void write_consts(WCtx *x, BcScope *sc) {
+    if (sc->n == 0) return;
+    BcMod *b = x->b;
+    BitW *s = &x->s;
+    w_enter(s, 11, 4);
+    // abbrev 4: STRING [array of fixed(8)]
+    w_emit(s, 2, s->width);
+    w_vbr(s, 3, 5);
+    w_emit(s, 1, 1);
+    w_vbr(s, C_STRING, 8);
+    w_emit(s, 0, 1);
+    w_emit(s, 3, 3);
+    w_emit(s, 0, 1);
+    w_emit(s, 1, 3);
+    w_vbr(s, 8, 5);
+    int cur_ty = -1;
+    for (int i = 0; i < sc->n; i++) {
+        BcConst *k = &sc->c[i];
+        if (k->ty != cur_ty) {
+            w_record1(s, C_SETTYPE, (unsigned long long)k->ty);
+            cur_ty = k->ty;
+        }
+        switch (k->kind) {
+        case C_NULL:
+        case C_UNDEF:
+        case C_POISON:
+            w_record(s, k->kind, null, 0);
+            break;
+        case C_INTEGER:
+            w_record1(s, C_INTEGER, signed_vbr((long long)k->a));
+            break;
+        case C_FLOAT: {
+            int code = bc_type_code(b, k->ty);
+            unsigned long long ops[2] = {k->a, k->b};
+            w_record(s, C_FLOAT, ops, code == BT_FP80 || code == BT_FP128 ? 2 : 1);
+            break;
+        }
+        case C_STRING: {
+            int all_zero = 1;
+            for (long long j = 0; j < k->nbytes; j++) {
+                if (k->bytes[j]) { all_zero = 0; break; }
+            }
+            if (all_zero) {
+                w_record(s, C_NULL, null, 0);
+                break;
+            }
+            w_emit(s, 4, s->width);
+            w_vbr(s, (unsigned long long)k->nbytes, 6);
+            for (long long j = 0; j < k->nbytes; j++) w_emit(s, k->bytes[j], 8);
+            break;
+        }
+        case C_AGGREGATE:
+            x->tmp.n = 0;
+            for (int j = 0; j < k->nops; j++) buf_push(&x->tmp, (unsigned long long)value_id(x, k->ops[j]));
+            w_record(s, C_AGGREGATE, x->tmp.v, x->tmp.n);
+            break;
+        case C_GEP_OLD: {
+            unsigned long long ops[5];
+            ops[0] = (unsigned long long)b->t_i8;
+            ops[1] = (unsigned long long)b->t_ptr;
+            ops[2] = (unsigned long long)value_id(x, k->ops[0]);
+            ops[3] = (unsigned long long)b->t_i64;
+            ops[4] = (unsigned long long)value_id(x, k->ops[1]);
+            w_record(s, C_GEP_OLD, ops, 5);
+            break;
+        }
+        }
+    }
+    w_exit(s);
+}
+
+static void write_function(WCtx *x, BcGv *g) {
+    BcMod *b = x->b;
+    BcFunc *f = g->body;
+    BitW *s = &x->s;
+    b->f = f;
+    x->fbase = x->nmc_base + b->mconsts.n;
+    f->inst_id = (int *)z::malloc((size_t)(f->ninst + 1) * sizeof(int));
+    if (!f->inst_id) oom();
+    int first = x->fbase + f->nargs + f->consts.n;
+    int next = first;
+    for (int li = 0; li < f->nlayout; li++) {
+        BcBuf *blk = &f->blocks[f->layout[li]];
+        for (size_t i = 0; i < blk->n; i++) {
+            unsigned long long v = blk->v[i];
+            if ((v >> 60) != T_HDR) continue;
+            if ((v >> 32) & 1) f->inst_id[(v >> 33) & 0x7FFFFFF] = next++;
+        }
+    }
+    w_enter(s, 12, 4);
+    w_record1(s, F_DECLAREBLOCKS, (unsigned long long)f->nlayout);
+    write_consts(x, &f->consts);
+    next = first;
+    for (int li = 0; li < f->nlayout; li++) {
+        BcBuf *blk = &f->blocks[f->layout[li]];
+        size_t i = 0;
+        while (i < blk->n) {
+            unsigned long long hdr = blk->v[i++] & 0x0FFFFFFFFFFFFFFFULL;
+            int code = (int)(hdr & 0xFFFF);
+            int nops = (int)((hdr >> 16) & 0xFFFF);
+            int has = (int)((hdr >> 32) & 1);
+            int inst_id = next;
+            x->tmp.n = 0;
+            for (int k = 0; k < nops; k++) {
+                unsigned long long op = blk->v[i++];
+                int t = (int)(op >> 60);
+                unsigned long long p = op & 0x0FFFFFFFFFFFFFFFULL;
+                if (t == T_LIT) {
+                    buf_push(&x->tmp, p);
+                } else if (t == T_BB) {
+                    buf_push(&x->tmp, (unsigned long long)(f->placed[p] - 1));
+                } else if (t == T_ABS) {
+                    buf_push(&x->tmp, (unsigned long long)value_id(x, (int)p));
+                } else if (t == T_SVAL) {
+                    buf_push(&x->tmp, signed_vbr((long long)inst_id - (long long)value_id(x, (int)p)));
+                } else {
+                    int id = value_id(x, (int)p);
+                    buf_push(&x->tmp, (unsigned long long)(unsigned int)(inst_id - id));
+                    if (t == T_VALTY && id >= inst_id) buf_push(&x->tmp, (unsigned long long)bc_vty(b, (int)p));
+                }
+            }
+            w_record(s, code, x->tmp.v, x->tmp.n);
+            if (has) next++;
+        }
+    }
+    w_exit(s);
+    b->f = null;
+}
+
+static void write_module(WCtx *x) {
+    BcMod *b = x->b;
+    BitW *s = &x->s;
+    w_enter(s, 8, 3);
+    w_record1(s, 1, 2);
+    write_types(x);
+    write_attrs(x);
+    for (size_t i = 0; i < b->comdats.n; i++) {
+        unsigned long long ops[3];
+        ops[0] = b->comdats.v[i] >> 32;
+        ops[1] = b->comdats.v[i] & 0xFFFFFFFFULL;
+        ops[2] = b->comdat_kind.v[i];
+        w_record(s, 12, ops, 3);
+    }
+    w_record_str(s, 2, b->triple, c::strlen(b->triple));
+    w_record_str(s, 16, b->source_name, c::strlen(b->source_name));
+    for (size_t i = 0; i < b->section_names.n; i++) {
+        unsigned long long e = b->section_names.v[i];
+        w_record_str(s, 5, b->sections + (e >> 32), (size_t)(e & 0xFFFFFFFFULL));
+    }
+    x->gv_id = (int *)z::malloc((size_t)(b->ngvs + 1) * sizeof(int));
+    if (!x->gv_id) oom();
+    int id = 0;
+    for (int i = 0; i < b->ngvs; i++) {
+        if (!b->gvs[i].is_func) x->gv_id[i] = id++;
+    }
+    for (int i = 0; i < b->ngvs; i++) {
+        if (b->gvs[i].is_func) x->gv_id[i] = id++;
+    }
+    x->nmc_base = id;
+    for (int i = 0; i < b->ngvs; i++) {
+        BcGv *g = &b->gvs[i];
+        if (g->is_func) continue;
+        unsigned long long ops[16];
+        ops[0] = g->name_off;
+        ops[1] = g->name_len;
+        ops[2] = (unsigned long long)g->ty;
+        ops[3] = 2 | (unsigned long long)(g->is_const ? 1 : 0);
+        ops[4] = g->init ? (unsigned long long)value_id(x, g->init) + 1 : 0;
+        ops[5] = (unsigned long long)g->linkage;
+        ops[6] = enc_align(g->align);
+        ops[7] = (unsigned long long)g->section;
+        ops[8] = 0;
+        ops[9] = g->tls ? 1 : 0;
+        ops[10] = g->unnamed ? 1 : 0;
+        ops[11] = 0;
+        ops[12] = 0;
+        ops[13] = (unsigned long long)g->comdat;
+        w_record(s, 7, ops, 14);
+    }
+    for (int i = 0; i < b->ngvs; i++) {
+        BcGv *g = &b->gvs[i];
+        if (!g->is_func) continue;
+        unsigned long long ops[16];
+        ops[0] = g->name_off;
+        ops[1] = g->name_len;
+        ops[2] = (unsigned long long)g->ty;
+        ops[3] = (unsigned long long)g->cc;
+        ops[4] = g->defined ? 0 : 1;
+        ops[5] = (unsigned long long)g->linkage;
+        ops[6] = (unsigned long long)g->attrs;
+        ops[7] = 0;
+        ops[8] = (unsigned long long)g->section;
+        ops[9] = 0;
+        ops[10] = 0;
+        ops[11] = 0;
+        ops[12] = 0;
+        ops[13] = 0;
+        ops[14] = (unsigned long long)g->comdat;
+        w_record(s, 8, ops, 15);
+    }
+    write_consts(x, &b->mconsts);
+    for (int i = 0; i < b->ngvs; i++) {
+        BcGv *g = &b->gvs[i];
+        if (g->is_func && g->defined) write_function(x, g);
+    }
+    w_exit(s);
+}
+
+static void write_strtab(WCtx *x) {
+    BcMod *b = x->b;
+    BitW *s = &x->s;
+    w_enter(s, 23, 3);
+    // abbrev 4: [literal 1, blob]
+    w_emit(s, 2, s->width);
+    w_vbr(s, 2, 5);
+    w_emit(s, 1, 1);
+    w_vbr(s, 1, 8);
+    w_emit(s, 0, 1);
+    w_emit(s, 5, 3);
+    w_emit(s, 4, s->width);
+    w_vbr(s, (unsigned long long)b->nstrtab, 6);
+    w_align(s);
+    for (size_t i = 0; i < b->nstrtab; i++) w_emit(s, (unsigned char)b->strtab[i], 8);
+    w_align(s);
+    w_exit(s);
+}
+
+// Serializes the module; returns a heap buffer of *size bytes.
+unsigned char *bc_write(BcMod *b, size_t *size) {
+    WCtx x;
+    c::memset(&x, 0, sizeof(WCtx));
+    x.b = b;
+    BitW *s = &x.s;
+    s->width = 2;
+    w_emit(s, 'B', 8);
+    w_emit(s, 'C', 8);
+    w_emit(s, 0x0, 4);
+    w_emit(s, 0xC, 4);
+    w_emit(s, 0xE, 4);
+    w_emit(s, 0xD, 4);
+    w_enter(s, 13, 5);
+    w_record_str(s, 1, "zc", 2);
+    w_record1(s, 2, 0);
+    w_exit(s);
+    write_module(&x);
+    write_strtab(&x);
+    w_align(s);
+    if (x.gv_id) z::free(x.gv_id);
+    buf_free(&x.tmp);
+    *size = s->n * 4;
+    unsigned char *out = (unsigned char *)z::malloc(*size + 1);
+    if (!out) oom();
+    for (size_t i = 0; i < s->n; i++) {
+        unsigned int w = s->w[i];
+        out[i * 4] = (unsigned char)w;
+        out[i * 4 + 1] = (unsigned char)(w >> 8);
+        out[i * 4 + 2] = (unsigned char)(w >> 16);
+        out[i * 4 + 3] = (unsigned char)(w >> 24);
+    }
+    if (s->w) z::free(s->w);
+    return out;
+}

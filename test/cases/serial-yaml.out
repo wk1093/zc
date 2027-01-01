@@ -1,0 +1,31 @@
+Hello World | High | 2 apple pear: green 16 | echo one
+
+  indented
+echo two
+ | a b c | 3.14 | 3 |  | it's # not a comment
+---
+title: Hello World
+level: High
+items:
+  - name: apple
+    qty: 3
+  - name: "pear: green"
+    qty: 16
+script: "echo one\n\n  indented\necho two\n"
+folded: a b c
+pi: 3.14
+ints:
+  - 1
+  - 2
+  - 3
+empty: ""
+tricky: "it's # not a comment"
+---
+1 
+1
+[["a","b"],{"k":"v","j":[1,true]},null,"é","12:30",-5,1000.0,null,[{"a":1}]]
+0 yaml: unexpected indentation on line 2
+0 yaml: anchors and aliases are not supported on line 1
+0 yaml: duplicate key on line 2
+0 yaml: expected `,` or `]` on line 1
+"just a string"

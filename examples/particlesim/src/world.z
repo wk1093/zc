@@ -1,0 +1,147 @@
+import z;
+import z::rand;
+
+enum ParticleType {
+    Empty = 0, Sand, Water
+};
+
+struct World {
+    int width, height;
+    ParticleType *grid;
+    rand::Rng rng;
+};
+
+static result<World> World::new(int width, int height) {
+    if (width <= 0 || height <= 0) return err("World dimensions must be positive");
+    size_t max_cells = (size_t)-1 / sizeof(ParticleType);
+    if ((size_t)width > max_cells / (size_t)height) return err("World is too large");
+
+    ParticleType *grid = (ParticleType *)z::calloc((size_t)width * (size_t)height, sizeof(ParticleType));
+    if (!grid) return err("Could not allocate the world grid");
+    return ok((World){width, height, grid, rand::Rng::from_entropy()});
+}
+
+void World::free() {
+    z::free(self->grid);
+    *self = (World){0};
+}
+
+static result<size_t> cell_index(World *world, int x, int y) {
+    if (x < 0 || x >= world->width || y < 0 || y >= world->height) return err("Out of bounds");
+    return ok((size_t)y * (size_t)world->width + (size_t)x);
+}
+
+result<ParticleType> World::get(int x, int y) {
+    size_t index = cell_index(self, x, y).unwrap();
+    return ok(self->grid[index]);
+}
+
+result<void> World::set(int x, int y, ParticleType value) {
+    size_t index = cell_index(self, x, y).unwrap();
+    self->grid[index] = value;
+    return ok();
+}
+
+static result<void> update_particle(World *world, int x, int y) {
+    size_t source = cell_index(world, x, y).unwrap();
+    ParticleType particle = world->grid[source];
+    if (particle != ParticleType::Sand && particle != ParticleType::Water) return ok();
+
+    int side_y = particle == ParticleType::Sand ? y + 1 : y;
+    result<size_t> candidates[3] = {
+        cell_index(world, x, y + 1),
+        cell_index(world, x - 1, side_y),
+        cell_index(world, x + 1, side_y)
+    };
+
+    size_t moves[3];
+    int count = 0;
+    for (int i = 0; i < 3; i++) {
+        auto candidate = candidates[i];
+        if (!candidate.error && world->grid[candidate.val] == ParticleType::Empty) {
+            moves[count++] = candidate.val;
+        }
+    }
+
+    if (count > 0) {
+        world->grid[moves[(size_t)world->rng.below((unsigned long long)count)]] = particle;
+        world->grid[source] = ParticleType::Empty;
+    }
+    return ok();
+}
+
+result<void> World::process(float dt) {
+    // Alternate scan directions to avoid favoring one side each frame.
+    static bool flip = false;
+    for (int y = self->height - 1; y >= 0; y--) {
+        for (int i = 0; i < self->width; i++) {
+            int x = flip ? i : self->width - 1 - i;
+            update_particle(self, x, y).unwrap();
+        }
+    }
+    flip = !flip;
+    return ok();
+}
+
+test "edge sand takes its remaining diagonal" {
+    auto created = World::new(2, 2);
+    expect(!created.error);
+    if (created.error) return;
+    World world = created.val;
+    defer world.free();
+
+    expect(!world.set(0, 0, ParticleType::Sand).error);
+    expect(!world.set(0, 1, ParticleType::Sand).error);
+    expect(!world.process(0.0f).error);
+
+    auto source = world.get(0, 0);
+    auto destination = world.get(1, 1);
+    expect(!source.error && source.val == ParticleType::Empty);
+    expect(!destination.error && destination.val == ParticleType::Sand);
+}
+
+test "bottom-edge water can move sideways" {
+    auto created = World::new(2, 1);
+    expect(!created.error);
+    if (created.error) return;
+    World world = created.val;
+    defer world.free();
+
+    expect(!world.set(0, 0, ParticleType::Water).error);
+    expect(!update_particle(&world, 0, 0).error);
+
+    auto source = world.get(0, 0);
+    auto destination = world.get(1, 0);
+    expect(!source.error && source.val == ParticleType::Empty);
+    expect(!destination.error && destination.val == ParticleType::Water);
+}
+
+test "sand stays put when all moves are blocked" {
+    auto created = World::new(1, 2);
+    expect(!created.error);
+    if (created.error) return;
+    World world = created.val;
+    defer world.free();
+
+    expect(!world.set(0, 0, ParticleType::Sand).error);
+    expect(!world.set(0, 1, ParticleType::Sand).error);
+    expect(!world.process(0.0f).error);
+
+    auto source = world.get(0, 0);
+    auto below = world.get(0, 1);
+    expect(!source.error && source.val == ParticleType::Sand);
+    expect(!below.error && below.val == ParticleType::Sand);
+}
+
+test "out-of-bounds access reports an error without changing the grid" {
+    auto created = World::new(1, 1);
+    expect(!created.error);
+    if (created.error) return;
+    World world = created.val;
+    defer world.free();
+
+    expect(world.get(-1, 0).error);
+    expect(world.set(1, 0, ParticleType::Sand).error);
+    auto cell = world.get(0, 0);
+    expect(!cell.error && cell.val == ParticleType::Empty);
+}

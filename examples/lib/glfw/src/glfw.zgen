@@ -1,0 +1,16 @@
+[bindgen]
+module = glfw
+headers = GLFW/glfw3.h
+defines = GLFW_INCLUDE_NONE
+prepend_comment = true
+import_docs = true
+import_macros = true
+
+# Regex allow/deny, matched against the raw C symbol name
+allow = ^glfw, ^GLFW
+
+# glfwWindowHint -> glfw::windowHint, GLFWwindow -> glfw::Window,
+# GLFW_OPENGL_CORE_PROFILE -> glfw::OPENGL_CORE_PROFILE
+strip_fn_prefix = glfw
+strip_type_prefix = GLFW
+strip_macro_prefix = GLFW_

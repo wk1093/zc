@@ -1,0 +1,12 @@
+spawn 42
+mutex 40000
+atomic 15000
+channel n=10 sum=385 send-after-close=false
+unbounded len 100
+first 0
+parallel_for 332833500
+waitgroup 5
+once runs=1 done=true
+timed out yes
+signaled true
+rwlock 2000

@@ -1,0 +1,200 @@
+// Complex numbers: `complex` (double parts) and `complexf` (float parts).
+//
+// Build values with `cx(re, im)` / `cxf(re, im)` or `polar(r, theta)` / `polarf(r, theta)`, and read the parts as
+// `z.re` and `z.im`. The operators `+ - * /`, unary `-`, `==` and `!=` work between complex
+// values and with a real scalar on either side (`2.0 * z`, `z / 3.0`), as does compound
+// assignment (`z *= w`). The functions follow C's <complex.h>: `abs`, `arg`, `norm`, `conj`,
+// `proj`, `exp`, `log`, `sqrt`, `pow`, the trigonometric and hyperbolic functions, and
+// their inverses. This module enables `operators = true`; code that imports it uses its
+// operators without enabling anything.
+ns z::complex;
+
+cdep "math.h";
+
+struct complex { double re; double im; };
+struct complexf { float re; float im; };
+
+// ---- complex ----
+
+complex cx(double re, double im) { return (complex){re, im}; }
+complex polar(double r, double theta) { return (complex){r * c::cos(theta), r * c::sin(theta)}; }
+
+complex operator+(complex a, complex b) { return (complex){a.re + b.re, a.im + b.im}; }
+complex operator-(complex a, complex b) { return (complex){a.re - b.re, a.im - b.im}; }
+complex operator*(complex a, complex b) { return (complex){a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re}; }
+complex operator/(complex a, complex b) {
+    // Smith's algorithm: scales by the larger part of `b` to avoid overflow.
+    if (c::fabs(b.re) >= c::fabs(b.im)) {
+        if (b.re == 0.0 && b.im == 0.0) return (complex){a.re / b.re, a.im / b.re};
+        double r = b.im / b.re;
+        double d = b.re + b.im * r;
+        return (complex){(a.re + a.im * r) / d, (a.im - a.re * r) / d};
+    }
+    double r = b.re / b.im;
+    double d = b.re * r + b.im;
+    return (complex){(a.re * r + a.im) / d, (a.im * r - a.re) / d};
+}
+complex operator-(complex a) { return (complex){-a.re, -a.im}; }
+int operator==(complex a, complex b) { return a.re == b.re && a.im == b.im; }
+int operator!=(complex a, complex b) { return a.re != b.re || a.im != b.im; }
+
+complex operator+(complex a, double s) { return (complex){a.re + s, a.im}; }
+complex operator+(double s, complex a) { return (complex){s + a.re, a.im}; }
+complex operator-(complex a, double s) { return (complex){a.re - s, a.im}; }
+complex operator-(double s, complex a) { return (complex){s - a.re, -a.im}; }
+complex operator*(complex a, double s) { return (complex){a.re * s, a.im * s}; }
+complex operator*(double s, complex a) { return (complex){s * a.re, s * a.im}; }
+complex operator/(complex a, double s) { return (complex){a.re / s, a.im / s}; }
+complex operator/(double s, complex a) { return (complex){s, 0.0} / a; }
+
+double abs(complex a) { return c::hypot(a.re, a.im); }
+double arg(complex a) { return c::atan2(a.im, a.re); }
+double norm(complex a) { return a.re * a.re + a.im * a.im; }
+complex conj(complex a) { return (complex){a.re, -a.im}; }
+complex proj(complex a) {
+    if (c::isinf(a.re) || c::isinf(a.im)) return (complex){INFINITY, c::copysign(0.0, a.im)};
+    return a;
+}
+int is_nan(complex a) { return c::isnan(a.re) || c::isnan(a.im); }
+
+complex exp(complex a) {
+    double e = c::exp(a.re);
+    return (complex){e * c::cos(a.im), e * c::sin(a.im)};
+}
+complex log(complex a) { return (complex){c::log(abs(a)), arg(a)}; }
+complex sqrt(complex a) {
+    if (a.re == 0.0 && a.im == 0.0) return (complex){0.0, a.im};
+    double t = c::sqrt((c::fabs(a.re) + abs(a)) * 0.5);
+    if (a.re >= 0.0) return (complex){t, a.im / (2.0 * t)};
+    return (complex){c::fabs(a.im) / (2.0 * t), c::copysign(t, a.im)};
+}
+complex pow(complex a, complex b) {
+    if (a.re == 0.0 && a.im == 0.0) {
+        if (b.re == 0.0 && b.im == 0.0) return (complex){1.0, 0.0};
+        return (complex){0.0, 0.0};
+    }
+    return exp(b * log(a));
+}
+complex pow(complex a, double b) { return pow(a, (complex){b, 0.0}); }
+
+complex sin(complex a) { return (complex){c::sin(a.re) * c::cosh(a.im), c::cos(a.re) * c::sinh(a.im)}; }
+complex cos(complex a) { return (complex){c::cos(a.re) * c::cosh(a.im), -c::sin(a.re) * c::sinh(a.im)}; }
+complex tan(complex a) { return sin(a) / cos(a); }
+complex sinh(complex a) { return (complex){c::sinh(a.re) * c::cos(a.im), c::cosh(a.re) * c::sin(a.im)}; }
+complex cosh(complex a) { return (complex){c::cosh(a.re) * c::cos(a.im), c::sinh(a.re) * c::sin(a.im)}; }
+complex tanh(complex a) { return sinh(a) / cosh(a); }
+
+// Principal values, as in C: asin(z) = -i log(iz + sqrt(1 - z^2)) and so on.
+complex asin(complex a) {
+    complex iz = (complex){-a.im, a.re};
+    complex w = log(iz + sqrt(1.0 - a * a));
+    return (complex){w.im, -w.re};
+}
+complex acos(complex a) {
+    complex w = asin(a);
+    return (complex){(double)M_PI_2 - w.re, -w.im};
+}
+complex atan(complex a) {
+    // atan(z) = i/2 * (log(1 - iz) - log(1 + iz))
+    complex iz = (complex){-a.im, a.re};
+    complex w = log(1.0 - iz) - log(1.0 + iz);
+    return (complex){-w.im * 0.5, w.re * 0.5};
+}
+complex asinh(complex a) { return log(a + sqrt(a * a + 1.0)); }
+complex acosh(complex a) { return log(a + sqrt(a + 1.0) * sqrt(a - 1.0)); }
+complex atanh(complex a) { return (log(1.0 + a) - log(1.0 - a)) * 0.5; }
+
+// ---- complexf ----
+
+complexf cxf(float re, float im) { return (complexf){re, im}; }
+complexf polarf(float r, float theta) { return (complexf){r * c::cosf(theta), r * c::sinf(theta)}; }
+
+complexf operator+(complexf a, complexf b) { return (complexf){a.re + b.re, a.im + b.im}; }
+complexf operator-(complexf a, complexf b) { return (complexf){a.re - b.re, a.im - b.im}; }
+complexf operator*(complexf a, complexf b) { return (complexf){a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re}; }
+complexf operator/(complexf a, complexf b) {
+    // Smith's algorithm: scales by the larger part of `b` to avoid overflow.
+    if (c::fabsf(b.re) >= c::fabsf(b.im)) {
+        if (b.re == 0.0f && b.im == 0.0f) return (complexf){a.re / b.re, a.im / b.re};
+        float r = b.im / b.re;
+        float d = b.re + b.im * r;
+        return (complexf){(a.re + a.im * r) / d, (a.im - a.re * r) / d};
+    }
+    float r = b.re / b.im;
+    float d = b.re * r + b.im;
+    return (complexf){(a.re * r + a.im) / d, (a.im * r - a.re) / d};
+}
+complexf operator-(complexf a) { return (complexf){-a.re, -a.im}; }
+int operator==(complexf a, complexf b) { return a.re == b.re && a.im == b.im; }
+int operator!=(complexf a, complexf b) { return a.re != b.re || a.im != b.im; }
+
+complexf operator+(complexf a, float s) { return (complexf){a.re + s, a.im}; }
+complexf operator+(float s, complexf a) { return (complexf){s + a.re, a.im}; }
+complexf operator-(complexf a, float s) { return (complexf){a.re - s, a.im}; }
+complexf operator-(float s, complexf a) { return (complexf){s - a.re, -a.im}; }
+complexf operator*(complexf a, float s) { return (complexf){a.re * s, a.im * s}; }
+complexf operator*(float s, complexf a) { return (complexf){s * a.re, s * a.im}; }
+complexf operator/(complexf a, float s) { return (complexf){a.re / s, a.im / s}; }
+complexf operator/(float s, complexf a) { return (complexf){s, 0.0f} / a; }
+
+float abs(complexf a) { return c::hypotf(a.re, a.im); }
+float arg(complexf a) { return c::atan2f(a.im, a.re); }
+float norm(complexf a) { return a.re * a.re + a.im * a.im; }
+complexf conj(complexf a) { return (complexf){a.re, -a.im}; }
+complexf proj(complexf a) {
+    if (c::isinf(a.re) || c::isinf(a.im)) return (complexf){INFINITY, c::copysignf(0.0f, a.im)};
+    return a;
+}
+int is_nan(complexf a) { return c::isnan(a.re) || c::isnan(a.im); }
+
+complexf exp(complexf a) {
+    float e = c::expf(a.re);
+    return (complexf){e * c::cosf(a.im), e * c::sinf(a.im)};
+}
+complexf log(complexf a) { return (complexf){c::logf(abs(a)), arg(a)}; }
+complexf sqrt(complexf a) {
+    if (a.re == 0.0f && a.im == 0.0f) return (complexf){0.0f, a.im};
+    float t = c::sqrtf((c::fabsf(a.re) + abs(a)) * 0.5f);
+    if (a.re >= 0.0f) return (complexf){t, a.im / (2.0f * t)};
+    return (complexf){c::fabsf(a.im) / (2.0f * t), c::copysignf(t, a.im)};
+}
+complexf pow(complexf a, complexf b) {
+    if (a.re == 0.0f && a.im == 0.0f) {
+        if (b.re == 0.0f && b.im == 0.0f) return (complexf){1.0f, 0.0f};
+        return (complexf){0.0f, 0.0f};
+    }
+    return exp(b * log(a));
+}
+complexf pow(complexf a, float b) { return pow(a, (complexf){b, 0.0f}); }
+
+complexf sin(complexf a) { return (complexf){c::sinf(a.re) * c::coshf(a.im), c::cosf(a.re) * c::sinhf(a.im)}; }
+complexf cos(complexf a) { return (complexf){c::cosf(a.re) * c::coshf(a.im), -c::sinf(a.re) * c::sinhf(a.im)}; }
+complexf tan(complexf a) { return sin(a) / cos(a); }
+complexf sinh(complexf a) { return (complexf){c::sinhf(a.re) * c::cosf(a.im), c::coshf(a.re) * c::sinf(a.im)}; }
+complexf cosh(complexf a) { return (complexf){c::coshf(a.re) * c::cosf(a.im), c::sinhf(a.re) * c::sinf(a.im)}; }
+complexf tanh(complexf a) { return sinh(a) / cosh(a); }
+
+// Principal values, as in C: asin(z) = -i log(iz + sqrt(1 - z^2)) and so on.
+complexf asin(complexf a) {
+    complexf iz = (complexf){-a.im, a.re};
+    complexf w = log(iz + sqrt(1.0f - a * a));
+    return (complexf){w.im, -w.re};
+}
+complexf acos(complexf a) {
+    complexf w = asin(a);
+    return (complexf){(float)M_PI_2 - w.re, -w.im};
+}
+complexf atan(complexf a) {
+    // atan(z) = i/2 * (log(1 - iz) - log(1 + iz))
+    complexf iz = (complexf){-a.im, a.re};
+    complexf w = log(1.0f - iz) - log(1.0f + iz);
+    return (complexf){-w.im * 0.5f, w.re * 0.5f};
+}
+complexf asinh(complexf a) { return log(a + sqrt(a * a + 1.0f)); }
+complexf acosh(complexf a) { return log(a + sqrt(a + 1.0f) * sqrt(a - 1.0f)); }
+complexf atanh(complexf a) { return (log(1.0f + a) - log(1.0f - a)) * 0.5f; }
+
+// ---- Conversions ----
+
+complexf to_float(complex a) { return (complexf){(float)a.re, (float)a.im}; }
+complex to_double(complexf a) { return (complex){a.re, a.im}; }

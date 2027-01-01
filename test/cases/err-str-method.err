@@ -1,0 +1,2 @@
+error: `str` has no method named `length`
+error: could not compile `t` due to 1 previous error

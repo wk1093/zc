@@ -1,0 +1,7 @@
+// @error
+import z::string;
+
+int c::main() {
+    string::String s = "abc";
+    return (int)s.len;
+}

@@ -1,0 +1,3 @@
+{
+  "zc.languageServer.command": "${workspaceFolder}/build/zc"
+}

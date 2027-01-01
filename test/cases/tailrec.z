@@ -1,0 +1,46 @@
+// @lp64
+// @cflags: -O2
+import z::io;
+
+// Self-recursive calls in tail position (alone, or combined with an
+// associative integer operation) that the native optimizer turns into loops.
+
+static int fib(int n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+static long fact(long n) { return n <= 1 ? 1 : n * fact(n - 1); }
+static unsigned int gcd(unsigned int a, unsigned int b) { return b == 0 ? a : gcd(b, a % b); }
+static int count_bits(unsigned long x) { return x == 0 ? 0 : (int)(x & 1) + count_bits(x >> 1); }
+static unsigned char xsum(const char *s) { return *s == 0 ? 0 : (unsigned char)(*s ^ xsum(s + 1)); }
+static double halve(double x, int n) { return n == 0 ? x : halve(x / 2, n - 1); }
+static int total = 0;
+static void tick(int n) {
+    if (n == 0) return;
+    total += n;
+    tick(n - 1);
+}
+// mixes operations: only the add calls accumulate, the sub one stays a call
+static int mixed(int n) {
+    if (n <= 0) return 1;
+    if (n % 3 == 0) return mixed(n - 1) + n;
+    if (n % 3 == 1) return n - mixed(n - 2);
+    return mixed(n - 1);
+}
+// a local's address is passed down, so the recursion must stay
+static int depth_sum(int n, int *parent) {
+    int here = n + (parent ? *parent : 0);
+    if (n == 0) return here;
+    return depth_sum(n - 1, &here);
+}
+
+int c::main() {
+    io::printf("fib %d\n", fib(25));
+    io::printf("fact %ld\n", fact(20));
+    io::printf("gcd %u\n", gcd(1071u, 462u));
+    io::printf("bits %d\n", count_bits(0xF0F0F0F0F0F0F0F0ul));
+    io::printf("xsum %d\n", (int)xsum("tail recursion"));
+    io::printf("halve %.6f\n", halve(1000.0, 10));
+    tick(100);
+    io::printf("tick %d\n", total);
+    io::printf("mixed %d\n", mixed(30));
+    io::printf("depth %d\n", depth_sum(10, null));
+    return 0;
+}

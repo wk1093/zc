@@ -1,0 +1,12 @@
+[log] local 1 x
+[log] local no args
+glue no args
+[log] 2 + 3 = 5
+[log] alias ok
+[log] zero args
+[log] one arg 7
+glue zero
+glue a b
+3 1 9
+a, b, c
+named 5

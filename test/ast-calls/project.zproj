@@ -1,0 +1,8 @@
+[project]
+name = astcalls
+target = exe
+output = astcalls
+
+[build]
+src = src
+out = build

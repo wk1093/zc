@@ -1,0 +1,1110 @@
+ns zc::zir_llvm;
+
+// ZIR -> LLVM bitcode.
+//
+// ZIR operations map one-to-one onto LLVM instructions, built in memory with
+// llvm_bc.z and serialized as bitcode, so LLVM never parses textual IR. The
+// only real work here is the target C calling convention: ZIR signatures
+// carry C level parameter and return types and this module decides how each
+// is passed in registers or memory, like clang does. Supported: x86-64
+// System V, Win64 (MSVC and MinGW), AArch64 AAPCS64 (Linux/ELF), Apple arm64
+// and RISC-V LP64D. docs/abi.md describes the rules.
+
+cdep "stdio.h";
+cdep "stdarg.h";
+cdep "stdlib.h";
+cdep "string.h";
+
+import z;
+import z::string;
+import zc::mangle as ::;
+import zc::zir as ::;
+import zc::llvm_bc as ::;
+import zc::zir_abi as ::;
+import zc::native::ipa as ::;
+
+using namespace z;
+using namespace zc;
+
+struct Intrinsic {
+    const char *name;
+    int fn;
+    int fnty;
+};
+
+struct LW {
+    ZMod *m;
+    BcMod *b;
+    int llvm_major;
+    int abi;                  // TGT_*
+    int objfmt;               // OBJ_*: how each definition gets its own linker-removable unit
+    char *error;
+    AbiTarget at;
+    int *sym_gv;              // ZIR symbol -> global value handle (0 = not emitted)
+    int *fast_gv;             // ZIR symbol -> `.fast` entry (0 = none); only at -O3
+    ZSigAbi *fast_sa;         // ZIR symbol -> the `.fast` entry's ABI
+    unsigned char *taken;     // ZIR symbol -> referenced other than by a direct call (-O3)
+    Intrinsic *intrinsics;
+    int nintrinsics;
+    int capintrinsics;
+    // current function
+    ZFunc *f;
+    ZSig *sig;
+    ZAbi *fn_ret;
+    int sret;                 // sret argument
+    int *param_val;
+    int *tmp_val;
+    int *alloca_val;
+    int *label_bb;
+    int nlabels;
+    int entry;                // entry block (allocas and temporaries)
+};
+
+static void lw_fail(LW *w, const char *fmt, ...) {
+    if (w->error) return;
+    char message[1024];
+    c::va_list ap;
+    c::va_start(ap, fmt);
+    c::vsnprintf(message, sizeof(message), fmt, ap);
+    c::va_end(ap);
+    w->error = string::dup(message);
+}
+
+// Declaration of an LLVM intrinsic (created on first use).
+static int intrinsic(LW *w, const char *name, int ret, const int *params, int n, int *fnty_out) {
+    for (int i = 0; i < w->nintrinsics; i++) {
+        if (c::strcmp(w->intrinsics[i].name, name) == 0) {
+            *fnty_out = w->intrinsics[i].fnty;
+            return w->intrinsics[i].fn;
+        }
+    }
+    if (w->nintrinsics == w->capintrinsics) {
+        int cap = w->capintrinsics ? w->capintrinsics * 2 : 16;
+        Intrinsic *items = (Intrinsic *)z::realloc(w->intrinsics, (size_t)cap * sizeof(Intrinsic));
+        if (!items) c::abort();
+        w->intrinsics = items;
+        w->capintrinsics = cap;
+    }
+    int fnty = bc_fn_type(w->b, ret, params, n, 0);
+    int fn = bc_function(w->b, name, fnty, BL_EXTERNAL, 0);
+    Intrinsic *it = &w->intrinsics[w->nintrinsics++];
+    it->name = zir_strdup(w->m, name);
+    it->fn = fn;
+    it->fnty = fnty;
+    *fnty_out = fnty;
+    return fn;
+}
+
+static const char *p0(LW *w) {
+    return w->llvm_major >= 19 ? ".p0" : "";
+}
+
+// ---- Types ----
+
+static int lty(LW *w, int ty) {
+    ZType *t = &w->m->types[ty];
+    if (t->kind == ZT_VOID) return w->b->t_void;
+    if (t->kind == ZT_PTR) return w->b->t_ptr;
+    if (t->kind == ZT_INT) return bc_int(w->b, t->bits);
+    if (t->kind == ZT_FLOAT) return bc_float(w->b, t->bits == 32 || t->bits == 64 || t->bits == 128 ? t->bits : 80);
+    return bc_array(w->b, t->size, w->b->t_i8);
+}
+
+static int bytes_ty(LW *w, long long n) {
+    return bc_array(w->b, n, w->b->t_i8);
+}
+
+static int vtype(LW *w, ZV v) {
+    ZMod *m = w->m;
+    if (v.k == ZV_TMP) return w->f->temp_ty[v.n];
+    if (v.k == ZV_PARAM) return zt_is_agg(m, w->sig->params[v.n]) ? zt_ptr(m) : w->sig->params[v.n];
+    if (v.k == ZV_ALLOCA || v.k == ZV_GLOBAL || v.k == ZV_NULL) return zt_ptr(m);
+    return v.ty;
+}
+
+static void fp80_bits(double d, unsigned long long *mant, unsigned int *se) {
+    unsigned long long bits;
+    c::memcpy(&bits, &d, 8);
+    unsigned int sign = (unsigned int)(bits >> 63);
+    int exp = (int)((bits >> 52) & 0x7FF);
+    unsigned long long frac = bits & 0xFFFFFFFFFFFFFULL;
+    if (exp == 0 && frac == 0) {
+        *mant = 0;
+        *se = sign << 15;
+        return;
+    }
+    if (exp == 0x7FF) {
+        *mant = (1ULL << 63) | (frac << 11);
+        *se = (sign << 15) | 0x7FFF;
+        return;
+    }
+    if (exp == 0) {
+        exp = 1;
+        while (!(frac & (1ULL << 52))) {
+            frac <<= 1;
+            exp--;
+        }
+        frac &= 0xFFFFFFFFFFFFFULL;
+    }
+    *mant = (1ULL << 63) | (frac << 11);
+    *se = (sign << 15) | (unsigned int)(exp - 1023 + 16383);
+}
+
+// IEEE binary128 bits of a double (exact: every double is representable).
+static void fp128_bits(double d, unsigned long long *lo, unsigned long long *hi) {
+    unsigned long long bits;
+    c::memcpy(&bits, &d, 8);
+    unsigned long long sign = bits >> 63;
+    long long exp = (long long)((bits >> 52) & 0x7FF);
+    unsigned long long frac = bits & 0xFFFFFFFFFFFFFULL;
+    *lo = 0;
+    if (exp == 0 && frac == 0) {
+        *hi = sign << 63;
+        return;
+    }
+    long long qexp;
+    if (exp == 0x7FF) {
+        qexp = 0x7FFF;
+    } else if (exp == 0) {
+        // subnormal double: normalize
+        exp = 1;
+        while (!(frac & (1ULL << 52))) {
+            frac <<= 1;
+            exp--;
+        }
+        frac &= 0xFFFFFFFFFFFFFULL;
+        qexp = exp - 1023 + 16383;
+    } else {
+        qexp = exp - 1023 + 16383;
+    }
+    // 52 fraction bits become the top of the 112-bit fraction: 48 in hi, 4 in lo
+    *hi = (sign << 63) | ((unsigned long long)qexp << 48) | (frac >> 4);
+    *lo = (frac & 0xF) << 60;
+}
+
+static int i64c(LW *w, long long v) {
+    return bc_const_int(w->b, w->b->t_i64, v);
+}
+
+static int i32c(LW *w, long long v) {
+    return bc_const_int(w->b, w->b->t_i32, v);
+}
+
+static int linkage_code(ZSym *s) {
+    if (s->linkage == ZL_INTERNAL) return BL_INTERNAL;
+    if (s->linkage == ZL_LINKONCE) return BL_LINKONCE_ODR;
+    if (s->linkage == ZL_PRIVATE) return BL_PRIVATE;
+    return BL_EXTERNAL;
+}
+
+static int sym_ref(LW *w, int sym);
+
+static int tmp_ref(LW *w, int n) {
+    if (!w->tmp_val[n]) w->tmp_val[n] = bc_alias(w->b, lty(w, w->f->temp_ty[n]));
+    return w->tmp_val[n];
+}
+
+static void set_dst(LW *w, ZInst *in, int h) {
+    if (in->dst < 0) return;
+    int cur = w->tmp_val[in->dst];
+    if (cur && bc_is_alias(cur)) bc_alias_set(w->b, cur, h);
+    else w->tmp_val[in->dst] = h;
+}
+
+static int val(LW *w, ZV v) {
+    ZMod *m = w->m;
+    BcMod *b = w->b;
+    switch (v.k) {
+    case ZV_TMP: return tmp_ref(w, (int)v.n);
+    case ZV_PARAM: return w->param_val[v.n];
+    case ZV_ALLOCA: return w->alloca_val[v.n];
+    case ZV_GLOBAL: return sym_ref(w, (int)v.n);
+    case ZV_NULL: return bc_const_null(b, b->t_ptr);
+    case ZV_UNDEF: return bc_undef(b, lty(w, v.ty));
+    case ZV_INT: return bc_const_int(b, lty(w, v.ty), m->types[v.ty].bits == 1 ? (v.n & 1) : v.n);
+    case ZV_FLT: {
+        int bits = m->types[v.ty].bits;
+        int ty = lty(w, v.ty);
+        if (bits == 80) {
+            unsigned long long mant;
+            unsigned int se;
+            fp80_bits(v.f, &mant, &se);
+            return bc_const_float_bits(b, ty, ((unsigned long long)se << 48) | (mant >> 16), mant & 0xFFFF);
+        }
+        if (bits == 128) {
+            unsigned long long lo, hi;
+            fp128_bits(v.f, &lo, &hi);
+            return bc_const_float_bits(b, ty, lo, hi);
+        }
+        if (bits == 32) {
+            float f = (float)v.f;
+            unsigned int u;
+            c::memcpy(&u, &f, 4);
+            return bc_const_float_bits(b, ty, u, 0);
+        }
+        double d = v.f;
+        unsigned long long u64;
+        c::memcpy(&u64, &d, 8);
+        return bc_const_float_bits(b, ty, u64, 0);
+    }
+    }
+    return bc_undef(b, lty(w, vtype(w, v)));
+}
+
+// ---- C calling conventions ----
+
+// LLVM types of the ABI pieces.
+static int piece_lty(LW *w, ZAbi *a, int p) {
+    int e = lty(w, a->piece_ty[p]);
+    if (a->piece_shape[p] == PS_VECTOR) return bc_vector(w->b, a->piece_n[p], e);
+    if (a->piece_shape[p] == PS_ARRAY) return bc_array(w->b, a->piece_n[p], e);
+    return e;
+}
+
+static int coerce_lty(LW *w, ZAbi *a) {
+    if (a->pieces == 1) return piece_lty(w, a, 0);
+    int elems[2];
+    elems[0] = piece_lty(w, a, 0);
+    elems[1] = piece_lty(w, a, 1);
+    return bc_struct(w->b, elems, 2, 0);
+}
+
+static int direct_lty(LW *w, ZAbi *a) {
+    if (a->v2i64) return bc_vector(w->b, 2, w->b->t_i64);
+    return lty(w, a->ty);
+}
+
+static int ret_type(LW *w, ZAbi *ret) {
+    if (ret->kind == ABI_DIRECT) return direct_lty(w, ret);
+    if (ret->kind == ABI_COERCE) return coerce_lty(w, ret);
+    return w->b->t_void;
+}
+
+static BcAttrs ret_attrs(ZAbi *ret) {
+    BcAttrs a;
+    c::memset(&a, 0, sizeof(BcAttrs));
+    if (ret->kind == ABI_DIRECT) a.ext = ret->ext;
+    return a;
+}
+
+// LLVM parameter types and attributes; `def` marks a definition (noalias sret).
+static void abi_params(LW *w, ZAbi *ret, ZAbi *args, int n, int def, int *tys, BcAttrs *attrs) {
+    BcMod *b = w->b;
+    int k = 0;
+    if (ret->kind == ABI_MEMORY) {
+        tys[k] = b->t_ptr;
+        attrs[k].sret_ty = bytes_ty(w, ret->size);
+        attrs[k].align = ret->align;
+        attrs[k].noalias = def;
+        k++;
+    }
+    for (int i = 0; i < n; i++) {
+        ZAbi *a = &args[i];
+        if (a->kind == ABI_IGNORE) continue;
+        if (a->kind == ABI_DIRECT) {
+            tys[k] = direct_lty(w, a);
+            attrs[k].ext = a->ext;
+            attrs[k].stackalign = a->stackalign;
+            k++;
+        } else if (a->kind == ABI_COERCE) {
+            for (int p = 0; p < a->pieces; p++) {
+                tys[k] = piece_lty(w, a, p);
+                attrs[k].ext = a->ext;
+                attrs[k].stackalign = a->stackalign;
+                k++;
+            }
+        } else if (a->kind == ABI_INDIRECT) {
+            tys[k++] = b->t_ptr;
+        } else {
+            tys[k] = b->t_ptr;
+            attrs[k].byval_ty = bytes_ty(w, a->size);
+            attrs[k].align = abi_byval_align(a);
+            k++;
+        }
+    }
+}
+
+// Declares a function symbol: its LLVM type and attribute list.
+static int declare_function(LW *w, ZSym *s, int def) {
+    ZSigAbi *sa = abi_sig(&w->at, s->sig);
+    ZSig *sig = &w->m->sigs[s->sig];
+    int n = abi_count(&sa->ret, sa->params, sig->nparams);
+    int *tys = (int *)zir_alloc(w->m, (size_t)(n + 1) * sizeof(int));
+    BcAttrs *attrs = (BcAttrs *)zir_alloc(w->m, (size_t)(n + 1) * sizeof(BcAttrs));
+    abi_params(w, &sa->ret, sa->params, sig->nparams, def, tys, attrs);
+    int fnty = bc_fn_type(w->b, ret_type(w, &sa->ret), tys, n, sig->variadic);
+    BcAttrs ra = ret_attrs(&sa->ret);
+    int list = bc_attr_list(w->b, def, &ra, attrs, n);
+    return bc_function(w->b, s->name, fnty, def ? linkage_code(s) : BL_EXTERNAL, list);
+}
+
+// ---- Internal calls (-O3) ----
+//
+// Each non-variadic local function gets a fastcc `.fast` entry for direct
+// calls with its own signature, and the C-ABI symbol becomes a wrapper for
+// function pointers. Large aggregates still return through sret: returning up
+// to 32 bytes in registers measured slower, since sret lets the callee build
+// the result in the caller's object. Functions whose
+// address is never taken get no wrapper: a dead wrapper would still count as
+// a second caller to the inliner until it is deleted.
+
+static int fast_eligible(LW *w, ZSym *s) {
+    if (!w->fast_gv || !s->is_func || !s->defined || !s->fn || s->sig < 0) return 0;
+    if (s->linkage != ZL_INTERNAL && s->linkage != ZL_PRIVATE) return 0;
+    ZSig *sig = &w->m->sigs[s->sig];
+    return !sig->variadic && !sig->noproto;
+}
+
+static int fast_callee(LW *w, ZInst *in) {
+    if (!w->fast_gv || in->a.k != ZV_GLOBAL) return -1;
+    int sym = (int)in->a.n;
+    if (!w->fast_gv[sym] || w->m->syms[sym].sig != in->sig || in->nargs != w->m->sigs[in->sig].nparams) return -1;
+    return sym;
+}
+
+static int declare_fast(LW *w, int symi) {
+    ZSym *s = &w->m->syms[symi];
+    ZSigAbi *sa = &w->fast_sa[symi];
+    *sa = *abi_sig(&w->at, s->sig);
+    ZSig *sig = &w->m->sigs[s->sig];
+    int n = abi_count(&sa->ret, sa->params, sig->nparams);
+    int *tys = (int *)zir_alloc(w->m, (size_t)(n + 1) * sizeof(int));
+    BcAttrs *attrs = (BcAttrs *)zir_alloc(w->m, (size_t)(n + 1) * sizeof(BcAttrs));
+    abi_params(w, &sa->ret, sa->params, sig->nparams, 1, tys, attrs);
+    int fnty = bc_fn_type(w->b, ret_type(w, &sa->ret), tys, n, 0);
+    BcAttrs ra = ret_attrs(&sa->ret);
+    int gv = bc_function(w->b, zir_fmt(w->m, "%s.fast", s->name), fnty, BL_INTERNAL, bc_attr_list(w->b, 1, &ra, attrs, n));
+    bc_set_callconv(w->b, gv, BCC_FAST);
+    if (w->objfmt == OBJ_COFF) bc_set_comdat(w->b, gv, BC_NODUPLICATES);
+    else if (w->objfmt == OBJ_ELF) bc_set_section(w->b, gv, bc_section(w->b, zir_fmt(w->m, ".text.%s.fast", s->name)));
+    return gv;
+}
+
+static int sym_ref(LW *w, int sym) {
+    if (w->sym_gv[sym]) return w->sym_gv[sym];
+    ZSym *s = &w->m->syms[sym];
+    int gv;
+    if (s->is_func && s->sig >= 0) {
+        gv = declare_function(w, s, 0);
+    } else {
+        gv = bc_global(w->b, s->name, w->b->t_i8, BL_EXTERNAL, s->align, s->tls, 0);
+    }
+    w->sym_gv[sym] = gv;
+    return gv;
+}
+
+// ---- Instructions ----
+
+static int gep(LW *w, int base, long long off) {
+    if (off == 0) return base;
+    return bc_gep(w->b, w->b->t_i8, base, i64c(w, off));
+}
+
+static void call_memcpy(LW *w, int dst, int src, long long size, long long align) {
+    if (size <= 0) return;
+    BcMod *b = w->b;
+    int params[4] = {b->t_ptr, b->t_ptr, b->t_i64, b->t_i1};
+    int fnty;
+    int fn = intrinsic(w, "llvm.memcpy.p0.p0.i64", b->t_void, params, 4, &fnty);
+    BcAttrs attrs[4];
+    c::memset(attrs, 0, sizeof(attrs));
+    attrs[0].align = align;
+    attrs[1].align = align;
+    int args[4] = {dst, src, i64c(w, size), bc_const_int(b, b->t_i1, 0)};
+    bc_call(b, fnty, fn, args, 4, bc_attr_list(b, 0, null, attrs, 4));
+}
+
+static int bin_code(int op) {
+    switch (op) {
+    case ZB_ADD: case ZB_FADD: return BO_ADD;
+    case ZB_SUB: case ZB_FSUB: return BO_SUB;
+    case ZB_MUL: case ZB_FMUL: return BO_MUL;
+    case ZB_SDIV: case ZB_FDIV: return BO_SDIV;
+    case ZB_UDIV: return BO_UDIV;
+    case ZB_SREM: return BO_SREM;
+    case ZB_UREM: return BO_UREM;
+    case ZB_SHL: return BO_SHL;
+    case ZB_LSHR: return BO_LSHR;
+    case ZB_ASHR: return BO_ASHR;
+    case ZB_AND: return BO_AND;
+    case ZB_OR: return BO_OR;
+    case ZB_XOR: return BO_XOR;
+    }
+    return BO_ADD;
+}
+
+static int cmp_pred(int op) {
+    switch (op) {
+    case ZC_EQ: return 32;
+    case ZC_NE: return 33;
+    case ZC_UGT: return 34;
+    case ZC_UGE: return 35;
+    case ZC_ULT: return 36;
+    case ZC_ULE: return 37;
+    case ZC_SGT: return 38;
+    case ZC_SGE: return 39;
+    case ZC_SLT: return 40;
+    case ZC_SLE: return 41;
+    case ZC_OEQ: return 1;
+    case ZC_OGT: return 2;
+    case ZC_OGE: return 3;
+    case ZC_OLT: return 4;
+    case ZC_OLE: return 5;
+    case ZC_UNE: return 14;
+    }
+    return 32;
+}
+
+static int cast_code(int op) {
+    switch (op) {
+    case ZK_TRUNC: return BK_TRUNC;
+    case ZK_ZEXT: return BK_ZEXT;
+    case ZK_SEXT: return BK_SEXT;
+    case ZK_FPTOSI: return BK_FPTOSI;
+    case ZK_FPTOUI: return BK_FPTOUI;
+    case ZK_SITOFP: return BK_SITOFP;
+    case ZK_UITOFP: return BK_UITOFP;
+    case ZK_FPEXT: return BK_FPEXT;
+    case ZK_FPTRUNC: return BK_FPTRUNC;
+    case ZK_PTRTOINT: return BK_PTRTOINT;
+    case ZK_INTTOPTR: return BK_INTTOPTR;
+    }
+    return BK_BITCAST;
+}
+
+// Fresh alloca in the entry block of the current function.
+static int entry_temp(LW *w, long long size, long long align) {
+    BcMod *b = w->b;
+    int cur = bc_cur_block(b);
+    bc_set_block(b, w->entry);
+    int h = bc_alloca(b, bytes_ty(w, size < 1 ? 1 : size), i32c(w, 1), align < 1 ? 1 : align);
+    bc_set_block(b, cur);
+    return h;
+}
+
+// Address the coerced pieces of `a` can be loaded from: the value itself,
+// or a padded copy when the pieces read past its end.
+static int coerce_source(LW *w, ZAbi *a, int p, long long *align) {
+    long long extent = abi_extent(a);
+    *align = a->align;
+    if (extent <= a->size) return p;
+    long long ta = a->align < 8 ? 8 : a->align;
+    int tmp = entry_temp(w, extent, ta);
+    call_memcpy(w, tmp, p, a->size, a->align);
+    *align = ta;
+    return tmp;
+}
+
+// Lowers one argument into call operands.
+static void push_arg(LW *w, int *ops, int *k, ZAbi *a, ZV v) {
+    if (a->kind == ABI_IGNORE) return;
+    int p = val(w, v);
+    if (a->kind == ABI_DIRECT || a->kind == ABI_MEMORY) {
+        ops[(*k)++] = p;
+        return;
+    }
+    if (a->kind == ABI_INDIRECT) {
+        // The callee may modify its copy.
+        int tmp = entry_temp(w, a->size, a->align);
+        if (a->sty >= 0) bc_store(w->b, p, tmp, a->align, 0);
+        else call_memcpy(w, tmp, p, a->size, a->align);
+        ops[(*k)++] = tmp;
+        return;
+    }
+    long long align;
+    int src = coerce_source(w, a, p, &align);
+    for (int i = 0; i < a->pieces; i++) {
+        int at = gep(w, src, a->piece_off[i]);
+        ops[(*k)++] = bc_load(w->b, piece_lty(w, a, i), at, abi_piece_align(align, a->piece_off[i]), 0);
+    }
+}
+
+// Stores a coerced return value `agg` into the aggregate at `dst`.
+static void store_pieces(LW *w, ZAbi *a, int agg, int dst) {
+    long long extent = abi_extent(a);
+    int target = dst;
+    long long align = a->align;
+    if (extent > a->size) {
+        align = a->align < 8 ? 8 : a->align;
+        target = entry_temp(w, extent, align);
+    }
+    if (a->pieces == 1) {
+        bc_store(w->b, agg, target, align, 0);
+    } else {
+        for (int p = 0; p < a->pieces; p++) {
+            int piece = bc_extractvalue(w->b, agg, p);
+            int at = gep(w, target, a->piece_off[p]);
+            bc_store(w->b, piece, at, abi_piece_align(align, a->piece_off[p]), 0);
+        }
+    }
+    if (target != dst) call_memcpy(w, dst, target, a->size, a->align);
+}
+
+static void gen_call(LW *w, ZInst *in) {
+    ZMod *m = w->m;
+    BcMod *b = w->b;
+    ZSig *s = &m->sigs[in->sig];
+    int n = in->nargs;
+    ZAbi ret;
+    ZAbi *abis = (ZAbi *)zir_alloc(m, (size_t)(n + 1) * sizeof(ZAbi));
+    abi_call(&w->at, in->sig, in->argty, n, &ret, abis);
+    int fast = fast_callee(w, in);
+    if (fast >= 0) ret = w->fast_sa[fast].ret;
+    int total = abi_count(&ret, abis, n);
+    int nfixed = abi_count(&ret, abis, s->nparams);
+    int *tys = (int *)zir_alloc(m, (size_t)(total + 1) * sizeof(int));
+    BcAttrs *attrs = (BcAttrs *)zir_alloc(m, (size_t)(total + 1) * sizeof(BcAttrs));
+    int *ops = (int *)zir_alloc(m, (size_t)(total + 1) * sizeof(int));
+    abi_params(w, &ret, abis, n, 0, tys, attrs);
+    int k = 0;
+    int sret = 0;
+    if (ret.kind == ABI_MEMORY) {
+        sret = ret.sty >= 0 ? entry_temp(w, ret.size, ret.align) : val(w, in->c);
+        ops[k++] = sret;
+    }
+    for (int i = 0; i < n; i++) push_arg(w, ops, &k, &abis[i], in->args[i]);
+    int fnty = bc_fn_type(b, ret_type(w, &ret), tys, nfixed, s->variadic);
+    BcAttrs ra = ret_attrs(&ret);
+    int callee = fast >= 0 ? w->fast_gv[fast] : val(w, in->a);
+    int r = bc_call_cc(b, fnty, callee, ops, k, bc_attr_list(b, 0, &ra, attrs, total), fast >= 0 ? BCC_FAST : BCC_C);
+    if (ret.kind == ABI_DIRECT && ret.v2i64) {
+        set_dst(w, in, bc_cast(b, BK_BITCAST, r, lty(w, ret.ty)));
+    } else if (ret.kind == ABI_DIRECT) {
+        set_dst(w, in, r);
+    } else if (ret.kind == ABI_COERCE) {
+        store_pieces(w, &ret, r, val(w, in->c));
+    } else if (ret.kind == ABI_MEMORY && ret.sty >= 0) {
+        set_dst(w, in, bc_load(b, lty(w, ret.sty), sret, ret.align, 0));
+    }
+}
+
+static void gen_retagg(LW *w, ZInst *in) {
+    ZAbi *ra = w->fn_ret;
+    BcMod *b = w->b;
+    int p = val(w, in->a);
+    if (ra->kind == ABI_MEMORY) {
+        call_memcpy(w, w->sret, p, ra->size, ra->align);
+        bc_ret(b, 0);
+        return;
+    }
+    if (ra->kind != ABI_COERCE) {
+        bc_ret(b, 0);
+        return;
+    }
+    long long align;
+    int src = coerce_source(w, ra, p, &align);
+    if (src == p) align = 1;
+    int agg = bc_poison(b, coerce_lty(w, ra));
+    for (int i = 0; i < ra->pieces; i++) {
+        int at = gep(w, src, ra->piece_off[i]);
+        int piece = bc_load(b, piece_lty(w, ra, i), at, abi_piece_align(align, ra->piece_off[i]), 0);
+        if (ra->pieces == 1) {
+            agg = piece;
+            break;
+        }
+        agg = bc_insertvalue(b, agg, piece, i);
+    }
+    bc_ret(b, agg);
+}
+
+// Rounds a pointer up to `align`.
+static int align_ptr(LW *w, int p, long long align) {
+    BcMod *b = w->b;
+    int as_int = bc_cast(b, BK_PTRTOINT, p, b->t_i64);
+    int bumped = bc_binop(b, BO_ADD, as_int, i64c(w, align - 1));
+    int masked = bc_binop(b, BO_AND, bumped, i64c(w, -align));
+    return bc_cast(b, BK_INTTOPTR, masked, b->t_ptr);
+}
+
+// va_arg on targets whose va_list is a plain pointer into pointer-sized
+// slots (Apple arm64, Win64, RISC-V, i386, ARM, wasm32). LLVM's generic
+// expansion gets the slot size wrong for small types there, so expand it
+// like clang does.
+static void gen_va_arg_slots(LW *w, ZInst *in) {
+    ZMod *m = w->m;
+    BcMod *b = w->b;
+    ZType *t = &m->types[in->ty];
+    long long ps = m->ptr_size;
+    int list = val(w, in->a);
+    int cur = bc_load(b, b->t_ptr, list, ps, 0);
+    int by_ref = (w->abi == TGT_WIN64 && t->size > 8) || (w->abi == TGT_WASM32 && abi_wasm_vararg_indirect(&w->at, in->ty));
+    long long align = t->align;
+    if (w->abi == TGT_I386) align = 4;
+    else if (w->abi == TGT_ARM32) align = align < 4 ? 4 : (align > 8 ? 8 : align);
+    if (!by_ref && align > ps) cur = align_ptr(w, cur, align);
+    long long slot = by_ref ? ps : (t->size + ps - 1) / ps * ps;
+    int next = bc_gep(b, b->t_i8, cur, i64c(w, slot));
+    bc_store(b, next, list, ps, 0);
+    int at = cur;
+    if (by_ref) at = bc_load(b, b->t_ptr, cur, ps, 0);
+    long long load_align = by_ref ? t->align : (align < t->align ? align : t->align);
+    if (load_align < 1) load_align = 1;
+    set_dst(w, in, bc_load(b, lty(w, in->ty), at, load_align, 0));
+}
+
+// va_arg for AAPCS64's va_list { __stack, __gr_top, __vr_top, __gr_offs, __vr_offs }.
+static void gen_va_arg_aapcs(LW *w, ZInst *in) {
+    ZMod *m = w->m;
+    BcMod *b = w->b;
+    ZType *t = &m->types[in->ty];
+    int list = val(w, in->a);
+    int fp = t->kind == ZT_FLOAT;
+    long long reg_size = fp ? 16 : (t->size > 8 ? 16 : 8);
+    int bb_maybe = bc_block(b);
+    int bb_reg = bc_block(b);
+    int bb_stack = bc_block(b);
+    int bb_end = bc_block(b);
+    int offs_at = gep(w, list, fp ? 28 : 24);
+    int top_at = gep(w, list, fp ? 16 : 8);
+    int offs = bc_load(b, b->t_i32, offs_at, 4, 0);
+    int on_stack = bc_cmp(b, 39, offs, i32c(w, 0));
+    bc_condbr(b, on_stack, bb_stack, bb_maybe);
+    bc_set_block(b, bb_maybe);
+    if (!fp && t->size > 8) {
+        // 16-byte integers start at an even register
+        int bumped = bc_binop(b, BO_ADD, offs, i32c(w, 15));
+        offs = bc_binop(b, BO_AND, bumped, i32c(w, -16));
+    }
+    int next = bc_binop(b, BO_ADD, offs, i32c(w, reg_size));
+    bc_store(b, next, offs_at, 4, 0);
+    int fits = bc_cmp(b, 41, next, i32c(w, 0));
+    bc_condbr(b, fits, bb_reg, bb_stack);
+    bc_set_block(b, bb_reg);
+    int top = bc_load(b, b->t_ptr, top_at, 8, 0);
+    int wide = bc_cast(b, BK_SEXT, offs, b->t_i64);
+    int reg_at = bc_gep(b, b->t_i8, top, wide);
+    bc_br(b, bb_end);
+    bc_set_block(b, bb_stack);
+    int sp = bc_load(b, b->t_ptr, list, 8, 0);
+    if (t->align > 8) sp = align_ptr(w, sp, t->align);
+    int sp_next = bc_gep(b, b->t_i8, sp, i64c(w, (t->size + 7) / 8 * 8));
+    bc_store(b, sp_next, list, 8, 0);
+    bc_br(b, bb_end);
+    bc_set_block(b, bb_end);
+    int vals[2] = {reg_at, sp};
+    int bbs[2] = {bb_reg, bb_stack};
+    int at = bc_phi(b, b->t_ptr, vals, bbs, 2);
+    set_dst(w, in, bc_load(b, lty(w, in->ty), at, t->align, 0));
+}
+
+static int llvm_order(long long order) {
+    switch (order) {
+    case ZO_RELAXED: return BA_MONOTONIC;
+    case ZO_CONSUME:
+    case ZO_ACQUIRE: return BA_ACQUIRE;
+    case ZO_RELEASE: return BA_RELEASE;
+    case ZO_ACQ_REL: return BA_ACQREL;
+    }
+    return BA_SEQCST;
+}
+
+static void gen_atomic(LW *w, ZInst *in) {
+    BcMod *b = w->b;
+    if (in->sub == ZA_FENCE) {
+        if (in->imm != ZO_RELAXED) bc_fence(b, llvm_order(in->imm));
+        return;
+    }
+    int t = lty(w, in->ty);
+    long long align = w->m->types[in->ty].size;
+    if (align < 1) align = 1;
+    int ord = llvm_order(in->imm);
+    switch (in->sub) {
+    case ZA_LOAD:
+        set_dst(w, in, bc_load_atomic(b, t, val(w, in->a), align, ord));
+        return;
+    case ZA_STORE:
+        bc_store_atomic(b, val(w, in->b), val(w, in->a), align, ord);
+        return;
+    case ZA_CMPXCHG: {
+        int pair = bc_cmpxchg(b, val(w, in->a), val(w, in->b), val(w, in->c), ord, llvm_order(in->imm2 & 255),
+                              (int)(in->imm2 >> 8), align);
+        set_dst(w, in, bc_extractvalue(b, pair, 0));
+        return;
+    }
+    }
+    // ZA_XCHG..ZA_NAND -> LLVM's xchg, add, sub, and, or, xor, nand
+    static const int ops[] = {0, 0, 0, 1, 2, 3, 5, 6, 4};
+    set_dst(w, in, bc_atomicrmw(b, ops[in->sub], val(w, in->a), val(w, in->b), ord, align));
+}
+
+static int label_block(LW *w, int label) {
+    if (label < 0 || label >= w->nlabels || !w->label_bb[label]) {
+        lw_fail(w, "internal error: branch to unknown ZIR label %d", label);
+        return 0;
+    }
+    return w->label_bb[label] - 1;
+}
+
+static void gen_intrin(LW *w, ZInst *in) {
+    BcMod *b = w->b;
+    int fnty;
+    if (in->sub == ZN_TRAP) {
+        int fn = intrinsic(w, "llvm.trap", b->t_void, null, 0, &fnty);
+        bc_call(b, fnty, fn, null, 0, 0);
+        return;
+    }
+    if (in->sub == ZN_STACKSAVE) {
+        int fn = intrinsic(w, zir_fmt(w->m, "llvm.stacksave%s", p0(w)), b->t_ptr, null, 0, &fnty);
+        set_dst(w, in, bc_call(b, fnty, fn, null, 0, 0));
+        return;
+    }
+    if (in->sub == ZN_STACKRESTORE) {
+        int params[1] = {b->t_ptr};
+        int fn = intrinsic(w, zir_fmt(w->m, "llvm.stackrestore%s", p0(w)), b->t_void, params, 1, &fnty);
+        int args[1] = {val(w, in->a)};
+        bc_call(b, fnty, fn, args, 1, 0);
+        return;
+    }
+    int ty = lty(w, in->ty);
+    const char *op = "bswap";
+    int zero_poison = 0;
+    if (in->sub == ZN_CTLZ) { op = "ctlz"; zero_poison = 1; }
+    else if (in->sub == ZN_CTTZ) { op = "cttz"; zero_poison = 1; }
+    else if (in->sub == ZN_CTPOP) op = "ctpop";
+    const char *name = zir_fmt(w->m, "llvm.%s.i%d", op, w->m->types[in->ty].bits);
+    int params[2] = {ty, b->t_i1};
+    int fn = intrinsic(w, name, ty, params, zero_poison ? 2 : 1, &fnty);
+    int args[2] = {val(w, in->a), bc_const_int(b, b->t_i1, 1)};
+    set_dst(w, in, bc_call(b, fnty, fn, args, zero_poison ? 2 : 1, 0));
+}
+
+static void gen_inst(LW *w, ZInst *in) {
+    ZMod *m = w->m;
+    BcMod *b = w->b;
+    int fnty;
+    switch (in->op) {
+    case ZI_LABEL:
+        bc_set_block(b, label_block(w, in->t1));
+        return;
+    case ZI_BIN:
+        set_dst(w, in, bc_binop(b, bin_code(in->sub), val(w, in->a), val(w, in->b)));
+        return;
+    case ZI_FNEG:
+        set_dst(w, in, bc_fneg(b, val(w, in->a)));
+        return;
+    case ZI_CMP:
+        set_dst(w, in, bc_cmp(b, cmp_pred(in->sub), val(w, in->a), val(w, in->b)));
+        return;
+    case ZI_CAST:
+        set_dst(w, in, bc_cast(b, cast_code(in->sub), val(w, in->a), lty(w, in->ty)));
+        return;
+    case ZI_LOAD:
+        set_dst(w, in, bc_load(b, lty(w, in->ty), val(w, in->a), in->imm < 1 ? 1 : in->imm, in->vol));
+        return;
+    case ZI_STORE:
+        bc_store(b, val(w, in->b), val(w, in->a), in->imm < 1 ? 1 : in->imm, in->vol);
+        return;
+    case ZI_PTRADD:
+        if (in->b.k == ZV_INT) {
+            set_dst(w, in, bc_gep(b, b->t_i8, val(w, in->a), i64c(w, in->b.n * in->imm)));
+        } else if (in->imm == 1) {
+            set_dst(w, in, bc_gep(b, b->t_i8, val(w, in->a), val(w, in->b)));
+        } else {
+            set_dst(w, in, bc_gep(b, bytes_ty(w, in->imm), val(w, in->a), val(w, in->b)));
+        }
+        return;
+    case ZI_MEMCPY:
+        call_memcpy(w, val(w, in->a), val(w, in->b), in->imm, in->imm2 < 1 ? 1 : in->imm2);
+        return;
+    case ZI_MEMSET: {
+        int params[4] = {b->t_ptr, b->t_i8, b->t_i64, b->t_i1};
+        int fn = intrinsic(w, "llvm.memset.p0.i64", b->t_void, params, 4, &fnty);
+        BcAttrs attrs[4];
+        c::memset(attrs, 0, sizeof(attrs));
+        attrs[0].align = in->imm2 < 1 ? 1 : in->imm2;
+        int args[4] = {val(w, in->a), val(w, in->b), i64c(w, in->imm), bc_const_int(b, b->t_i1, 0)};
+        bc_call(b, fnty, fn, args, 4, bc_attr_list(b, 0, null, attrs, 4));
+        return;
+    }
+    case ZI_CALL:
+        gen_call(w, in);
+        return;
+    case ZI_VASTART:
+    case ZI_VAEND: {
+        const char *base = in->op == ZI_VASTART ? "va_start" : "va_end";
+        int params[1] = {b->t_ptr};
+        int fn = intrinsic(w, zir_fmt(m, "llvm.%s%s", base, p0(w)), b->t_void, params, 1, &fnty);
+        int args[1] = {val(w, in->a)};
+        bc_call(b, fnty, fn, args, 1, 0);
+        return;
+    }
+    case ZI_VACOPY: {
+        int params[2] = {b->t_ptr, b->t_ptr};
+        int fn = intrinsic(w, zir_fmt(m, "llvm.va_copy%s", p0(w)), b->t_void, params, 2, &fnty);
+        int args[2] = {val(w, in->a), val(w, in->b)};
+        bc_call(b, fnty, fn, args, 2, 0);
+        return;
+    }
+    case ZI_VAARG:
+        if (w->abi == TGT_AAPCS64) gen_va_arg_aapcs(w, in);
+        else if (w->abi == TGT_SYSV) set_dst(w, in, bc_vaarg(b, val(w, in->a), lty(w, in->ty)));
+        else gen_va_arg_slots(w, in);
+        return;
+    case ZI_INTRIN:
+        gen_intrin(w, in);
+        return;
+    case ZI_DYNALLOCA:
+        set_dst(w, in, bc_alloca(b, b->t_i8, val(w, in->a), in->imm < 1 ? 16 : in->imm));
+        return;
+    case ZI_BR:
+        bc_br(b, label_block(w, in->t1));
+        return;
+    case ZI_CONDBR:
+        bc_condbr(b, val(w, in->a), label_block(w, in->t1), label_block(w, in->t2));
+        return;
+    case ZI_SWITCH: {
+        int ty = lty(w, vtype(w, in->a));
+        int *vals = (int *)zir_alloc(m, (size_t)(in->ncases + 1) * sizeof(int));
+        int *bbs = (int *)zir_alloc(m, (size_t)(in->ncases + 1) * sizeof(int));
+        for (int i = 0; i < in->ncases; i++) {
+            vals[i] = bc_const_int(b, ty, in->case_vals[i]);
+            bbs[i] = label_block(w, in->case_blocks[i]);
+        }
+        bc_switch(b, val(w, in->a), label_block(w, in->t1), vals, bbs, in->ncases);
+        return;
+    }
+    case ZI_RET: {
+        ZAbi *ra = w->fn_ret;
+        if (in->a.k != ZV_NONE && ra->kind == ABI_MEMORY && ra->sty >= 0) {
+            bc_store(b, val(w, in->a), w->sret, ra->align, 0);
+            bc_ret(b, 0);
+        } else if (in->a.k == ZV_NONE || ra->kind != ABI_DIRECT) {
+            bc_ret(b, 0);
+        } else if (ra->v2i64) {
+            bc_ret(b, bc_cast(b, BK_BITCAST, val(w, in->a), direct_lty(w, ra)));
+        } else {
+            bc_ret(b, val(w, in->a));
+        }
+        return;
+    }
+    case ZI_RETAGG:
+        gen_retagg(w, in);
+        return;
+    case ZI_UNREACHABLE:
+        bc_unreachable(b);
+        return;
+    case ZI_ATOMIC:
+        gen_atomic(w, in);
+        return;
+    }
+    lw_fail(w, "the LLVM backend cannot lower ZIR instruction %d", in->op);
+}
+
+// ---- Functions and globals ----
+
+// Gives each definition its own unit that a static link drops when unused, like
+// -ffunction-sections/-fdata-sections: an ELF section `.<kind>.<name>` for
+// `--gc-sections`, or a COFF comdat (section `.text$<name>`) for `--gc-sections`
+// and `/OPT:REF`. Mach-O objects already split at symbols for `-dead_strip`.
+static void place_symbol(LW *w, int gv, ZSym *s, const char *kind) {
+    if (s->linkage == ZL_LINKONCE || s->linkage == ZL_PRIVATE) return;
+    if (w->objfmt == OBJ_COFF) {
+        bc_set_comdat(w->b, gv, BC_NODUPLICATES);
+        return;
+    }
+    if (w->objfmt != OBJ_ELF) return;
+    bc_set_section(w->b, gv, bc_section(w->b, zir_fmt(w->m, ".%s.%s", kind, s->name)));
+}
+
+// The C-ABI entry of a function with a `.fast` entry: forwards its arguments.
+static void gen_wrapper(LW *w, int symi) {
+    ZMod *m = w->m;
+    BcMod *b = w->b;
+    ZSym *s = &m->syms[symi];
+    ZSig *sig = &m->sigs[s->sig];
+    ZSigAbi *sa = abi_sig(&w->at, s->sig);
+    ZSigAbi *fa = &w->fast_sa[symi];
+    w->entry = bc_func_begin(b, w->sym_gv[symi]);
+    int total = abi_count(&sa->ret, sa->params, sig->nparams);
+    int n = abi_count(&fa->ret, fa->params, sig->nparams);
+    int *tys = (int *)zir_alloc(m, (size_t)(n + 1) * sizeof(int));
+    BcAttrs *attrs = (BcAttrs *)zir_alloc(m, (size_t)(n + 1) * sizeof(BcAttrs));
+    int *ops = (int *)zir_alloc(m, (size_t)(n + 1) * sizeof(int));
+    abi_params(w, &fa->ret, fa->params, sig->nparams, 0, tys, attrs);
+    int skip = total - n;
+    for (int i = 0; i < n; i++) ops[i] = bc_arg(b, skip + i);
+    int fnty = bc_fn_type(b, ret_type(w, &fa->ret), tys, n, 0);
+    BcAttrs ra = ret_attrs(&fa->ret);
+    int r = bc_call_cc(b, fnty, w->fast_gv[symi], ops, n, bc_attr_list(b, 0, &ra, attrs, n), BCC_FAST);
+    bc_ret(b, ret_type(w, &fa->ret) == b->t_void ? 0 : r);
+    bc_func_end(b);
+}
+
+static void gen_function(LW *w, int symi) {
+    ZMod *m = w->m;
+    BcMod *b = w->b;
+    ZSym *s = &m->syms[symi];
+    ZFunc *f = s->fn;
+    ZSig *sig = &m->sigs[s->sig];
+    int fast = w->fast_gv && w->fast_gv[symi];
+    ZSigAbi *sa = fast ? &w->fast_sa[symi] : abi_sig(&w->at, s->sig);
+    w->f = f;
+    w->sig = sig;
+    w->fn_ret = &sa->ret;
+    w->entry = bc_func_begin(b, fast ? w->fast_gv[symi] : w->sym_gv[symi]);
+    w->param_val = (int *)zir_alloc(m, (size_t)(sig->nparams + 1) * sizeof(int));
+    w->tmp_val = (int *)zir_alloc(m, (size_t)(f->ntemps + 1) * sizeof(int));
+    w->alloca_val = (int *)zir_alloc(m, (size_t)(f->nallocas + 1) * sizeof(int));
+    int maxl = 0;
+    for (size_t k = 0; k < f->n; k++) {
+        if (f->insts[k].op == ZI_LABEL && f->insts[k].t1 > maxl) maxl = f->insts[k].t1;
+    }
+    w->nlabels = maxl + 1;
+    w->label_bb = (int *)zir_alloc(m, (size_t)(maxl + 1) * sizeof(int));
+    int first_bb = -1;
+    for (size_t k = 0; k < f->n; k++) {
+        if (f->insts[k].op != ZI_LABEL) continue;
+        int bb = bc_block(b);
+        if (first_bb < 0) first_bb = bb;
+        w->label_bb[f->insts[k].t1] = bb + 1;
+    }
+    for (int a = 0; a < f->nallocas; a++) {
+        w->alloca_val[a] = bc_alloca(b, bytes_ty(w, f->allocas[a].size), i32c(w, 1), f->allocas[a].align);
+    }
+    int k = 0;
+    w->sret = 0;
+    if (sa->ret.kind == ABI_MEMORY) w->sret = bc_arg(b, k++);
+    for (int i = 0; i < sig->nparams; i++) {
+        ZAbi *a = &sa->params[i];
+        if (a->kind == ABI_DIRECT || a->kind == ABI_MEMORY) {
+            w->param_val[i] = bc_arg(b, k++);
+        } else if (a->kind == ABI_INDIRECT) {
+            int arg = bc_arg(b, k++);
+            w->param_val[i] = a->sty >= 0 ? bc_load(b, lty(w, a->sty), arg, a->align, 0) : arg;
+        } else if (a->kind == ABI_IGNORE) {
+            int ty = zt_is_agg(m, sig->params[i]) ? b->t_ptr : lty(w, sig->params[i]);
+            w->param_val[i] = bc_undef(b, ty);
+        } else {
+            long long extent = abi_extent(a);
+            long long size = extent < 1 ? 1 : extent;
+            long long align = a->align < 8 ? 8 : a->align;
+            int addr = bc_alloca(b, bytes_ty(w, size), i32c(w, 1), align);
+            w->param_val[i] = addr;
+            for (int p = 0; p < a->pieces; p++) {
+                int at = gep(w, addr, a->piece_off[p]);
+                bc_store(b, bc_arg(b, k++), at, abi_piece_align(align, a->piece_off[p]), 0);
+            }
+        }
+    }
+    for (size_t i = 0; i < f->n && !w->error; i++) gen_inst(w, &f->insts[i]);
+    bc_set_block(b, w->entry);
+    if (first_bb >= 0) bc_br(b, first_bb);
+    else bc_unreachable(b);
+    bc_func_end(b);
+    w->f = null;
+    if (fast && w->taken[symi]) gen_wrapper(w, symi);
+}
+
+static int all_zero(const unsigned char *bytes, long long n) {
+    for (long long i = 0; i < n; i++) {
+        if (bytes[i]) return 0;
+    }
+    return 1;
+}
+
+// A global's LLVM type: its bytes, or a packed struct of byte runs and pointers.
+static int global_type(LW *w, ZSym *s) {
+    if (s->nrel == 0) return bytes_ty(w, s->size);
+    int *elems = (int *)zir_alloc(w->m, (size_t)(2 * s->nrel + 2) * sizeof(int));
+    int n = 0;
+    long long pos = 0;
+    for (int i = 0; i <= s->nrel; i++) {
+        long long end = i < s->nrel ? s->relocs[i].off : s->size;
+        if (end > pos) elems[n++] = bytes_ty(w, end - pos);
+        if (i < s->nrel) {
+            elems[n++] = w->b->t_ptr;
+            pos = end + w->m->ptr_size;
+        }
+    }
+    return bc_struct(w->b, elems, n, 1);
+}
+
+static void gen_global(LW *w, int symi) {
+    ZMod *m = w->m;
+    BcMod *b = w->b;
+    ZSym *s = &m->syms[symi];
+    int gv = w->sym_gv[symi];
+    int init;
+    if (s->nrel == 0) {
+        init = bc_const_bytes(b, s->bytes, s->size);
+    } else {
+        int *elems = (int *)zir_alloc(m, (size_t)(2 * s->nrel + 2) * sizeof(int));
+        int n = 0;
+        long long pos = 0;
+        for (int i = 0; i <= s->nrel; i++) {
+            long long end = i < s->nrel ? s->relocs[i].off : s->size;
+            if (end > pos) elems[n++] = bc_const_bytes(b, s->bytes + pos, end - pos);
+            if (i < s->nrel) {
+                ZReloc *r = &s->relocs[i];
+                int target = sym_ref(w, r->sym);
+                elems[n++] = r->addend == 0 ? target : bc_const_gep_i8(b, target, r->addend);
+                pos = end + m->ptr_size;
+            }
+        }
+        init = bc_const_aggregate(b, global_type(w, s), elems, n);
+    }
+    bc_global_init(b, gv, init);
+    if (s->linkage == ZL_PRIVATE && s->is_const) bc_global_unnamed_addr(b, gv);
+    if (!s->tls) place_symbol(w, gv, s, s->nrel == 0 && all_zero(s->bytes, s->size) ? "bss" :
+                                       s->is_const ? (s->nrel ? "data.rel.ro" : "rodata") : "data");
+}
+
+// Lowers a verified ZIR module to LLVM bitcode. Returns a heap buffer of
+// *size_out bytes, or null with *error_out (heap allocated) set.
+unsigned char *zir_to_llvm(ZMod *m, int llvm_major, int opt_level, size_t *size_out, char **error_out) {
+    *error_out = null;
+    *size_out = 0;
+    int abi = abi_target(m->triple);
+    if (abi < 0) {
+        StrBuf msg; msg.init();
+        zir_buf_fmt(&msg, "the LLVM backend has no C calling convention for target '%s' (supported: x86-64 System V and Windows, AArch64 Linux/ELF and Apple, RISC-V 64, i386 System V, 32-bit ARM, wasm32); use backend = \"c\"", m->triple);
+        *error_out = msg.take();
+        return null;
+    }
+    LW lw;
+    c::memset(&lw, 0, sizeof(LW));
+    LW *w = &lw;
+    w->m = m;
+    w->b = bc_new(m->triple, m->source_name);
+    w->abi = abi;
+    w->objfmt = abi_objfmt(m->triple);
+    abi_init(&w->at, m, abi);
+    w->llvm_major = llvm_major;
+    w->sym_gv = (int *)zir_alloc(m, (size_t)(m->nsyms + 1) * sizeof(int));
+    if (opt_level >= 3) {
+        w->fast_gv = (int *)zir_alloc(m, (size_t)(m->nsyms + 1) * sizeof(int));
+        w->fast_sa = (ZSigAbi *)zir_alloc(m, (size_t)(m->nsyms + 1) * sizeof(ZSigAbi));
+        w->taken = ipa_address_taken(m);
+    }
+    for (int o = 0; o < m->norder; o++) {
+        int i = m->order[o];
+        ZSym *s = &m->syms[i];
+        if (s->is_func) {
+            int fast = fast_eligible(w, s);
+            if (!fast || w->taken[i]) {
+                w->sym_gv[i] = declare_function(w, s, 1);
+                place_symbol(w, w->sym_gv[i], s, "text");
+            }
+            if (fast) w->fast_gv[i] = declare_fast(w, i);
+        } else {
+            w->sym_gv[i] = bc_global(w->b, s->name, global_type(w, s), linkage_code(s), s->align, s->tls,
+                                     s->linkage == ZL_PRIVATE && s->is_const);
+        }
+    }
+    for (int i = 0; i < m->nsyms; i++) {
+        ZSym *s = &m->syms[i];
+        if (!s->defined && s->referenced) sym_ref(w, i);
+    }
+    for (int o = 0; o < m->norder && !w->error; o++) {
+        int i = m->order[o];
+        if (m->syms[i].is_func) gen_function(w, i);
+        else gen_global(w, i);
+    }
+    unsigned char *result = null;
+    if (w->error) *error_out = w->error;
+    else result = bc_write(w->b, size_out);
+    bc_free(w->b);
+    if (w->intrinsics) z::free(w->intrinsics);
+    if (w->taken) c::free(w->taken);
+    return result;
+}

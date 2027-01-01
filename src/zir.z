@@ -1,0 +1,1352 @@
+ns zc::zir;
+
+// ZIR: zc's backend-neutral intermediate representation.
+//
+// The typed front end (front/lower.z) lowers checked Z into ZIR, and
+// zir_front.z adds the C header functions a module calls. Both backends
+// consume ZIR: zir_llvm.z emits LLVM IR and zir_c.z emits self-contained C.
+// Keeping all C semantics (implicit conversions, integer promotions, layouts,
+// initializers, control flow) in one lowering step is what makes the
+// backends agree on behavior.
+//
+// ZIR is target resolved and deliberately small:
+//   * scalar types are integers (i1/i8/i16/i32/i64/i128), floats (f32/f64/f80)
+//     and an opaque pointer; signedness lives in the operations, like LLVM;
+//   * aggregates (records and arrays) only live in memory and are always
+//     handled through their address; they appear as types only for layout and
+//     in function signatures (by-value parameters and returns);
+//   * a function body is a flat list of instructions split into blocks by
+//     labels; every block ends with exactly one terminator. Values are SSA
+//     temporaries without phi nodes: control-flow merges go through memory;
+//   * globals are a byte image plus relocations (pointer-sized slots holding
+//     the address of another symbol plus an addend).
+
+cdep "stdio.h";
+cdep "stdarg.h";
+cdep "stdlib.h";
+cdep "string.h";
+
+import z;
+import z::string;
+import zc::mangle as ::;
+
+// Constants shared by the ZIR modules (exported: importers use them unqualified via `import ... as ::`).
+// Type kinds
+#Xdefine ZT_VOID       0
+#Xdefine ZT_INT        1
+#Xdefine ZT_FLOAT      2
+#Xdefine ZT_PTR        3
+#Xdefine ZT_ARRAY      4
+#Xdefine ZT_RECORD     5
+#Xdefine ZT_VEC        6     // native optimizer only: `count` lanes of scalar `elem`, at most 16 bytes
+
+// Value kinds
+#Xdefine ZV_NONE       0
+#Xdefine ZV_TMP        1
+#Xdefine ZV_INT        2
+#Xdefine ZV_FLT        3
+#Xdefine ZV_NULL       4
+#Xdefine ZV_GLOBAL     5
+#Xdefine ZV_PARAM      6
+#Xdefine ZV_ALLOCA     7
+#Xdefine ZV_UNDEF      8
+
+// Instructions
+#Xdefine ZI_LABEL      0
+#Xdefine ZI_BIN        1
+#Xdefine ZI_FNEG       2
+#Xdefine ZI_CMP        3
+#Xdefine ZI_CAST       4
+#Xdefine ZI_LOAD       5
+#Xdefine ZI_STORE      6
+#Xdefine ZI_PTRADD     7
+#Xdefine ZI_MEMCPY     8
+#Xdefine ZI_MEMSET     9
+#Xdefine ZI_CALL       10
+#Xdefine ZI_VASTART    11
+#Xdefine ZI_VAEND      12
+#Xdefine ZI_VACOPY     13
+#Xdefine ZI_VAARG      14
+#Xdefine ZI_INTRIN     15
+#Xdefine ZI_DYNALLOCA  16
+#Xdefine ZI_BR         17
+#Xdefine ZI_CONDBR     18
+#Xdefine ZI_SWITCH     19
+#Xdefine ZI_RET        20
+#Xdefine ZI_RETAGG     21
+#Xdefine ZI_UNREACHABLE 22
+#Xdefine ZI_ATOMIC     23     // sub: ZA_*; a = address, b = operand / expected, c = desired;
+                              // imm = ordering, imm2 = failure ordering | weak << 8
+// Vector operations, created only by the native optimizer (ZT_VEC values
+// also flow through ZI_BIN, ZI_CAST, ZI_LOAD and ZI_STORE lane by lane).
+#Xdefine ZI_VSPLAT     24     // dst = every lane set to scalar a
+#Xdefine ZI_VREDUCE    25     // dst = the lanes of a combined with sub (ZB_ADD)
+#Xdefine ZI_SELECT     26     // dst = a (i1) ? b : c; integer or pointer ty; native optimizer only
+
+// Atomic operations (ZI_ATOMIC sub). Every one but store and fence yields the old value.
+#Xdefine ZA_LOAD       0
+#Xdefine ZA_STORE      1
+#Xdefine ZA_XCHG       2
+#Xdefine ZA_ADD        3
+#Xdefine ZA_SUB        4
+#Xdefine ZA_AND        5
+#Xdefine ZA_OR         6
+#Xdefine ZA_XOR        7
+#Xdefine ZA_NAND       8
+#Xdefine ZA_CMPXCHG    9
+#Xdefine ZA_FENCE      10
+
+// Memory orderings (the values of GCC's __ATOMIC_*). The frontend only emits
+// orderings valid for the operation; consume is emitted as acquire.
+#Xdefine ZO_RELAXED    0
+#Xdefine ZO_CONSUME    1
+#Xdefine ZO_ACQUIRE    2
+#Xdefine ZO_RELEASE    3
+#Xdefine ZO_ACQ_REL    4
+#Xdefine ZO_SEQ_CST    5
+
+// Binary operators
+#Xdefine ZB_ADD        0
+#Xdefine ZB_SUB        1
+#Xdefine ZB_MUL        2
+#Xdefine ZB_SDIV       3
+#Xdefine ZB_UDIV       4
+#Xdefine ZB_SREM       5
+#Xdefine ZB_UREM       6
+#Xdefine ZB_SHL        7
+#Xdefine ZB_LSHR       8
+#Xdefine ZB_ASHR       9
+#Xdefine ZB_AND        10
+#Xdefine ZB_OR         11
+#Xdefine ZB_XOR        12
+#Xdefine ZB_FADD       13
+#Xdefine ZB_FSUB       14
+#Xdefine ZB_FMUL       15
+#Xdefine ZB_FDIV       16
+// High half of the 128-bit product of two i64 (emitted by the native
+// optimizer only; the LLVM and C backends never see them)
+#Xdefine ZB_UMULH      17
+#Xdefine ZB_SMULH      18
+// Rotate an i32/i64 right by a constant 1..bits-1 (native optimizer only)
+#Xdefine ZB_ROTR       19
+
+// Comparison predicates
+#Xdefine ZC_EQ         0
+#Xdefine ZC_NE         1
+#Xdefine ZC_SLT        2
+#Xdefine ZC_SLE        3
+#Xdefine ZC_SGT        4
+#Xdefine ZC_SGE        5
+#Xdefine ZC_ULT        6
+#Xdefine ZC_ULE        7
+#Xdefine ZC_UGT        8
+#Xdefine ZC_UGE        9
+#Xdefine ZC_OEQ        10
+#Xdefine ZC_UNE        11
+#Xdefine ZC_OLT        12
+#Xdefine ZC_OLE        13
+#Xdefine ZC_OGT        14
+#Xdefine ZC_OGE        15
+
+// Casts
+#Xdefine ZK_TRUNC      0
+#Xdefine ZK_ZEXT       1
+#Xdefine ZK_SEXT       2
+#Xdefine ZK_FPTOSI     3
+#Xdefine ZK_FPTOUI     4
+#Xdefine ZK_SITOFP     5
+#Xdefine ZK_UITOFP     6
+#Xdefine ZK_FPEXT      7
+#Xdefine ZK_FPTRUNC    8
+#Xdefine ZK_PTRTOINT   9
+#Xdefine ZK_INTTOPTR   10
+
+// Intrinsics
+#Xdefine ZN_BSWAP      0
+#Xdefine ZN_CTLZ       1
+#Xdefine ZN_CTTZ       2
+#Xdefine ZN_CTPOP      3
+#Xdefine ZN_TRAP       4
+#Xdefine ZN_STACKSAVE  5      // dst = current stack pointer
+#Xdefine ZN_STACKRESTORE 6    // a = pointer from stacksave
+
+// Linkage
+#Xdefine ZL_EXTERNAL   0
+#Xdefine ZL_INTERNAL   1
+#Xdefine ZL_LINKONCE   2
+#Xdefine ZL_PRIVATE    3
+
+// Argument extension in signatures (needed by C ABIs for small integers).
+#Xdefine ZE_NONE       0
+#Xdefine ZE_SEXT       1
+#Xdefine ZE_ZEXT       2
+#Xdefine ZE_BOOL       3      // _Bool: zero extended
+#Xdefine ZE_SEXT32     4      // 32-bit signed int: extended only by 64-bit-register ABIs (RV64)
+#Xdefine ZE_ZEXT32     5      // 32-bit unsigned int: likewise (RV64 sign extends these too)
+
+using namespace z;
+using namespace zc;
+
+struct ZArena {
+    ZArena *next;
+    size_t used;
+    size_t size;
+};
+
+struct ZField {
+    long long off;     // byte offset in the record
+    int ty;
+    int bit_off;       // bitfields: first bit relative to `off`
+    int bit_width;     // 0 when not a bitfield
+};
+
+struct ZType {
+    int kind;
+    int bits;          // ZT_INT / ZT_FLOAT
+    long long size;
+    long long align;
+    int elem;          // ZT_ARRAY
+    long long count;   // ZT_ARRAY
+    ZField *fields;    // ZT_RECORD
+    int nfields;
+    int is_union;
+    int complete;      // records: fields have been filled in
+    const char *name;  // records: C spelling, for diagnostics and printing
+};
+
+struct ZSig {
+    int ret;
+    int ret_ext;
+    int *params;
+    int *exts;
+    int nparams;
+    int variadic;
+    int noproto;       // K&R declaration without a prototype
+};
+
+struct ZV {
+    int k;
+    int ty;
+    long long n;       // temp/param/alloca/symbol index, or integer value
+    double f;          // ZV_FLT
+};
+
+struct ZInst {
+    int op;
+    int sub;
+    int ty;            // result type (or stored/loaded type)
+    int dst;           // result temp, -1 when none
+    ZV a;
+    ZV b;
+    ZV c;
+    long long imm;
+    long long imm2;
+    int vol;
+    int sig;
+    ZV *args;
+    int *argty;
+    int nargs;
+    long long *case_vals;
+    int *case_blocks;
+    int ncases;
+    int t1;
+    int t2;
+    unsigned int line; // source line for diagnostics (0 = unknown)
+};
+
+struct ZAlloca {
+    long long size;
+    long long align;
+    int promo;         // set by zir_opt: only accessed as one scalar type, address never escapes
+    int novec;         // native optimizer: induction variable of an already vectorized loop
+};
+
+struct ZFunc {
+    ZInst *insts;
+    size_t n;
+    size_t cap;
+    int *temp_ty;
+    int ntemps;
+    int captemps;
+    ZAlloca *allocas;
+    int nallocas;
+    int capallocas;
+    int nblocks;
+    int owned;         // insts is a malloc'd buffer owned by the function (else arena)
+    int listed;        // on the module's owned_fns list
+    ZFunc *next_owned;
+};
+
+struct ZReloc {
+    long long off;
+    int sym;
+    long long addend;
+};
+
+struct ZSym {
+    char *name;
+    int is_func;
+    int linkage;
+    int defined;
+    int referenced;
+    int sig;           // functions
+    long long size;    // variables
+    long long align;
+    int tls;
+    int is_const;
+    unsigned char *bytes;
+    ZReloc *relocs;
+    int nrel;
+    int caprel;
+    ZFunc *fn;
+};
+
+struct ZMod {
+    ZArena *arena;
+    ZFunc *owned_fns;  // functions whose insts are malloc'd (freed with the module)
+    char *triple;
+    char *source_name;
+    int darwin;
+    int ptr_size;      // bytes in a pointer (and in a relocation slot): 8 or 4
+    int align64;       // alignment of i64 and f64 (4 on i386)
+    int f80_size;      // storage of an x87 long double: 16 on x86-64, 12 on i386
+    int f80_align;
+    ZType *types;
+    int ntypes;
+    int captypes;
+    ZSig *sigs;
+    int nsigs;
+    int capsigs;
+    ZSym *syms;
+    int nsyms;
+    int capsyms;
+    long long *sym_hash;
+    size_t sym_hash_cap;
+    int *order;        // definition order of symbols
+    int norder;
+    int caporder;
+};
+
+static void zir_oom() {
+    c::fprintf(c::stderr, "zc: out of memory\n");
+    c::abort();
+}
+
+// ---- Arena ----
+
+// Like zir_alloc, but the memory is not zeroed.
+void *zir_alloc_raw(ZMod *m, size_t size) {
+    size = (size + 15) & ~((size_t)15);
+    ZArena *block = m->arena;
+    if (!block || block->used + size > block->size) {
+        size_t cap = size > 1048576 ? size : 1048576;
+        ZArena *fresh = (ZArena *)z::malloc(sizeof(ZArena) + 16 + cap);
+        if (!fresh) zir_oom();
+        fresh->next = block;
+        fresh->used = 0;
+        fresh->size = cap;
+        m->arena = fresh;
+        block = fresh;
+    }
+    char *base = (char *)block + ((sizeof(ZArena) + 15) & ~((size_t)15));
+    void *out = base + block->used;
+    block->used += size;
+    return out;
+}
+
+void *zir_alloc(ZMod *m, size_t size) {
+    void *out = zir_alloc_raw(m, size);
+    c::memset(out, 0, size);
+    return out;
+}
+
+char *zir_strdup(ZMod *m, const char *text) {
+    size_t n = c::strlen(text);
+    char *out = (char *)zir_alloc(m, n + 1);
+    c::memcpy(out, text, n + 1);
+    return out;
+}
+
+char *zir_fmt(ZMod *m, const char *fmt, ...) {
+    char small[256];
+    c::va_list ap;
+    c::va_start(ap, fmt);
+    int n = c::vsnprintf(small, sizeof(small), fmt, ap);
+    c::va_end(ap);
+    char *out = (char *)zir_alloc(m, (size_t)n + 1);
+    if (n < (int)sizeof(small)) {
+        c::memcpy(out, small, (size_t)n + 1);
+        return out;
+    }
+    c::va_start(ap, fmt);
+    c::vsnprintf(out, (size_t)n + 1, fmt, ap);
+    c::va_end(ap);
+    return out;
+}
+
+void zir_buf_fmt(StrBuf *buf, const char *fmt, ...) {
+    char small[512];
+    c::va_list ap;
+    c::va_start(ap, fmt);
+    int n = c::vsnprintf(small, sizeof(small), fmt, ap);
+    c::va_end(ap);
+    if (n < (int)sizeof(small)) {
+        buf.push(small);
+        return;
+    }
+    char *big = (char *)z::malloc((size_t)n + 1);
+    if (!big) zir_oom();
+    c::va_start(ap, fmt);
+    c::vsnprintf(big, (size_t)n + 1, fmt, ap);
+    c::va_end(ap);
+    buf.push(big);
+    z::free(big);
+}
+
+// Grows an arena array of `elem` sized items so it holds at least len + 1.
+static void *zir_grow(ZMod *m, void *items, int len, int *cap, size_t elem) {
+    if (len < *cap) return items;
+    int next = *cap ? *cap * 2 : 16;
+    void *fresh = zir_alloc(m, (size_t)next * elem);
+    if (len) c::memcpy(fresh, items, (size_t)len * elem);
+    *cap = next;
+    return fresh;
+}
+
+// Pointer size of a target triple: 4 for the 32-bit architectures ZIR
+// supports (i386, 32-bit ARM, wasm32, riscv32), else 8.
+int zir_triple_ptr_size(const char *triple) {
+    if (!triple) return 8;
+    const char *const narrow[] = {"i386", "i486", "i586", "i686", "arm-", "armv", "armel", "armhf", "thumb", "wasm32", "riscv32"};
+    for (size_t i = 0; i < sizeof(narrow) / sizeof(narrow[0]); i++) {
+        if (c::strncmp(triple, narrow[i], c::strlen(narrow[i])) == 0) return 4;
+    }
+    return 8;
+}
+
+// i386 System V: i64, f64 and x87 long double are only 4-byte aligned.
+int zir_triple_is_i386(const char *triple) {
+    return triple && (c::strncmp(triple, "i386", 4) == 0 || c::strncmp(triple, "i486", 4) == 0 ||
+                      c::strncmp(triple, "i586", 4) == 0 || c::strncmp(triple, "i686", 4) == 0);
+}
+
+ZMod *zir_module_new(const char *triple, const char *source_name) {
+    ZMod *m = (ZMod *)z::malloc(sizeof(ZMod));
+    if (!m) zir_oom();
+    c::memset(m, 0, sizeof(ZMod));
+    m->triple = zir_strdup(m, triple ? triple : "");
+    m->source_name = zir_strdup(m, source_name ? source_name : "");
+    m->darwin = c::strstr(m->triple, "apple") != null;
+    m->ptr_size = zir_triple_ptr_size(m->triple);
+    int i386 = zir_triple_is_i386(m->triple);
+    int win = c::strstr(m->triple, "windows") != null || c::strstr(m->triple, "mingw") != null;
+    m->align64 = i386 && !win ? 4 : 8;
+    m->f80_size = i386 ? 12 : 16;
+    m->f80_align = i386 ? 4 : 16;
+    return m;
+}
+
+void zir_module_free(ZMod *m) {
+    if (!m) return;
+    if (m->sym_hash) z::free(m->sym_hash);
+    for (ZFunc *f = m->owned_fns; f; f = f->next_owned) {
+        if (f->owned) z::free(f->insts);
+    }
+    ZArena *block = m->arena;
+    while (block) {
+        ZArena *next = block->next;
+        z::free(block);
+        block = next;
+    }
+    z::free(m);
+}
+
+// ---- Types ----
+
+static int zir_add_type(ZMod *m, ZType t) {
+    m->types = (ZType *)zir_grow(m, m->types, m->ntypes, &m->captypes, sizeof(ZType));
+    m->types[m->ntypes] = t;
+    return m->ntypes++;
+}
+
+static int zir_find_scalar(ZMod *m, int kind, int bits) {
+    for (int i = 0; i < m->ntypes; i++) {
+        ZType *t = &m->types[i];
+        if (t->kind == kind && t->bits == bits && kind != ZT_ARRAY && kind != ZT_RECORD) return i;
+    }
+    return -1;
+}
+
+static int zir_scalar(ZMod *m, int kind, int bits, long long size, long long align) {
+    int found = zir_find_scalar(m, kind, bits);
+    if (found >= 0) return found;
+    ZType t;
+    c::memset(&t, 0, sizeof(ZType));
+    t.kind = kind;
+    t.bits = bits;
+    t.size = size;
+    t.align = align;
+    t.complete = 1;
+    return zir_add_type(m, t);
+}
+
+int zt_void(ZMod *m) {
+    return zir_scalar(m, ZT_VOID, 0, 0, 1);
+}
+
+// Integer type of `bits` (1, 8, 16, 32, 64 or 128). i128 is 16-byte aligned.
+int zt_int(ZMod *m, int bits) {
+    long long size = bits == 1 ? 1 : bits / 8;
+    long long align = size > 16 ? 16 : size;
+    if (bits == 64) align = m->align64;
+    return zir_scalar(m, ZT_INT, bits, size, align);
+}
+
+// Float of `bits` (32, 64, 80 or 128). The fp80 storage size is the target's
+// long double size (16 on x86-64, 12 on i386); 128 is IEEE quad.
+int zt_float(ZMod *m, int bits) {
+    if (bits == 80) return zir_scalar(m, ZT_FLOAT, bits, m->f80_size, m->f80_align);
+    long long size = bits / 8;
+    return zir_scalar(m, ZT_FLOAT, bits, size, bits == 64 ? m->align64 : size);
+}
+
+int zt_ptr(ZMod *m) {
+    return zir_scalar(m, ZT_PTR, m->ptr_size * 8, m->ptr_size, m->ptr_size);
+}
+
+// The pointer-sized integer (offsets, sizes, pointer differences).
+int zt_iptr(ZMod *m) {
+    return zt_int(m, m->ptr_size * 8);
+}
+
+int zt_array(ZMod *m, int elem, long long count) {
+    for (int i = 0; i < m->ntypes; i++) {
+        ZType *t = &m->types[i];
+        if (t->kind == ZT_ARRAY && t->elem == elem && t->count == count) return i;
+    }
+    ZType t;
+    c::memset(&t, 0, sizeof(ZType));
+    t.kind = ZT_ARRAY;
+    t.elem = elem;
+    t.count = count;
+    t.size = m->types[elem].size * count;
+    t.align = m->types[elem].align;
+    t.complete = 1;
+    return zir_add_type(m, t);
+}
+
+// A new record; its fields are set later with zir_record_set_fields so that
+// self-referential layouts can be built.
+// Vector of `lanes` values of scalar type `elem` (native optimizer only).
+int zt_vec(ZMod *m, int elem, int lanes) {
+    for (int i = 0; i < m->ntypes; i++) {
+        ZType *t = &m->types[i];
+        if (t->kind == ZT_VEC && t->elem == elem && t->count == lanes) return i;
+    }
+    ZType t;
+    c::memset(&t, 0, sizeof(ZType));
+    t.kind = ZT_VEC;
+    t.elem = elem;
+    t.count = lanes;
+    t.size = m->types[elem].size * lanes;
+    t.align = t.size;
+    t.complete = 1;
+    return zir_add_type(m, t);
+}
+
+// Lane type of a vector, else `ty` itself.
+int zt_lane(ZMod *m, int ty) {
+    return m->types[ty].kind == ZT_VEC ? m->types[ty].elem : ty;
+}
+
+int zt_record_new(ZMod *m, const char *name, long long size, long long align, int is_union) {
+    ZType t;
+    c::memset(&t, 0, sizeof(ZType));
+    t.kind = ZT_RECORD;
+    t.size = size;
+    t.align = align < 1 ? 1 : align;
+    t.is_union = is_union;
+    t.name = zir_strdup(m, name ? name : "");
+    return zir_add_type(m, t);
+}
+
+void zt_record_set_fields(ZMod *m, int rec, ZField *fields, int n) {
+    ZField *copy = (ZField *)zir_alloc(m, (size_t)(n + 1) * sizeof(ZField));
+    if (n) c::memcpy(copy, fields, (size_t)n * sizeof(ZField));
+    m->types[rec].fields = copy;
+    m->types[rec].nfields = n;
+    m->types[rec].complete = 1;
+}
+
+ZType *zt_get(ZMod *m, int ty) {
+    return &m->types[ty];
+}
+
+int zt_is_scalar(ZMod *m, int ty) {
+    int k = m->types[ty].kind;
+    return k == ZT_INT || k == ZT_FLOAT || k == ZT_PTR;
+}
+
+int zt_is_agg(ZMod *m, int ty) {
+    int k = m->types[ty].kind;
+    return k == ZT_ARRAY || k == ZT_RECORD;
+}
+
+// ---- Signatures ----
+
+int zir_sig(ZMod *m, int ret, int ret_ext, const int *params, const int *exts, int n, int variadic, int noproto) {
+    for (int i = 0; i < m->nsigs; i++) {
+        ZSig *s = &m->sigs[i];
+        if (s->ret != ret || s->ret_ext != ret_ext || s->nparams != n || s->variadic != variadic ||
+            s->noproto != noproto) {
+            continue;
+        }
+        int same = 1;
+        for (int j = 0; j < n && same; j++) {
+            if (s->params[j] != params[j] || s->exts[j] != exts[j]) same = 0;
+        }
+        if (same) return i;
+    }
+    m->sigs = (ZSig *)zir_grow(m, m->sigs, m->nsigs, &m->capsigs, sizeof(ZSig));
+    ZSig *s = &m->sigs[m->nsigs];
+    s->ret = ret;
+    s->ret_ext = ret_ext;
+    s->nparams = n;
+    s->variadic = variadic;
+    s->noproto = noproto;
+    s->params = (int *)zir_alloc(m, (size_t)(n + 1) * sizeof(int));
+    s->exts = (int *)zir_alloc(m, (size_t)(n + 1) * sizeof(int));
+    for (int j = 0; j < n; j++) {
+        s->params[j] = params[j];
+        s->exts[j] = exts[j];
+    }
+    return m->nsigs++;
+}
+
+// ---- Symbols ----
+
+static unsigned long long zir_hash(const char *name) {
+    unsigned long long h = 1469598103934665603ULL;
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+        h ^= *p;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void zir_rehash(ZMod *m) {
+    size_t cap = m->sym_hash_cap ? m->sym_hash_cap * 2 : 1024;
+    long long *table = (long long *)z::malloc(cap * sizeof(long long));
+    if (!table) zir_oom();
+    for (size_t i = 0; i < cap; i++) table[i] = -1;
+    for (int i = 0; i < m->nsyms; i++) {
+        size_t slot = (size_t)(zir_hash(m->syms[i].name) & (cap - 1));
+        while (table[slot] >= 0) slot = (slot + 1) & (cap - 1);
+        table[slot] = i;
+    }
+    if (m->sym_hash) z::free(m->sym_hash);
+    m->sym_hash = table;
+    m->sym_hash_cap = cap;
+}
+
+int zir_sym_find(ZMod *m, const char *name) {
+    if (!m->sym_hash_cap) return -1;
+    size_t slot = (size_t)(zir_hash(name) & (m->sym_hash_cap - 1));
+    while (m->sym_hash[slot] >= 0) {
+        if (c::strcmp(m->syms[m->sym_hash[slot]].name, name) == 0) return (int)m->sym_hash[slot];
+        slot = (slot + 1) & (m->sym_hash_cap - 1);
+    }
+    return -1;
+}
+
+// Returns the symbol called `name`, creating an undefined one if needed.
+int zir_sym_get(ZMod *m, const char *name, int is_func) {
+    int found = zir_sym_find(m, name);
+    if (found >= 0) return found;
+    if ((size_t)(m->nsyms + 1) * 2 > m->sym_hash_cap) zir_rehash(m);
+    m->syms = (ZSym *)zir_grow(m, m->syms, m->nsyms, &m->capsyms, sizeof(ZSym));
+    ZSym *s = &m->syms[m->nsyms];
+    c::memset(s, 0, sizeof(ZSym));
+    s->name = zir_strdup(m, name);
+    s->is_func = is_func;
+    s->sig = -1;
+    s->align = 1;
+    size_t slot = (size_t)(zir_hash(name) & (m->sym_hash_cap - 1));
+    while (m->sym_hash[slot] >= 0) slot = (slot + 1) & (m->sym_hash_cap - 1);
+    m->sym_hash[slot] = m->nsyms;
+    return m->nsyms++;
+}
+
+// Marks a symbol as defined here and records the definition order.
+void zir_sym_define(ZMod *m, int sym) {
+    m->syms[sym].defined = 1;
+    m->order = (int *)zir_grow(m, m->order, m->norder, &m->caporder, sizeof(int));
+    m->order[m->norder++] = sym;
+}
+
+// Gives variable `sym` a zero-filled byte image of `size` bytes.
+void zir_var_init(ZMod *m, int sym, long long size, long long align) {
+    ZSym *s = &m->syms[sym];
+    s->size = size < 0 ? 0 : size;
+    s->align = align < 1 ? 1 : align;
+    s->bytes = (unsigned char *)zir_alloc(m, (size_t)s->size + 16);
+}
+
+void zir_var_reloc(ZMod *m, int sym, long long off, int target, long long addend) {
+    ZSym *s = &m->syms[sym];
+    if (s->nrel == s->caprel) {
+        int cap = s->caprel ? s->caprel * 2 : 8;
+        ZReloc *items = (ZReloc *)zir_alloc(m, (size_t)cap * sizeof(ZReloc));
+        if (s->nrel) c::memcpy(items, s->relocs, (size_t)s->nrel * sizeof(ZReloc));
+        s->relocs = items;
+        s->caprel = cap;
+    }
+    s->relocs[s->nrel].off = off;
+    s->relocs[s->nrel].sym = target;
+    s->relocs[s->nrel].addend = addend;
+    s->nrel++;
+    m->syms[target].referenced = 1;
+}
+
+// Sorts relocations by offset and drops all but the last write to a slot.
+void zir_var_finish(ZMod *m, int sym) {
+    ZSym *s = &m->syms[sym];
+    for (int i = 1; i < s->nrel; i++) {
+        ZReloc key = s->relocs[i];
+        int j = i;
+        while (j > 0 && s->relocs[j - 1].off > key.off) {
+            s->relocs[j] = s->relocs[j - 1];
+            j--;
+        }
+        s->relocs[j] = key;
+    }
+    int used = 0;
+    for (int i = 0; i < s->nrel; i++) {
+        if (i + 1 < s->nrel && s->relocs[i + 1].off == s->relocs[i].off) continue;
+        s->relocs[used++] = s->relocs[i];
+    }
+    s->nrel = used;
+    for (int i = 0; i < s->nrel; i++) {
+        long long off = s->relocs[i].off;
+        for (int b = 0; b < m->ptr_size && off + b < s->size; b++) s->bytes[off + b] = 0;
+    }
+}
+
+// ---- Functions ----
+
+ZFunc *zir_func_new(ZMod *m) {
+    return (ZFunc *)zir_alloc(m, sizeof(ZFunc));
+}
+
+int zir_new_temp(ZMod *m, ZFunc *f, int ty) {
+    f->temp_ty = (int *)zir_grow(m, f->temp_ty, f->ntemps, &f->captemps, sizeof(int));
+    f->temp_ty[f->ntemps] = ty;
+    return f->ntemps++;
+}
+
+int zir_new_alloca(ZMod *m, ZFunc *f, long long size, long long align) {
+    f->allocas = (ZAlloca *)zir_grow(m, f->allocas, f->nallocas, &f->capallocas, sizeof(ZAlloca));
+    f->allocas[f->nallocas].size = size < 1 ? 1 : size;
+    f->allocas[f->nallocas].align = align < 1 ? 1 : align;
+    f->allocas[f->nallocas].promo = 0;
+    f->allocas[f->nallocas].novec = 0;
+    return f->nallocas++;
+}
+
+ZInst *zir_append(ZMod *m, ZFunc *f, int op) {
+    if (f->n == f->cap) {
+        size_t cap = f->cap ? f->cap * 2 : 64;
+        ZInst *items = (ZInst *)zir_alloc_raw(m, cap * sizeof(ZInst));
+        if (f->n) c::memcpy(items, f->insts, f->n * sizeof(ZInst));
+        if (f->owned) z::free(f->insts);
+        f->owned = 0;
+        f->insts = items;
+        f->cap = cap;
+    }
+    ZInst *in = &f->insts[f->n++];
+    c::memset(in, 0, sizeof(ZInst));
+    in->op = op;
+    in->dst = -1;
+    return in;
+}
+
+// Makes the malloc'd array `p` (n instructions, room for cap) the body of
+// `f`; the function owns it from now on and frees it when replaced.
+void zir_adopt_insts(ZMod *m, ZFunc *f, ZInst *p, size_t n, size_t cap) {
+    if (f->owned) z::free(f->insts);
+    if (!f->listed) {
+        f->listed = 1;
+        f->next_owned = m->owned_fns;
+        m->owned_fns = f;
+    }
+    f->owned = 1;
+    f->insts = p;
+    f->n = n;
+    f->cap = cap;
+}
+
+int zir_is_term(int op) {
+    // the terminators are numbered ZI_BR .. ZI_UNREACHABLE
+    return (unsigned int)(op - ZI_BR) <= (unsigned int)(ZI_UNREACHABLE - ZI_BR);
+}
+
+// ---- Values ----
+
+ZV zv_none() {
+    ZV v;
+    c::memset(&v, 0, sizeof(ZV));
+    return v;
+}
+
+ZV zv_make(int k, int ty, long long n) {
+    ZV v;
+    c::memset(&v, 0, sizeof(ZV));
+    v.k = k;
+    v.ty = ty;
+    v.n = n;
+    return v;
+}
+
+ZV zv_flt(int ty, double f) {
+    ZV v = zv_make(ZV_FLT, ty, 0);
+    v.f = f;
+    return v;
+}
+
+// Wraps `v` to a signed `bits`-bit integer.
+long long zir_wrap(long long v, int bits) {
+    if (bits >= 64 || bits <= 0) return v;
+    if (bits == 1) return v & 1;
+    unsigned long long u = (unsigned long long)v;
+    unsigned long long mask = (1ULL << bits) - 1;
+    u &= mask;
+    if (u & (1ULL << (bits - 1))) u |= ~mask;
+    return (long long)u;
+}
+
+ZV zv_int(ZMod *m, int ty, long long n) {
+    return zv_make(ZV_INT, ty, zir_wrap(n, m->types[ty].bits));
+}
+
+// ---- Names ----
+
+const char *zir_type_name(ZMod *m, int ty) {
+    ZType *t = &m->types[ty];
+    switch (t->kind) {
+    case ZT_VOID: return "void";
+    case ZT_INT: return zir_fmt(m, "i%d", t->bits);
+    case ZT_FLOAT: return zir_fmt(m, "f%d", t->bits);
+    case ZT_PTR: return "ptr";
+    case ZT_ARRAY: return zir_fmt(m, "[%lld x %s]", t->count, zir_type_name(m, t->elem));
+    case ZT_VEC: return zir_fmt(m, "<%lld x %s>", t->count, zir_type_name(m, t->elem));
+    }
+    return zir_fmt(m, "%%r%d", ty);
+}
+
+static const char *zir_bin_names[] = {"add", "sub", "mul", "sdiv", "udiv", "srem", "urem", "shl", "lshr", "ashr",
+                                      "and", "or", "xor", "fadd", "fsub", "fmul", "fdiv", "umulh", "smulh", "rotr"};
+static const char *zir_cmp_names[] = {"eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge",
+                                      "oeq", "une", "olt", "ole", "ogt", "oge"};
+static const char *zir_cast_names[] = {"trunc", "zext", "sext", "fptosi", "fptoui", "sitofp", "uitofp",
+                                       "fpext", "fptrunc", "ptrtoint", "inttoptr"};
+static const char *zir_intrin_names[] = {"bswap", "ctlz", "cttz", "ctpop", "trap", "stacksave", "stackrestore"};
+static const char *zir_atomic_names[] = {"load", "store", "xchg", "add", "sub", "and", "or", "xor", "nand", "cmpxchg", "fence"};
+static const char *zir_order_names[] = {"relaxed", "consume", "acquire", "release", "acq_rel", "seq_cst"};
+
+const char *zir_bin_name(int op) { return zir_bin_names[op]; }
+const char *zir_cmp_name(int op) { return zir_cmp_names[op]; }
+const char *zir_cast_name(int op) { return zir_cast_names[op]; }
+const char *zir_intrin_name(int op) { return zir_intrin_names[op]; }
+const char *zir_atomic_name(int op) { return zir_atomic_names[op]; }
+const char *zir_order_name(int order) { return order >= 0 && order <= ZO_SEQ_CST ? zir_order_names[order] : "?"; }
+
+// ---- Printer ----
+
+static void print_value(ZMod *m, StrBuf *out, ZV v) {
+    switch (v.k) {
+    case ZV_NONE: out.push("none"); return;
+    case ZV_TMP: zir_buf_fmt(out, "%%t%lld", v.n); return;
+    case ZV_INT: zir_buf_fmt(out, "%s %lld", zir_type_name(m, v.ty), v.n); return;
+    case ZV_FLT: zir_buf_fmt(out, "%s %a", zir_type_name(m, v.ty), v.f); return;
+    case ZV_NULL: out.push("null"); return;
+    case ZV_GLOBAL: zir_buf_fmt(out, "@%s", m->syms[v.n].name); return;
+    case ZV_PARAM: zir_buf_fmt(out, "%%p%lld", v.n); return;
+    case ZV_ALLOCA: zir_buf_fmt(out, "%%a%lld", v.n); return;
+    case ZV_UNDEF: zir_buf_fmt(out, "%s undef", zir_type_name(m, v.ty)); return;
+    }
+}
+
+static void print_sig(ZMod *m, StrBuf *out, int sig) {
+    ZSig *s = &m->sigs[sig];
+    out.push("(");
+    for (int i = 0; i < s->nparams; i++) {
+        if (i) out.push(", ");
+        if (s->exts[i] == ZE_SEXT) out.push("signext ");
+        else if (s->exts[i] == ZE_ZEXT || s->exts[i] == ZE_BOOL) out.push("zeroext ");
+        out.push(zir_type_name(m, s->params[i]));
+    }
+    if (s->variadic) out.push(s->nparams ? ", ..." : "...");
+    out.push(") -> ");
+    out.push(zir_type_name(m, s->ret));
+}
+
+static void print_inst(ZMod *m, StrBuf *out, ZInst *in) {
+    if (in->op == ZI_LABEL) {
+        zir_buf_fmt(out, "L%d:\n", in->t1);
+        return;
+    }
+    out.push("  ");
+    if (in->dst >= 0) zir_buf_fmt(out, "%%t%d = ", in->dst);
+    switch (in->op) {
+    case ZI_BIN:
+        zir_buf_fmt(out, "%s %s ", zir_bin_name(in->sub), zir_type_name(m, in->ty));
+        print_value(m, out, in->a); out.push(", "); print_value(m, out, in->b);
+        break;
+    case ZI_FNEG:
+        zir_buf_fmt(out, "fneg %s ", zir_type_name(m, in->ty));
+        print_value(m, out, in->a);
+        break;
+    case ZI_CMP:
+        zir_buf_fmt(out, "cmp %s ", zir_cmp_name(in->sub));
+        print_value(m, out, in->a); out.push(", "); print_value(m, out, in->b);
+        break;
+    case ZI_CAST:
+        zir_buf_fmt(out, "%s ", zir_cast_name(in->sub));
+        print_value(m, out, in->a);
+        zir_buf_fmt(out, " to %s", zir_type_name(m, in->ty));
+        break;
+    case ZI_LOAD:
+        zir_buf_fmt(out, "load %s%s, ", in->vol ? "volatile " : "", zir_type_name(m, in->ty));
+        print_value(m, out, in->a);
+        zir_buf_fmt(out, ", align %lld", in->imm);
+        break;
+    case ZI_STORE:
+        zir_buf_fmt(out, "store %s%s ", in->vol ? "volatile " : "", zir_type_name(m, in->ty));
+        print_value(m, out, in->b); out.push(", "); print_value(m, out, in->a);
+        zir_buf_fmt(out, ", align %lld", in->imm);
+        break;
+    case ZI_PTRADD:
+        out.push("ptradd ");
+        print_value(m, out, in->a); out.push(", "); print_value(m, out, in->b);
+        zir_buf_fmt(out, " * %lld", in->imm);
+        break;
+    case ZI_MEMCPY:
+        out.push("memcpy ");
+        print_value(m, out, in->a); out.push(", "); print_value(m, out, in->b);
+        zir_buf_fmt(out, ", %lld, align %lld", in->imm, in->imm2);
+        break;
+    case ZI_MEMSET:
+        out.push("memset ");
+        print_value(m, out, in->a); out.push(", "); print_value(m, out, in->b);
+        zir_buf_fmt(out, ", %lld, align %lld", in->imm, in->imm2);
+        break;
+    case ZI_CALL:
+        out.push("call ");
+        print_sig(m, out, in->sig);
+        out.push(" ");
+        print_value(m, out, in->a);
+        out.push("(");
+        for (int i = 0; i < in->nargs; i++) {
+            if (i) out.push(", ");
+            zir_buf_fmt(out, "%s ", zir_type_name(m, in->argty[i]));
+            print_value(m, out, in->args[i]);
+        }
+        out.push(")");
+        if (in->c.k != ZV_NONE) {
+            out.push(" into ");
+            print_value(m, out, in->c);
+        }
+        break;
+    case ZI_VASTART: out.push("va_start "); print_value(m, out, in->a); break;
+    case ZI_VAEND: out.push("va_end "); print_value(m, out, in->a); break;
+    case ZI_VACOPY:
+        out.push("va_copy ");
+        print_value(m, out, in->a); out.push(", "); print_value(m, out, in->b);
+        break;
+    case ZI_VAARG:
+        zir_buf_fmt(out, "va_arg %s, ", zir_type_name(m, in->ty));
+        print_value(m, out, in->a);
+        break;
+    case ZI_INTRIN:
+        zir_buf_fmt(out, "%s %s ", zir_intrin_name(in->sub), zir_type_name(m, in->ty));
+        if (in->a.k != ZV_NONE) print_value(m, out, in->a);
+        break;
+    case ZI_DYNALLOCA:
+        out.push("dynalloca ");
+        print_value(m, out, in->a);
+        zir_buf_fmt(out, ", align %lld", in->imm);
+        break;
+    case ZI_BR: zir_buf_fmt(out, "br L%d", in->t1); break;
+    case ZI_CONDBR:
+        out.push("condbr ");
+        print_value(m, out, in->a);
+        zir_buf_fmt(out, ", L%d, L%d", in->t1, in->t2);
+        break;
+    case ZI_SWITCH:
+        out.push("switch ");
+        print_value(m, out, in->a);
+        zir_buf_fmt(out, ", default L%d [", in->t1);
+        for (int i = 0; i < in->ncases; i++) zir_buf_fmt(out, " %lld: L%d", in->case_vals[i], in->case_blocks[i]);
+        out.push(" ]");
+        break;
+    case ZI_RET:
+        out.push("ret");
+        if (in->a.k != ZV_NONE) {
+            out.push(" ");
+            print_value(m, out, in->a);
+        }
+        break;
+    case ZI_RETAGG:
+        zir_buf_fmt(out, "ret_agg %s ", zir_type_name(m, in->ty));
+        print_value(m, out, in->a);
+        break;
+    case ZI_UNREACHABLE: out.push("unreachable"); break;
+    case ZI_VSPLAT:
+        zir_buf_fmt(out, "splat %s ", zir_type_name(m, in->ty));
+        print_value(m, out, in->a);
+        break;
+    case ZI_VREDUCE:
+        zir_buf_fmt(out, "reduce %s %s ", zir_bin_name(in->sub), zir_type_name(m, in->ty));
+        print_value(m, out, in->a);
+        break;
+    case ZI_SELECT:
+        zir_buf_fmt(out, "select %s ", zir_type_name(m, in->ty));
+        print_value(m, out, in->a);
+        out.push(", ");
+        print_value(m, out, in->b);
+        out.push(", ");
+        print_value(m, out, in->c);
+        break;
+    case ZI_ATOMIC:
+        zir_buf_fmt(out, "atomic %s%s", zir_atomic_name(in->sub), in->sub == ZA_CMPXCHG && (in->imm2 >> 8) ? " weak" : "");
+        if (in->sub != ZA_FENCE) {
+            zir_buf_fmt(out, " %s ", zir_type_name(m, in->ty));
+            print_value(m, out, in->a);
+        }
+        if (in->sub != ZA_LOAD && in->sub != ZA_FENCE) {
+            out.push(", ");
+            print_value(m, out, in->b);
+        }
+        if (in->sub == ZA_CMPXCHG) {
+            out.push(", ");
+            print_value(m, out, in->c);
+        }
+        zir_buf_fmt(out, " %s", zir_order_name((int)in->imm));
+        if (in->sub == ZA_CMPXCHG) zir_buf_fmt(out, " %s", zir_order_name((int)(in->imm2 & 255)));
+        break;
+    }
+    out.push("\n");
+}
+
+static const char *linkage_name(int linkage) {
+    if (linkage == ZL_INTERNAL) return "internal ";
+    if (linkage == ZL_LINKONCE) return "linkonce ";
+    if (linkage == ZL_PRIVATE) return "private ";
+    return "";
+}
+
+// Human readable dump of a module (`zc build --emit-zir`).
+char *zir_print(ZMod *m) {
+    StrBuf out; out.init();
+    zir_buf_fmt(&out, "; ZIR for %s\ntarget \"%s\"\n\n", m->source_name, m->triple);
+    for (int i = 0; i < m->ntypes; i++) {
+        ZType *t = &m->types[i];
+        if (t->kind != ZT_RECORD) continue;
+        zir_buf_fmt(&out, "%%r%d = %s \"%s\" size %lld align %lld {", i, t->is_union ? "union" : "struct",
+                    t->name, t->size, t->align);
+        for (int f = 0; f < t->nfields; f++) {
+            ZField *fd = &t->fields[f];
+            zir_buf_fmt(&out, "%s %lld: %s", f ? "," : "", fd->off, zir_type_name(m, fd->ty));
+            if (fd->bit_width) zir_buf_fmt(&out, " bits %d+%d", fd->bit_off, fd->bit_width);
+        }
+        out.push(" }\n");
+    }
+    out.push("\n");
+    for (int i = 0; i < m->nsyms; i++) {
+        ZSym *s = &m->syms[i];
+        if (s->defined || !s->referenced) continue;
+        if (s->is_func) {
+            zir_buf_fmt(&out, "declare @%s", s->name);
+            if (s->sig >= 0) print_sig(m, &out, s->sig);
+            out.push("\n");
+        } else {
+            zir_buf_fmt(&out, "extern %s@%s\n", s->tls ? "thread_local " : "", s->name);
+        }
+    }
+    out.push("\n");
+    for (int o = 0; o < m->norder; o++) {
+        ZSym *s = &m->syms[m->order[o]];
+        if (s->is_func) continue;
+        zir_buf_fmt(&out, "%s%s%s@%s size %lld align %lld = \"", linkage_name(s->linkage),
+                    s->tls ? "thread_local " : "", s->is_const ? "const " : "", s->name, s->size, s->align);
+        for (long long b = 0; b < s->size; b++) {
+            unsigned char ch = s->bytes[b];
+            if (ch >= 32 && ch < 127 && ch != '"' && ch != '\\') out.push_char((char)ch);
+            else zir_buf_fmt(&out, "\\%02X", ch);
+        }
+        out.push("\"");
+        for (int r = 0; r < s->nrel; r++) {
+            zir_buf_fmt(&out, " [%lld: @%s%+lld]", s->relocs[r].off, m->syms[s->relocs[r].sym].name, s->relocs[r].addend);
+        }
+        out.push("\n");
+    }
+    for (int o = 0; o < m->norder; o++) {
+        ZSym *s = &m->syms[m->order[o]];
+        if (!s->is_func || !s->fn) continue;
+        ZFunc *f = s->fn;
+        zir_buf_fmt(&out, "\nfunc %s@%s", linkage_name(s->linkage), s->name);
+        print_sig(m, &out, s->sig);
+        out.push(" {\n");
+        for (int a = 0; a < f->nallocas; a++) {
+            zir_buf_fmt(&out, "  %%a%d = alloca %lld, align %lld\n", a, f->allocas[a].size, f->allocas[a].align);
+        }
+        for (size_t k = 0; k < f->n; k++) print_inst(m, &out, &f->insts[k]);
+        out.push("}\n");
+    }
+    return out.take();
+}
+
+// ---- Verifier ----
+
+static int verify_fail(ZMod *m, StrBuf *err, ZSym *s, ZInst *in, const char *what) {
+    if (err->len) return 0;
+    zir_buf_fmt(err, "ZIR verification failed in '%s': %s", s->name, what);
+    if (in) {
+        err.push(" (");
+        StrBuf one; one.init();
+        print_inst(m, &one, in);
+        while (one.len && (one.data[one.len - 1] == '\n' || one.data[one.len - 1] == ' ')) one.data[--one.len] = 0;
+        const char *text = one.data;
+        while (*text == ' ') text++;
+        err.push(text);
+        one.drop();
+        err.push(")");
+    }
+    return 0;
+}
+
+static int value_ok(ZMod *m, ZFunc *f, ZSig *sig, ZV v, unsigned char *defined) {
+    switch (v.k) {
+    case ZV_TMP: return v.n >= 0 && v.n < f->ntemps && defined[v.n];
+    case ZV_PARAM: return v.n >= 0 && v.n < sig->nparams;
+    case ZV_ALLOCA: return v.n >= 0 && v.n < f->nallocas;
+    case ZV_GLOBAL: return v.n >= 0 && v.n < m->nsyms;
+    case ZV_NONE: return 0;
+    }
+    return v.ty >= 0 && v.ty < m->ntypes;
+}
+
+static int value_type(ZMod *m, ZFunc *f, ZSig *sig, ZV v) {
+    if (v.k == ZV_TMP) return f->temp_ty[v.n];
+    if (v.k == ZV_PARAM) return zt_is_agg(m, sig->params[v.n]) ? zt_ptr(m) : sig->params[v.n];
+    if (v.k == ZV_ALLOCA || v.k == ZV_GLOBAL || v.k == ZV_NULL) return zt_ptr(m);
+    return v.ty;
+}
+
+static int verify_func(ZMod *m, ZSym *s, StrBuf *err) {
+    ZFunc *f = s->fn;
+    ZSig *sig = &m->sigs[s->sig];
+    int ptr = zt_ptr(m);
+    int i1 = zt_int(m, 1);
+    int iptr = zt_iptr(m);
+    unsigned char *labels = (unsigned char *)z::malloc((size_t)f->nblocks + 2);
+    unsigned char *defined = (unsigned char *)z::malloc((size_t)f->ntemps + 1);
+    if (!labels || !defined) zir_oom();
+    c::memset(labels, 0, (size_t)f->nblocks + 2);
+    c::memset(defined, 0, (size_t)f->ntemps + 1);
+    int ok = 1;
+    for (size_t k = 0; k < f->n && ok; k++) {
+        ZInst *in = &f->insts[k];
+        if (in->op != ZI_LABEL) continue;
+        if (in->t1 < 1 || in->t1 > f->nblocks) ok = verify_fail(m, err, s, in, "label out of range");
+        else if (labels[in->t1]) ok = verify_fail(m, err, s, in, "label defined twice");
+        else labels[in->t1] = 1;
+    }
+    if (ok && (f->n == 0 || f->insts[0].op != ZI_LABEL)) ok = verify_fail(m, err, s, null, "body does not start with a label");
+    if (ok && !zir_is_term(f->insts[f->n - 1].op)) ok = verify_fail(m, err, s, null, "body does not end with a terminator");
+    // Temps are defined before use in instruction order. The frontend only
+    // emits forward-flowing temps, so this also implies dominance.
+    for (size_t k = 0; k < f->n && ok; k++) {
+        ZInst *in = &f->insts[k];
+        int prev_term = k == 0 || zir_is_term(f->insts[k - 1].op);
+        if (in->op == ZI_LABEL) {
+            if (!prev_term) ok = verify_fail(m, err, s, in, "block does not end with a terminator");
+            continue;
+        }
+        if (prev_term) {
+            ok = verify_fail(m, err, s, in, "instruction after a terminator");
+            break;
+        }
+        int nv = 0;
+        ZV vals[3];
+        if (in->op != ZI_BR && in->op != ZI_UNREACHABLE && !(in->op == ZI_RET && in->a.k == ZV_NONE) &&
+            !(in->op == ZI_INTRIN && (in->sub == ZN_TRAP || in->sub == ZN_STACKSAVE)) &&
+            !(in->op == ZI_ATOMIC && in->sub == ZA_FENCE)) {
+            vals[nv++] = in->a;
+        }
+        if (in->op == ZI_BIN || in->op == ZI_CMP || in->op == ZI_STORE || in->op == ZI_PTRADD ||
+            in->op == ZI_MEMCPY || in->op == ZI_MEMSET || in->op == ZI_VACOPY) {
+            vals[nv++] = in->b;
+        }
+        if (in->op == ZI_CALL && in->c.k != ZV_NONE) vals[nv++] = in->c;
+        if (in->op == ZI_ATOMIC && in->sub != ZA_LOAD && in->sub != ZA_FENCE) vals[nv++] = in->b;
+        if (in->op == ZI_ATOMIC && in->sub == ZA_CMPXCHG) vals[nv++] = in->c;
+        for (int v = 0; v < nv && ok; v++) {
+            if (!value_ok(m, f, sig, vals[v], defined)) ok = verify_fail(m, err, s, in, "invalid or undefined operand");
+        }
+        for (int a = 0; a < in->nargs && ok; a++) {
+            if (!value_ok(m, f, sig, in->args[a], defined)) ok = verify_fail(m, err, s, in, "invalid call argument");
+            else if (zt_is_agg(m, in->argty[a]) ? value_type(m, f, sig, in->args[a]) != ptr
+                                                 : value_type(m, f, sig, in->args[a]) != in->argty[a]) {
+                ok = verify_fail(m, err, s, in, "call argument type mismatch");
+            }
+        }
+        if (!ok) break;
+        switch (in->op) {
+        case ZI_BIN: {
+            int ta = value_type(m, f, sig, in->a);
+            int tb = value_type(m, f, sig, in->b);
+            int fl = in->sub >= ZB_FADD && in->sub <= ZB_FDIV;
+            int lt = zt_lane(m, in->ty);
+            if (ta != in->ty || tb != in->ty) ok = verify_fail(m, err, s, in, "operand types differ from result");
+            else if (fl != (m->types[lt].kind == ZT_FLOAT)) ok = verify_fail(m, err, s, in, "operator does not match type");
+            else if (!fl && m->types[lt].kind != ZT_INT) ok = verify_fail(m, err, s, in, "integer operator on non-integer");
+            else if (m->types[lt].bits == 1 && in->sub != ZB_AND && in->sub != ZB_OR && in->sub != ZB_XOR) {
+                ok = verify_fail(m, err, s, in, "arithmetic on i1");
+            }
+            break;
+        }
+        case ZI_CMP: {
+            int ta = value_type(m, f, sig, in->a);
+            if (ta != value_type(m, f, sig, in->b)) ok = verify_fail(m, err, s, in, "compared values differ in type");
+            else if (in->ty != i1) ok = verify_fail(m, err, s, in, "comparison must produce i1");
+            else if ((in->sub >= ZC_OEQ) != (m->types[ta].kind == ZT_FLOAT)) ok = verify_fail(m, err, s, in, "predicate does not match type");
+            break;
+        }
+        case ZI_LOAD: case ZI_STORE: case ZI_VAARG:
+            if (value_type(m, f, sig, in->a) != ptr) ok = verify_fail(m, err, s, in, "address is not a pointer");
+            else if (!zt_is_scalar(m, in->ty) && !(in->op != ZI_VAARG && m->types[in->ty].kind == ZT_VEC))
+                ok = verify_fail(m, err, s, in, "memory access of non-scalar type");
+            else if (in->op == ZI_STORE && value_type(m, f, sig, in->b) != in->ty) ok = verify_fail(m, err, s, in, "stored value type mismatch");
+            break;
+        case ZI_ATOMIC: {
+            if (in->sub == ZA_FENCE) {
+                if (in->dst >= 0) ok = verify_fail(m, err, s, in, "fence has no result");
+                break;
+            }
+            int k = m->types[in->ty].kind;
+            int bits = m->types[in->ty].bits;
+            if (value_type(m, f, sig, in->a) != ptr) ok = verify_fail(m, err, s, in, "address is not a pointer");
+            else if (!(in->ty == ptr || (k == ZT_INT && bits >= 8 && bits <= 64)))
+                ok = verify_fail(m, err, s, in, "atomic access of an unsupported type");
+            else if (in->sub >= ZA_ADD && in->sub <= ZA_NAND && k != ZT_INT)
+                ok = verify_fail(m, err, s, in, "atomic arithmetic on a non-integer");
+            else if (in->sub != ZA_LOAD && value_type(m, f, sig, in->b) != in->ty)
+                ok = verify_fail(m, err, s, in, "atomic operand type mismatch");
+            else if (in->sub == ZA_CMPXCHG && value_type(m, f, sig, in->c) != in->ty)
+                ok = verify_fail(m, err, s, in, "atomic operand type mismatch");
+            else if ((in->sub == ZA_STORE) != (in->dst < 0)) ok = verify_fail(m, err, s, in, "atomic result mismatch");
+            break;
+        }
+        case ZI_VSPLAT:
+            if (m->types[in->ty].kind != ZT_VEC || value_type(m, f, sig, in->a) != m->types[in->ty].elem)
+                ok = verify_fail(m, err, s, in, "splat of the wrong type");
+            break;
+        case ZI_SELECT:
+            if (value_type(m, f, sig, in->a) != i1 || value_type(m, f, sig, in->b) != in->ty ||
+                value_type(m, f, sig, in->c) != in->ty || in->dst < 0)
+                ok = verify_fail(m, err, s, in, "invalid select");
+            break;
+        case ZI_VREDUCE: {
+            int ta = value_type(m, f, sig, in->a);
+            if (m->types[ta].kind != ZT_VEC || m->types[ta].elem != in->ty || in->sub != ZB_ADD)
+                ok = verify_fail(m, err, s, in, "invalid reduction");
+            break;
+        }
+        case ZI_PTRADD:
+            if (value_type(m, f, sig, in->a) != ptr || value_type(m, f, sig, in->b) != iptr) {
+                ok = verify_fail(m, err, s, in, "ptradd needs a pointer and a pointer-sized integer");
+            }
+            break;
+        case ZI_CONDBR:
+            if (value_type(m, f, sig, in->a) != i1) ok = verify_fail(m, err, s, in, "branch condition is not i1");
+            else if (in->t1 < 1 || in->t1 > f->nblocks || !labels[in->t1] || in->t2 < 1 || in->t2 > f->nblocks || !labels[in->t2]) {
+                ok = verify_fail(m, err, s, in, "branch to undefined label");
+            }
+            break;
+        case ZI_BR:
+            if (in->t1 < 1 || in->t1 > f->nblocks || !labels[in->t1]) ok = verify_fail(m, err, s, in, "branch to undefined label");
+            break;
+        case ZI_SWITCH:
+            if (in->t1 < 1 || in->t1 > f->nblocks || !labels[in->t1]) ok = verify_fail(m, err, s, in, "switch to undefined label");
+            for (int c2 = 0; c2 < in->ncases && ok; c2++) {
+                int b = in->case_blocks[c2];
+                if (b < 1 || b > f->nblocks || !labels[b]) ok = verify_fail(m, err, s, in, "switch to undefined label");
+            }
+            break;
+        case ZI_RET:
+            if (in->a.k == ZV_NONE ? m->types[sig->ret].kind != ZT_VOID : value_type(m, f, sig, in->a) != sig->ret) {
+                ok = verify_fail(m, err, s, in, "return type mismatch");
+            }
+            break;
+        case ZI_RETAGG:
+            if (!zt_is_agg(m, sig->ret) || value_type(m, f, sig, in->a) != ptr) ok = verify_fail(m, err, s, in, "invalid aggregate return");
+            break;
+        case ZI_CALL: {
+            ZSig *cs = &m->sigs[in->sig];
+            if (in->nargs < cs->nparams || (!cs->variadic && in->nargs != cs->nparams)) {
+                ok = verify_fail(m, err, s, in, "wrong number of call arguments");
+            }
+            for (int a = 0; a < cs->nparams && a < in->nargs && ok; a++) {
+                if (cs->params[a] != in->argty[a]) ok = verify_fail(m, err, s, in, "argument does not match the signature");
+            }
+            if (ok && zt_is_agg(m, cs->ret) && in->c.k == ZV_NONE) ok = verify_fail(m, err, s, in, "aggregate call result needs a destination");
+            break;
+        }
+        }
+        if (in->dst >= 0) {
+            if (in->dst >= f->ntemps || defined[in->dst]) ok = verify_fail(m, err, s, in, "temporary defined twice");
+            else if (f->temp_ty[in->dst] != in->ty && in->op != ZI_PTRADD && in->op != ZI_DYNALLOCA) {
+                ok = verify_fail(m, err, s, in, "result type mismatch");
+            } else defined[in->dst] = 1;
+        }
+    }
+    z::free(labels);
+    z::free(defined);
+    return ok;
+}
+
+// Checks structural invariants every backend relies on. Returns null when
+// the module is well formed, else a heap allocated message.
+char *zir_verify(ZMod *m) {
+    StrBuf err; err.init();
+    for (int o = 0; o < m->norder; o++) {
+        ZSym *s = &m->syms[m->order[o]];
+        if (s->is_func) {
+            if (!s->fn || s->sig < 0) {
+                verify_fail(m, &err, s, null, "function has no body or signature");
+                break;
+            }
+            if (!verify_func(m, s, &err)) break;
+        } else {
+            for (int r = 0; r < s->nrel; r++) {
+                if (s->relocs[r].off < 0 || s->relocs[r].off + m->ptr_size > s->size) {
+                    verify_fail(m, &err, s, null, "relocation outside of the object");
+                    break;
+                }
+            }
+            if (err.len) break;
+        }
+    }
+    for (int i = 0; i < m->nsyms && !err.len; i++) {
+        ZSym *s = &m->syms[i];
+        if (s->referenced && !s->defined && s->is_func && s->sig < 0) {
+            verify_fail(m, &err, s, null, "referenced function has no signature");
+        }
+    }
+    if (!err.len) {
+        err.drop();
+        return null;
+    }
+    return err.take();
+}

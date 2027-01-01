@@ -1,0 +1,90 @@
+import z::io;
+import z::linalg as ::;
+import raylib;
+import world as ::;
+
+static result<void> render(World *world) {
+    for (int x = 0; x < world->width; x++) {
+        for (int y = 0; y < world->height; y++) {
+            ParticleType particle = world->get(x, y).unwrap();
+            if (particle == ParticleType::Sand) {
+                raylib::DrawPixel(x, y, raylib::YELLOW);
+            } else if (particle == ParticleType::Water) {
+                raylib::DrawPixel(x, y, raylib::BLUE);
+            } else {
+                raylib::DrawPixel(x, y, raylib::BLACK);
+            }
+        }
+    }
+    return ok();
+}
+
+static result<int> run() {
+    const int screenWidth = 800;
+    const int screenHeight = 600;
+
+    World world = World::new(screenWidth, screenHeight).unwrap();
+    defer world.free();
+
+    raylib::InitWindow(screenWidth, screenHeight, "ParticleSim");
+    defer raylib::CloseWindow();
+    raylib::SetTargetFPS(60);
+
+    float deltaTime = 0;
+    float lastTime = raylib::GetTime();
+    float currentTime = lastTime;
+    float size = 1;
+
+    while (!raylib::WindowShouldClose()) {
+        raylib::BeginDrawing();
+        defer raylib::EndDrawing();
+        raylib::ClearBackground(raylib::RAYWHITE);
+
+        currentTime = raylib::GetTime();
+        deltaTime = currentTime - lastTime;
+        lastTime = currentTime;
+
+        // Interaction: left: sand, right: water
+        // scroll: size
+        // render size as a circle around the mouse cursor
+        ivec2 mousePos = ivec2::new(raylib::GetMouseX(), raylib::GetMouseY());
+        if (raylib::IsMouseButtonDown(raylib::MOUSE_LEFT_BUTTON)) {
+            for (int dx = -size; dx <= size; dx++) {
+                for (int dy = -size; dy <= size; dy++) {
+                    int nx = mousePos.x + dx;
+                    int ny = mousePos.y + dy;
+                    if (nx >= 0 && nx < world.width && ny >= 0 && ny < world.height) {
+                        world.set(nx, ny, ParticleType::Sand).unwrap();
+                    }
+                }
+            }
+        }
+        if (raylib::IsMouseButtonDown(raylib::MOUSE_RIGHT_BUTTON)) {
+            for (int dx = -size; dx <= size; dx++) {
+                for (int dy = -size; dy <= size; dy++) {
+                    int nx = mousePos.x + dx;
+                    int ny = mousePos.y + dy;
+                    if (nx >= 0 && nx < world.width && ny >= 0 && ny < world.height) {
+                        world.set(nx, ny, ParticleType::Water).unwrap();
+                    }
+                }
+            }
+        }
+        auto mouseWheelMove = raylib::GetMouseWheelMove();
+        if (mouseWheelMove != 0) {
+            io::println("Mouse wheel moved: {}", mouseWheelMove);
+            size += mouseWheelMove;
+            if (size < 1) size = 1;
+        }
+
+        // Update and render the world
+        world.process(deltaTime).unwrap();
+        render(&world).unwrap();
+        raylib::DrawCircle(mousePos.x, mousePos.y, size, raylib::RED);
+    }
+    return ok(0);
+}
+
+int c::main() {
+    return run().unwrap();
+}

@@ -1,0 +1,744 @@
+// Strings.
+//
+// Text in Z comes in three shapes:
+//
+//   * `str` (built into the language, no import): a read-only `{ptr, len}`
+//     slice of someone else's text. Literals, `const char *` (up to its NUL)
+//     and `String` convert to it implicitly, without copying. It is not
+//     NUL-terminated, so it never converts back to `const char *` implicitly:
+//     use `s.copy_to(buf, n)` or `string::to_cstr(s)`.
+//   * `string::String`: an owned, growable, always NUL-terminated buffer.
+//     Text only gets in by being copied (`String::from`, `push`, `clone`,
+//     `format`, ...) and `free()` releases it. Nothing converts to a `String`
+//     implicitly, because that would allocate. A `String` converts implicitly
+//     to `str` and to `const char *` (its own buffer, no copy).
+//   * plain C strings (`char *`), with the helpers at the bottom of this file
+//     (`string::dup`, `string::cmp`, `string::split`, ...), which accept null.
+ns z::string;
+
+import z;
+import z::reflect;
+import cstdio;
+import cstring;
+import cctype;
+import cstdlib;
+
+struct String {
+    char *data;     // owned; `data[len]` is always '\0' (null until something is added)
+    size_t len;
+    size_t cap;
+};
+
+static char empty_text[1];
+
+static int ascii_space(char ch) {
+    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f';
+}
+
+// ---- str helpers ----
+
+// A heap copy of `s` with a NUL after it (free it with z::free). The explicit
+// way to hand a `str` to a C function that wants a `const char *`.
+char *to_cstr(str s) {
+    char *out = (char *)z::malloc(s.len + 1);
+    if (!out) return null;
+    if (s.len) cstring::memcpy(out, s.ptr, s.len);
+    out[s.len] = 0;
+    return out;
+}
+
+// The first `n` bytes at `text` as a `str` (not copied, need not be NUL-terminated).
+str view(const char *text, size_t n) {
+    return text ? text[0:n] : text[0:0];
+}
+
+// ---- String ----
+void String::reserve(size_t extra) {
+    size_t need = self->len + extra + 1;
+    if (need <= self->cap) return;
+    size_t cap = self->cap ? self->cap : 16;
+    while (cap < need) cap *= 2;
+    char *data = (char *)z::realloc(self->data, cap);
+    if (!data) return;
+    if (!self->data) data[0] = 0;
+    self->data = data;
+    self->cap = cap;
+}
+
+void String::push_n(const char *text, size_t n) {
+    if (!text) return;
+    self->reserve(n);
+    if (self->cap < self->len + n + 1) return;
+    cstring::memcpy(self->data + self->len, text, n);
+    self->len += n;
+    self->data[self->len] = 0;
+}
+
+// Appends a copy of `text` (a literal, `char *`, `String` or `str`).
+void String::push(str text) {
+    if (text.len) self->push_n(text.ptr, text.len);
+}
+
+void String::push_char(char ch) {
+    self->push_n(&ch, 1);
+}
+
+void String::push_str(const String *other) {
+    if (other->len) self->push_n(other->data, other->len);
+}
+
+// Appends formatted text: `s.pushf("{}: {:>6.2}", name, value)`.
+void String::pushf(const char *fmt, ...args) {
+    char small[256];
+    size_t n = reflect::format(small, sizeof(small), fmt, args);
+    if (n < sizeof(small)) {
+        self->push_n(small, n);
+        return;
+    }
+    self->reserve(n);
+    if (self->cap < self->len + n + 1) return;
+    reflect::format(self->data + self->len, n + 1, fmt, args);
+    self->len += n;
+}
+
+// Appends each argument formatted with `{}`.
+void String::write(...args) {
+    for (size_t i = 0; i < args.count; i++) {
+        char small[256];
+        size_t n = reflect::format_value(small, sizeof(small), args.items[i]);
+        if (n < sizeof(small)) {
+            self->push_n(small, n);
+            continue;
+        }
+        self->reserve(n);
+        if (self->cap < self->len + n + 1) return;
+        reflect::format_value(self->data + self->len, n + 1, args.items[i]);
+        self->len += n;
+    }
+}
+
+static String String::new() {
+    String s = {null, 0, 0};
+    return s;
+}
+
+static String String::with_capacity(size_t cap) {
+    String s = {null, 0, 0};
+    s.reserve(cap);
+    return s;
+}
+
+/// @brief Copy a string view into an owned string.
+/// @param text The bytes to copy; the view need not be NUL-terminated.
+/// @return The new string. Release its storage with `free()`.
+static String String::from(str text) {
+    String s = {null, 0, 0};
+    s.push(text);
+    return s;
+}
+
+static String String::from_n(const char *text, size_t n) {
+    String s = {null, 0, 0};
+    s.push_n(text, n);
+    return s;
+}
+
+// The implicit `String` -> `const char *` conversion: the String's buffer.
+static implicit const char *String::as_cstr(String s) {
+    return s.data ? s.data : empty_text;
+}
+
+// The implicit `String` -> `str` conversion (no copy).
+static implicit str String::as_str(String s) {
+    return s.data ? s.data[0:s.len] : empty_text[0:0];
+}
+
+String new() {
+    String s = {null, 0, 0};
+    return s;
+}
+
+String with_capacity(size_t cap) {
+    String s = {null, 0, 0};
+    s.reserve(cap);
+    return s;
+}
+
+String from(str text) {
+    String s = {null, 0, 0};
+    s.push(text);
+    return s;
+}
+
+String from_n(const char *text, size_t n) {
+    String s = {null, 0, 0};
+    s.push_n(text, n);
+    return s;
+}
+
+/// @brief Format values into a new owned string, using placeholders such as `{}`.
+/// @param fmt The format string.
+/// @param args Values for the placeholders.
+/// @return The formatted string. Release its storage with `free()`.
+String format(const char *fmt, ...args) {
+    String s = {null, 0, 0};
+    s.pushf(fmt, args);
+    return s;
+}
+
+// The String's own buffer (no copy), writable: edits show up in the String.
+// "" for an empty string. Valid until the string grows or is freed.
+char *String::cstr() {
+    return self->data ? self->data : empty_text;
+}
+
+/// @brief Borrow the whole string as a `str` without copying it.
+/// @return A view valid until the string changes size or is freed.
+str String::as_str() {
+    return self->cstr()[0:self->len];
+}
+
+size_t String::length() {
+    return self->len;
+}
+
+bool String::is_empty() {
+    return self->len == 0;
+}
+
+char String::at(size_t i) {
+    return i < self->len ? self->data[i] : 0;
+}
+
+char String::last() {
+    return self->len ? self->data[self->len - 1] : 0;
+}
+
+void String::clear() {
+    self->len = 0;
+    if (self->data) self->data[0] = 0;
+}
+
+void String::truncate(size_t n) {
+    if (n >= self->len) return;
+    self->len = n;
+    self->data[n] = 0;
+}
+
+char String::pop() {
+    if (!self->len) return 0;
+    char ch = self->data[--self->len];
+    self->data[self->len] = 0;
+    return ch;
+}
+
+void String::insert(size_t at, str text) {
+    size_t n = text.len;
+    if (!n) return;
+    if (at > self->len) at = self->len;
+    self->reserve(n);
+    if (self->cap < self->len + n + 1) return;
+    cstring::memmove(self->data + at + n, self->data + at, self->len - at + 1);
+    cstring::memcpy(self->data + at, text.ptr, n);
+    self->len += n;
+}
+
+void String::remove(size_t at, size_t n) {
+    if (at >= self->len) return;
+    if (n > self->len - at) n = self->len - at;
+    cstring::memmove(self->data + at, self->data + at + n, self->len - at - n + 1);
+    self->len -= n;
+}
+
+// Index of the first `needle` at or after `from`, or -1.
+long String::find(str needle, size_t from) {
+    return self->as_str().find_from(needle, from);
+}
+
+bool String::contains(str needle) {
+    return self->as_str().contains(needle);
+}
+
+bool String::starts_with(str prefix) {
+    return self->as_str().starts_with(prefix);
+}
+
+bool String::ends_with(str suffix) {
+    return self->as_str().ends_with(suffix);
+}
+
+bool String::equals(str text) {
+    return self->as_str().eq(text);
+}
+
+// Replaces every `from` with `to`; returns how many were replaced.
+size_t String::replace(str from, str to) {
+    if (!from.len || !self->len) return 0;
+    String out = {null, 0, 0};
+    size_t count = 0;
+    size_t at = 0;
+    for (;;) {
+        long hit = self->as_str().find_from(from, at);
+        if (hit < 0) break;
+        out.push_n(self->data + at, (size_t)hit - at);
+        out.push(to);
+        at = (size_t)hit + from.len;
+        count++;
+    }
+    if (!count) return 0;
+    out.push_n(self->data + at, self->len - at);
+    z::free(self->data);
+    *self = out;
+    return count;
+}
+
+void String::trim() {
+    size_t start = 0;
+    while (start < self->len && ascii_space(self->data[start])) start++;
+    size_t end = self->len;
+    while (end > start && ascii_space(self->data[end - 1])) end--;
+    if (start) cstring::memmove(self->data, self->data + start, end - start);
+    self->len = end - start;
+    if (self->data) self->data[self->len] = 0;
+}
+
+void String::to_upper() {
+    for (size_t i = 0; i < self->len; i++) {
+        char ch = self->data[i];
+        if (ch >= 'a' && ch <= 'z') self->data[i] = (char)(ch - 32);
+    }
+}
+
+void String::to_lower() {
+    for (size_t i = 0; i < self->len; i++) {
+        char ch = self->data[i];
+        if (ch >= 'A' && ch <= 'Z') self->data[i] = (char)(ch + 32);
+    }
+}
+
+String String::clone() {
+    return from_n(self->cstr(), self->len);
+}
+
+String String::substr(size_t start, size_t n) {
+    if (start > self->len) start = self->len;
+    if (n > self->len - start) n = self->len - start;
+    return from_n(self->cstr() + start, n);
+}
+
+// Gives up the buffer: the caller owns the returned heap string (free it with
+// z::free) and the String is left empty.
+char *String::take() {
+    char *out = self->data;
+    if (!out) {
+        out = (char *)z::malloc(1);
+        if (out) out[0] = 0;
+    }
+    self->data = null;
+    self->len = 0;
+    self->cap = 0;
+    return out;
+}
+
+void String::free() {
+    z::free(self->data);
+    self->data = null;
+    self->len = 0;
+    self->cap = 0;
+}
+
+// ---- Operators ----
+
+bool operator==(String a, String b) {
+    return a.len == b.len && (a.len == 0 || cstring::memcmp(a.data, b.data, a.len) == 0);
+}
+
+bool operator==(String a, str b) {
+    return a.as_str().eq(b);
+}
+
+bool operator==(str a, String b) {
+    return a.eq(b.as_str());
+}
+
+// `s += "text"` / `s += other` / `s += some_str` / `s += 'c'`: appends a copy.
+void operator+=(String *s, String other) {
+    s->push_n(other.data, other.len);
+}
+
+void operator+=(String *s, str text) {
+    s->push(text);
+}
+
+void operator+=(String *s, char ch) {
+    s->push_char(ch);
+}
+
+// `s[i]`: the character at `i`, writable (not bounds-checked).
+char *operator[](String *s, size_t i) {
+    return s->data + i;
+}
+
+// ---- C strings ----
+//
+// Helpers for NUL-terminated `char *` text (null is treated as "").
+
+// strndup is POSIX, not ISO C (msvcrt has none).
+static char *copy_n_alloc(const char *s, size_t n) {
+    size_t len = 0;
+    while (len < n && s[len]) len++;
+    char *out = (char *)cstdlib::malloc(len + 1);
+    if (!out) return null;
+    for (size_t i = 0; i < len; i++) out[i] = s[i];
+    out[len] = '\0';
+    return out;
+}
+
+size_t split(const char *str, char delim, char **tokens, size_t max_tokens) {
+    size_t count = 0;
+    const char *start = str;
+    const char *end = str;
+
+    while (*end != '\0' && count < max_tokens) {
+        if (*end == delim) {
+            size_t len = end - start;
+            tokens[count] = copy_n_alloc(start, len);
+            count++;
+            start = end + 1;
+        }
+        end++;
+    }
+
+    // Add the last token
+    if (count < max_tokens) {
+        size_t len = end - start;
+        tokens[count] = copy_n_alloc(start, len);
+        count++;
+    }
+
+    return count;
+}
+
+size_t split(const char *str, const char *delims, char **tokens, size_t max_tokens) {
+    size_t count = 0;
+    const char *start = str;
+    const char *end = str;
+
+    while (*end != '\0' && count < max_tokens) {
+        if (cstring::strchr(delims, *end) != null) {
+            size_t len = end - start;
+            tokens[count] = copy_n_alloc(start, len);
+            count++;
+            start = end + 1;
+        }
+        end++;
+    }
+
+    // Add the last token
+    if (count < max_tokens) {
+        size_t len = end - start;
+        tokens[count] = copy_n_alloc(start, len);
+        count++;
+    }
+
+    return count;
+}
+
+size_t trim(char *str) {
+    char *start = str;
+    char *end = str + cstring::strlen(str) - 1;
+
+    // Trim leading whitespace
+    while (*start != '\0' && cctype::isspace(*start)) {
+        start++;
+    }
+
+    // Trim trailing whitespace
+    while (end > start && cctype::isspace(*end)) {
+        *end = '\0';
+        end--;
+    }
+
+    // Shift the trimmed string to the beginning
+    if (start != str) {
+        char *dst = str;
+        while (*start != '\0') {
+            *dst++ = *start++;
+        }
+        *dst = '\0';
+    }
+
+    return cstring::strlen(str);
+}
+
+size_t len(const char *s) {
+    return cstring::strlen(s ? s : "");
+}
+
+size_t strlen(const char *s) {
+    return len(s);
+}
+
+char *dup(const char *s) {
+    if (!s) return copy_n_alloc("", 0);
+    return cstring::strdup(s);
+}
+
+char *ndup(const char *s, size_t n) {
+    if (!s) return copy_n_alloc("", 0);
+    return copy_n_alloc(s, n);
+}
+
+int cmp(const char *a, const char *b) {
+    if (!a) a = "";
+    if (!b) b = "";
+    return cstring::strcmp(a, b);
+}
+
+int strcmp(const char *a, const char *b) {
+    return cmp(a, b);
+}
+
+int ncmp(const char *a, const char *b, size_t n) {
+    if (!a) a = "";
+    if (!b) b = "";
+    return cstring::strncmp(a, b, n);
+}
+
+int strncmp(const char *a, const char *b, size_t n) {
+    return ncmp(a, b, n);
+}
+
+char *chr(const char *s, int c) {
+    if (!s) return null;
+    return cstring::strchr(s, c);
+}
+
+char *strchr(const char *s, int c) {
+    return chr(s, c);
+}
+
+char *rchr(const char *s, int c) {
+    if (!s) return null;
+    return cstring::strrchr(s, c);
+}
+
+char *strrchr(const char *s, int c) {
+    return rchr(s, c);
+}
+
+char *find(const char *s, const char *needle) {
+    if (!s || !needle) return null;
+    return cstring::strstr(s, needle);
+}
+
+char *strstr(const char *s, const char *needle) {
+    return find(s, needle);
+}
+
+void *mem_copy(void *dst, const void *src, size_t n) {
+    return cstring::memcpy(dst, src, n);
+}
+
+void *memcpy(void *dst, const void *src, size_t n) {
+    return mem_copy(dst, src, n);
+}
+
+void *mem_move(void *dst, const void *src, size_t n) {
+    return cstring::memmove(dst, src, n);
+}
+
+void *memmove(void *dst, const void *src, size_t n) {
+    return mem_move(dst, src, n);
+}
+
+char *copy_n(char *dst, const char *src, size_t n) {
+    return cstring::strncpy(dst, src, n);
+}
+
+char *strncpy(char *dst, const char *src, size_t n) {
+    return copy_n(dst, src, n);
+}
+
+int is_digit(char ch) {
+    return cctype::isdigit(ch);
+}
+
+int is_space(char ch) {
+    return cctype::isspace(ch);
+}
+
+// printf-style formatting into `buffer` (see `format` for `{}` formatting).
+int cformat(char *buffer, size_t size, const char *fmt, ...) {
+    c::va_list args;
+    c::va_start(args, fmt);
+    int written = cstdio::vsnprintf(buffer, size, fmt, args);
+    c::va_end(args);
+    return written;
+}
+
+// this one is an optimized helper for trim() that doesn't modify or allocate memory, just returns length and a pointer into the same string starting at the first non-whitespace character
+size_t trim(const char *str, const char **out_start) {
+    const char *start = str;
+    const char *end = str + cstring::strlen(str) - 1;
+
+    // Trim leading whitespace
+    while (*start != '\0' && cctype::isspace(*start)) {
+        start++;
+    }
+
+    // Trim trailing whitespace
+    while (end > start && cctype::isspace(*end)) {
+        end--;
+    }
+
+    // Set the output start pointer
+    *out_start = start;
+
+    return end - start + 1;
+}
+
+option<int> contains(const char *str, const char *substr) {
+    const char *pos = cstring::strstr(str, substr);
+    if (pos != null) {
+        return some(pos - str);
+    } else {
+        return none;
+    }
+}
+
+bool replace(char *str, const char *old_substr, const char *new_substr, size_t max_len) {
+    size_t old_len = cstring::strlen(old_substr);
+    size_t new_len = cstring::strlen(new_substr);
+
+    char *pos = cstring::strstr(str, old_substr);
+    if (pos == null) {
+        return false; // old_substr not found
+    }
+
+    // Check if the new string would exceed max_len
+    size_t current_len = cstring::strlen(str);
+    if (current_len - old_len + new_len > max_len) {
+        return false; // Not enough space
+    }
+
+    // Move the part of the string after old_substr to make space for new_substr
+    cstring::memmove(pos + new_len, pos + old_len, cstring::strlen(pos + old_len) + 1);
+
+    // Copy new_substr into the position of old_substr
+    cstring::memcpy(pos, new_substr, new_len);
+
+    return true;
+}
+
+// to_string is very dangerous if used incorrectly since it allocates a string, it MUST be freed!
+char *to_string(int value) {
+    char buffer[12]; // Enough to hold -2147483648 and null terminator
+    int len = cstdio::snprintf(buffer, sizeof(buffer), "%d", value);
+    if (len < 0 || len >= sizeof(buffer)) {
+        return null; // Error or overflow
+    }
+    char *result = copy_n_alloc(buffer, len);
+    return result;
+}
+
+char *to_string(size_t value) {
+    char buffer[21]; // Enough to hold 18446744073709551615 and null terminator
+    int len = cstdio::snprintf(buffer, sizeof(buffer), "%zu", value);
+    if (len < 0 || len >= sizeof(buffer)) {
+        return null; // Error or overflow
+    }
+    char *result = copy_n_alloc(buffer, len);
+    return result;
+}
+
+char *to_string(double value) {
+    char buffer[32]; // Enough to hold a double with precision
+    int len = cstdio::snprintf(buffer, sizeof(buffer), "%f", value);
+    if (len < 0 || len >= sizeof(buffer)) {
+        return null; // Error or overflow
+    }
+    char *result = copy_n_alloc(buffer, len);
+    return result;
+}
+
+char *to_string(const char *value) {
+    if (value == null) {
+        return copy_n_alloc("null", 4);
+    }
+    size_t len = cstring::strlen(value);
+    char *result = copy_n_alloc(value, len);
+    return result;
+}
+
+char *to_string(bool value) {
+    return copy_n_alloc(value ? "true" : "false", value ? 4 : 5);
+}
+
+char *to_string(const void *value) {
+    char buffer[20]; // Enough to hold a pointer value
+    int len = cstdio::snprintf(buffer, sizeof(buffer), "%p", value);
+    if (len < 0 || len >= sizeof(buffer)) {
+        return null; // Error or overflow
+    }
+    char *result = copy_n_alloc(buffer, len);
+    return result;
+}
+
+char *to_string(unsigned long long value) {
+    char buffer[21]; // Enough to hold 18446744073709551615 and null terminator
+    int len = cstdio::snprintf(buffer, sizeof(buffer), "%llu", value);
+    if (len < 0 || len >= sizeof(buffer)) {
+        return null; // Error or overflow
+    }
+    char *result = copy_n_alloc(buffer, len);
+    return result;
+}
+
+char *concat(const char *str1, const char *str2) {
+    size_t len1 = cstring::strlen(str1);
+    size_t len2 = cstring::strlen(str2);
+    char *result = (char *)z::malloc(len1 + len2 + 1);
+    if (result == null) {
+        return null; // Allocation failed
+    }
+    cstring::memcpy(result, str1, len1);
+    cstring::memcpy(result + len1, str2, len2);
+    result[len1 + len2] = '\0';
+    return result;
+}
+
+char *join(const char **strings, size_t count, const char *delimiter) {
+    if (count == 0) {
+        return copy_n_alloc("", 0);
+    }
+
+    size_t delimiter_len = cstring::strlen(delimiter);
+    size_t total_len = 0;
+
+    for (size_t i = 0; i < count; i++) {
+        total_len += cstring::strlen(strings[i]);
+        if (i < count - 1) {
+            total_len += delimiter_len;
+        }
+    }
+
+    char *result = (char *)z::malloc(total_len + 1);
+    if (result == null) {
+        return null; // Allocation failed
+    }
+
+    char *ptr = result;
+    for (size_t i = 0; i < count; i++) {
+        size_t len = cstring::strlen(strings[i]);
+        cstring::memcpy(ptr, strings[i], len);
+        ptr += len;
+        if (i < count - 1) {
+            cstring::memcpy(ptr, delimiter, delimiter_len);
+            ptr += delimiter_len;
+        }
+    }
+    *ptr = '\0';
+
+    return result;
+}

@@ -1,0 +1,44 @@
+// @backends: llvm c native
+cdep "stdio.h";
+
+interface Show {
+    void show();
+}
+
+struct Pt { int x; int y; };
+void Pt::show() { c::printf("(%d,%d)\n", self->x, self->y); }
+
+generic<T: Show> {
+    void show_twice(T *v) { v->show(); v->show(); }
+}
+
+generic<T> {
+    struct Vec2 { T a; T b; };
+    T Vec2::sum() { return self->a + self->b; }
+    generic<U> {
+        U Vec2::conv(U scale) { return (U)self->a * scale + (U)self->b * scale; }
+    }
+}
+
+generic<T> {
+    struct Wrap { Vec2<T> inner; };
+    T Wrap::total() { return self->inner.sum(); }
+}
+
+generic<T: numeric> {
+    T twice(T x) { return x + x; }
+}
+
+int c::main() {
+    Pt p = {1, 2};
+    show_twice(&p);
+    Vec2<int> v = {3, 4};
+    c::printf("%d\n", v.sum());
+    c::printf("%f\n", v.conv<double>(1.5));
+    Wrap<long> w;
+    w.inner.a = 10; w.inner.b = 20;
+    c::printf("%ld\n", w.total());
+    int (*f)(int) = twice<int>;
+    c::printf("%d %f\n", f(21), twice(1.25));
+    return 0;
+}

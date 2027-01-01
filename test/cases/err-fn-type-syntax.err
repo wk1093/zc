@@ -1,0 +1,1 @@
+error: a `fn` type is written `fn<R(A, ...)>`, e.g. `fn<int(int)>` or `fn<void()>`

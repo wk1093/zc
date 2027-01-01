@@ -1,0 +1,43 @@
+// @backends: llvm c native
+import z::io;
+
+int c::sum(int n, ...) {
+    __builtin_va_list ap;
+    __builtin_va_start(ap, n);
+    __builtin_va_list cp;
+    __builtin_va_copy(cp, ap);
+    int s = 0;
+    for (int i = 0; i < n; i++) s += __builtin_va_arg(ap, int);
+    for (int i = 0; i < n; i++) s += __builtin_va_arg(cp, int);
+    __builtin_va_end(cp);
+    __builtin_va_end(ap);
+    return s;
+}
+
+double c::avg(int n, ...) {
+    __builtin_va_list ap;
+    __builtin_va_start(ap, n);
+    double t = 0;
+    for (int i = 0; i < n; i++) t += __builtin_va_arg(ap, double);
+    __builtin_va_end(ap);
+    return t / n;
+}
+
+int c::vfmt(char *buf, unsigned long n, const char *f, __builtin_va_list ap) {
+    return c::vsnprintf(buf, n, f, ap);
+}
+
+int c::fmt(char *buf, unsigned long n, const char *f, ...) {
+    __builtin_va_list ap;
+    __builtin_va_start(ap, f);
+    int r = c::vfmt(buf, n, f, ap);
+    __builtin_va_end(ap);
+    return r;
+}
+
+int c::main() {
+    char buf[64];
+    c::fmt(buf, sizeof(buf), "%d-%s-%.1f", 7, "x", 2.5);
+    io::printf("%d %.2f %s\n", c::sum(3, 1, 2, 3), c::avg(2, 1.0, 2.0), buf);
+    return 0;
+}

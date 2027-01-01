@@ -1,0 +1,313 @@
+// MessagePack (binary) for Z values and serial::Node trees.
+//
+//     size_t len;
+//     unsigned char *bytes = msgpack::encode(&len, user);
+//     User back = {};
+//     if (!msgpack::decode(bytes, len, &back)) io::eprintf("%s\n", serial::last_error());
+//
+// Struct fields use their `msgpack:"..."` tags and are written as maps keyed
+// by name. Binary (bin) values read as strings; extension types are rejected.
+ns z::msgpack;
+
+import z;
+import z::reflect;
+import z::serial;
+import cstring;
+
+// ---- Writing ----
+
+struct Buf {
+    unsigned char *data;
+    size_t len;
+    size_t cap;
+};
+
+static void put(Buf *b, const void *bytes, size_t n) {
+    if (b->len + n > b->cap) {
+        size_t cap = b->cap ? b->cap * 2 : 64;
+        while (cap < b->len + n) cap *= 2;
+        b->data = (unsigned char *)z::realloc(b->data, cap);
+        b->cap = cap;
+    }
+    cstring::memcpy(b->data + b->len, bytes, n);
+    b->len += n;
+}
+
+static void put_byte(Buf *b, unsigned int v) {
+    unsigned char c = (unsigned char)v;
+    put(b, &c, 1);
+}
+
+// `tag` followed by `v` as an n-byte big-endian number.
+static void put_be(Buf *b, unsigned int tag, unsigned long long v, int n) {
+    unsigned char tmp[9];
+    tmp[0] = (unsigned char)tag;
+    for (int i = 0; i < n; i++) tmp[1 + i] = (unsigned char)(v >> (8 * (n - 1 - i)));
+    put(b, tmp, (size_t)(n + 1));
+}
+
+static void put_len(Buf *b, size_t n, unsigned int fix, unsigned int fix_max, unsigned int t8, unsigned int t16, unsigned int t32) {
+    if (n <= fix_max) put_byte(b, fix | (unsigned int)n);
+    else if (t8 && n <= 0xff) put_be(b, t8, n, 1);
+    else if (n <= 0xffff) put_be(b, t16, n, 2);
+    else put_be(b, t32, n, 4);
+}
+
+static void put_str(Buf *b, const char *s, size_t n) {
+    put_len(b, n, 0xa0, 31, 0xd9, 0xda, 0xdb);
+    put(b, s, n);
+}
+
+static void write_node(Buf *b, const serial::Node *n) {
+    switch (n->kind) {
+    case serial::SERIAL_NULL:
+        put_byte(b, 0xc0);
+        return;
+    case serial::SERIAL_BOOL:
+        put_byte(b, n->b ? 0xc3 : 0xc2);
+        return;
+    case serial::SERIAL_INT: {
+        if (n->is_unsigned || n->i >= 0) {
+            unsigned long long u = (unsigned long long)n->i;
+            if (u < 128) put_byte(b, (unsigned int)u);
+            else if (u <= 0xff) put_be(b, 0xcc, u, 1);
+            else if (u <= 0xffff) put_be(b, 0xcd, u, 2);
+            else if (u <= 0xffffffffULL) put_be(b, 0xce, u, 4);
+            else put_be(b, 0xcf, u, 8);
+        } else {
+            long long v = n->i;
+            if (v >= -32) put_byte(b, (unsigned int)(v & 0xff));
+            else if (v >= -128) put_be(b, 0xd0, (unsigned long long)v, 1);
+            else if (v >= -32768) put_be(b, 0xd1, (unsigned long long)v, 2);
+            else if (v >= -2147483648LL) put_be(b, 0xd2, (unsigned long long)v, 4);
+            else put_be(b, 0xd3, (unsigned long long)v, 8);
+        }
+        return;
+    }
+    case serial::SERIAL_FLOAT: {
+        unsigned long long bits;
+        double f = n->f;
+        cstring::memcpy(&bits, &f, 8);
+        put_be(b, 0xcb, bits, 8);
+        return;
+    }
+    case serial::SERIAL_STRING:
+        put_str(b, n->s, n->len);
+        return;
+    case serial::SERIAL_ARRAY:
+        put_len(b, n->count, 0x90, 15, 0, 0xdc, 0xdd);
+        for (size_t i = 0; i < n->count; i++) write_node(b, n->items[i]);
+        return;
+    case serial::SERIAL_OBJECT:
+        put_len(b, n->count, 0x80, 15, 0, 0xde, 0xdf);
+        for (size_t i = 0; i < n->count; i++) {
+            put_str(b, n->keys[i], cstring::strlen(n->keys[i]));
+            write_node(b, n->items[i]);
+        }
+        return;
+    }
+}
+
+// The MessagePack encoding of a node tree; its size is stored in `*len`.
+unsigned char *write(const serial::Node *n, size_t *len) {
+    Buf b;
+    b.data = null;
+    b.len = 0;
+    b.cap = 0;
+    if (n) write_node(&b, n);
+    else put_byte(&b, 0xc0);
+    if (len) *len = b.len;
+    return b.data;
+}
+
+// The MessagePack bytes of the second argument; null on error.
+unsigned char *encode(size_t *len, ...args) {
+    if (len) *len = 0;
+    if (!args.count) {
+        serial::clear_error();
+        serial::fail("msgpack: no value to encode");
+        return null;
+    }
+    serial::Node *n = serial::to_node(args.items[0], "msgpack");
+    if (!n) return null;
+    unsigned char *out = write(n, len);
+    n->free();
+    return out;
+}
+
+// ---- Reading ----
+
+struct Reader {
+    const unsigned char *p;
+    size_t pos;
+    size_t len;
+    int depth;
+};
+
+static int truncated(Reader *r) {
+    return serial::fail("msgpack: unexpected end of data at byte {}", r->pos);
+}
+
+static int get_be(Reader *r, int n, unsigned long long *out) {
+    if (r->pos + (size_t)n > r->len) return truncated(r);
+    unsigned long long v = 0;
+    for (int i = 0; i < n; i++) v = (v << 8) | r->p[r->pos + (size_t)i];
+    r->pos += (size_t)n;
+    *out = v;
+    return 1;
+}
+
+static long long sign(unsigned long long v, int bytes) {
+    if (bytes >= 8) return (long long)v;
+    unsigned long long bit = 1ULL << (bytes * 8 - 1);
+    return (long long)((v ^ bit) - bit);
+}
+
+static serial::Node *read_node(Reader *r);
+
+static serial::Node *read_str(Reader *r, size_t n) {
+    if (r->pos + n > r->len) {
+        truncated(r);
+        return null;
+    }
+    serial::Node *s = serial::new_string_n((const char *)r->p + r->pos, n);
+    r->pos += n;
+    return s;
+}
+
+static serial::Node *read_array(Reader *r, size_t n) {
+    if (n > r->len - r->pos) {
+        truncated(r);
+        return null;
+    }
+    serial::Node *arr = serial::new_array();
+    for (size_t i = 0; i < n; i++) {
+        serial::Node *item = read_node(r);
+        if (!item) {
+            arr->free();
+            return null;
+        }
+        arr->push(item);
+    }
+    return arr;
+}
+
+static serial::Node *read_map(Reader *r, size_t n) {
+    if (n > (r->len - r->pos) / 2) {
+        truncated(r);
+        return null;
+    }
+    serial::Node *obj = serial::new_object();
+    for (size_t i = 0; i < n; i++) {
+        size_t at = r->pos;
+        serial::Node *key = read_node(r);
+        if (!key) {
+            obj->free();
+            return null;
+        }
+        char tmp[32];
+        const char *k = key->s;
+        if (key->kind == serial::SERIAL_INT) {
+            reflect::format(tmp, sizeof(tmp), "{}", key->i);
+            k = tmp;
+        } else if (key->kind != serial::SERIAL_STRING) {
+            key->free();
+            obj->free();
+            serial::fail("msgpack: map key at byte {} is not a string or integer", at);
+            return null;
+        }
+        serial::Node *value = read_node(r);
+        if (!value) {
+            key->free();
+            obj->free();
+            return null;
+        }
+        obj->set(k, value);
+        key->free();
+    }
+    return obj;
+}
+
+static serial::Node *read_node(Reader *r) {
+    if (r->pos >= r->len) {
+        truncated(r);
+        return null;
+    }
+    if (++r->depth > 512) {
+        serial::fail("msgpack: nesting too deep");
+        return null;
+    }
+    size_t at = r->pos;
+    unsigned int t = r->p[r->pos++];
+    unsigned long long v = 0;
+    serial::Node *out = null;
+    if (t <= 0x7f) out = serial::new_int((long long)t);
+    else if (t >= 0xe0) out = serial::new_int((long long)t - 256);
+    else if ((t & 0xe0) == 0xa0) out = read_str(r, t & 0x1f);
+    else if ((t & 0xf0) == 0x90) out = read_array(r, t & 0x0f);
+    else if ((t & 0xf0) == 0x80) out = read_map(r, t & 0x0f);
+    else if (t == 0xc0) out = serial::new_null();
+    else if (t == 0xc2 || t == 0xc3) out = serial::new_bool(t == 0xc3);
+    else if (t >= 0xcc && t <= 0xcf) {
+        int n = 1 << (t - 0xcc);
+        if (get_be(r, n, &v)) out = serial::new_uint(v);
+    } else if (t >= 0xd0 && t <= 0xd3) {
+        int n = 1 << (t - 0xd0);
+        if (get_be(r, n, &v)) out = serial::new_int(sign(v, n));
+    } else if (t == 0xca) {
+        if (get_be(r, 4, &v)) {
+            unsigned int bits = (unsigned int)v;
+            float f;
+            cstring::memcpy(&f, &bits, 4);
+            out = serial::new_float((double)f);
+        }
+    } else if (t == 0xcb) {
+        if (get_be(r, 8, &v)) {
+            double d;
+            cstring::memcpy(&d, &v, 8);
+            out = serial::new_float(d);
+        }
+    } else if (t == 0xd9 || t == 0xc4) {
+        if (get_be(r, 1, &v)) out = read_str(r, (size_t)v);
+    } else if (t == 0xda || t == 0xc5) {
+        if (get_be(r, 2, &v)) out = read_str(r, (size_t)v);
+    } else if (t == 0xdb || t == 0xc6) {
+        if (get_be(r, 4, &v)) out = read_str(r, (size_t)v);
+    } else if (t == 0xdc || t == 0xdd) {
+        if (get_be(r, t == 0xdc ? 2 : 4, &v)) out = read_array(r, (size_t)v);
+    } else if (t == 0xde || t == 0xdf) {
+        if (get_be(r, t == 0xde ? 2 : 4, &v)) out = read_map(r, (size_t)v);
+    } else {
+        serial::fail("msgpack: unsupported type byte 0x{:02x} at byte {}", t, at);
+    }
+    r->depth--;
+    return out;
+}
+
+// Reads one MessagePack value from `len` bytes. Null on error.
+serial::Node *parse(const void *data, size_t len) {
+    serial::clear_error();
+    Reader r;
+    r.p = (const unsigned char *)data;
+    r.pos = 0;
+    r.len = data ? len : 0;
+    r.depth = 0;
+    serial::Node *n = read_node(&r);
+    if (n && r.pos != r.len) {
+        n->free();
+        serial::fail("msgpack: {} unexpected bytes after the value", r.len - r.pos);
+        return null;
+    }
+    return n;
+}
+
+// Reads `len` bytes into `*args[0]`: `msgpack::decode(bytes, len, &user)`.
+int decode(const void *data, size_t len, ...args) {
+    reflect::Any target;
+    if (!serial::target_of(args, &target)) return 0;
+    serial::Node *n = parse(data, len);
+    if (!n) return 0;
+    int ok = serial::from_node(n, target, "msgpack");
+    n->free();
+    return ok;
+}

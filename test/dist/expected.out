@@ -1,0 +1,18 @@
+== dist host
+  bundle libgreet.so
+  bundle libzlang.so
+Packaged app/build/dist/app-0.3.0-HOST.tar.gz
+bin/app
+lib/z/libgreet.so
+lib/z/libzlang.so
+hello, dist
+== multi-target
+ HOST ok
+ aarch64-apple-darwin skipped (no usable C toolchain or Z standard library)
+1 of 2 targets succeeded
+host output ok
+== c backend
+Packaged solo/build/dist/solo-0.3.0-HOST.tar.gz
+deps/zlang/io.c
+Makefile
+src/main.c

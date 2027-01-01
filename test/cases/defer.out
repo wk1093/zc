@@ -1,0 +1,17 @@
+  early: cleanup 2
+  early: cleanup 1
+ret 40
+  early: fell through
+  early: cleanup 2
+  early: cleanup 1
+ret -1
+  body
+  end of iteration 0
+  end of iteration 1
+  body
+  end of iteration 2
+  end of iteration 3
+  in block
+  inner block closes
+  stmt-expr closes
+v=7 pair=1,2 counter=2

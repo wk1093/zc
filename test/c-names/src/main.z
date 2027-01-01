@@ -1,0 +1,9 @@
+ns ::;
+cdep "string.h";
+
+int c::main() {
+    char quote = '"';
+    const char *text = "c::unchanged";
+    if (c::strcmp(text, "c::unchanged") != 0) return 1;
+    return quote != '"';
+}

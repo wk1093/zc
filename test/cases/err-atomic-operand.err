@@ -1,0 +1,1 @@
+error: `__atomic_fetch_add` needs a pointer to an integer, found `double *`

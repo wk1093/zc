@@ -1,0 +1,5 @@
+// @error
+int c::main() {
+    int i = 1;
+    return _Generic(i, int: 0, default: 1);
+}

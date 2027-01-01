@@ -1,0 +1,38 @@
+import z::io;
+
+typedef double Real;
+struct V { int x; };
+
+const char *kind(int x) { return "int"; }
+const char *kind(long x) { return "long"; }
+const char *kind(double x) { return "double"; }
+const char *kind(float x) { return "float"; }
+const char *kind(char x) { return "char"; }
+const char *kind(const char *x) { return "string"; }
+const char *kind(V v) { return "V"; }
+const char *kind(V *v) { return "V*"; }
+const char *kind(int a, int b) { return "int,int"; }
+
+static int twice(int x) { return x * 2; }
+
+// A closure or function picks the overload taking a matching `fn` value.
+const char *pick(int x, const char *s) { return "text"; }
+const char *pick(int x, fn<int(int)> f) { return f(x) == 6 ? "fn" : "?"; }
+const char *pick(int x, fn<void(int)> f) { return "void fn"; }
+static result<double> half(int x) { return ok(x / 2.0); }
+
+int c::main() {
+    int i = 1; long l = 2; double d = 3; float f = 4; char ch = 'c'; Real r = 1.5;
+    V v = { 1 };
+    io::printf("%s %s %s %s %s %s\n", kind(i), kind(l), kind(d), kind(f), kind(ch), kind("s"));
+    io::printf("%s %s %s %s\n", kind(v), kind(&v), kind(1, 2), kind(r));
+    io::printf("%s %s %s %s\n", kind(i + 1.0), kind(i * 2), kind((double)i), kind((float)d));
+    io::printf("%s %s %s %s\n", kind(i < 2), kind(i ? d : 0.0), kind(twice(3)), kind(v.x));
+    io::printf("%s %s\n", kind(2.5f), kind(2.5));
+    result<double> h = half(3);
+    io::printf("%s %s\n", kind(h.val), kind(unwrap_or(half(5), 0.0)));
+    int k = 3;
+    io::printf("%s %s %s %s\n", pick(3, "s"), pick(3, twice), pick(2, fn<int>(int x) { return x + 4; }),
+               pick(3, fn[&k](int x) { k += x; }));
+    return 0;
+}

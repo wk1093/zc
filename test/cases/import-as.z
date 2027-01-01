@@ -1,0 +1,9 @@
+import z::io as ::;
+import z::string as s;
+
+int c::main() {
+    println("{}", 42);
+    char *joined = s::concat("ab", "cd");
+    printf("%s %zu\n", joined, s::len(joined));
+    return 0;
+}

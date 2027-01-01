@@ -1,0 +1,17 @@
+import z::io;
+import ops;
+
+int mul(int a, int b) { return a * b; }
+
+int c::main() {
+    int xs[4] = {1, 2, 3, 4};
+    io::println("sum {}", ops::fold(xs, 0, fn(int a, int b) { return a + b; }));
+    io::println("product {}", ops::fold(xs, 1, mul));
+    int k = 10;
+    ops::each<int>(xs, fn(int *p) { *p += k; });
+    io::println("each {} {}", xs[0], xs[3]);
+    io::println("twice {}", ops::twice(fn(int x) { return x * 3; }, 2));
+    ops::Op op = {fn(int a, int b) { return a - b; }, "sub"};
+    io::println("{} {}", op.name, ops::run(op, 9, 4));
+    return 0;
+}

@@ -1,0 +1,3619 @@
+ns zc::zir_front;
+
+// C header lowering: compiles the bodies of `static inline` functions (and
+// the static data they use) from `cdep` headers into ZIR.
+//
+// Z code is lowered by src/front/lower.z. Header function bodies are plain C,
+// so libclang parses them and supplies the C semantics (implicit conversions,
+// record layouts, constant evaluation); zir_add_c_definitions() then lowers
+// the definitions a module actually calls into the same ZIR module, so the
+// LLVM and C backends see one explicit, target-resolved program.
+
+cdep "stdio.h";
+cdep "stdarg.h";
+cdep "stdlib.h";
+cdep "string.h";
+cdep "clang-c/Index.h";
+
+import z;
+import z::string;
+import zc::mangle as ::;
+import zc::zir as ::;
+import zc::front::cheader;
+
+using namespace z;
+using namespace zc;
+
+#define LCAT_VOID  0
+#define LCAT_INT   1
+#define LCAT_BOOL  2
+#define LCAT_FLOAT 3
+#define LCAT_PTR   4
+#define LCAT_AGG   5
+#define LCAT_FUNC  6
+#define LCAT_BAD   7
+
+// ---- Arena ----
+
+struct LArenaBlock {
+    LArenaBlock *next;
+    size_t used;
+    size_t size;
+};
+
+struct LCursors {
+    c::CXCursor *items;
+    size_t len;
+    size_t cap;
+};
+
+struct LLocal {
+    c::CXCursor decl;
+    ZV addr;
+};
+
+struct LLabel {
+    char *name;
+    int block;
+};
+
+struct LCase {
+    c::CXCursor stmt;
+    int block;
+};
+
+struct LSwitch {
+    LCase *cases;
+    size_t len;
+    size_t cap;
+    LSwitch *outer;
+};
+
+// Where an initializer writes: local memory at `base`, or the byte image of
+// global symbol `sym`.
+struct LSink {
+    int global;
+    int sym;
+    ZV base;
+};
+
+struct LVal {
+    ZV v;
+    c::CXType t;
+};
+
+struct LAddr {
+    ZV p;
+    c::CXType t;
+    long long align;
+    long long bit_off;
+    long long bit_width;
+    int is_bitfield;
+};
+
+// An address constant: symbol `sym` (or -1) plus `off`, or an integer.
+struct LConst {
+    int sym;
+    long long off;
+    int is_null;
+    int is_int;
+    long long ival;
+};
+
+struct LRecord {
+    c::CXCursor decl;
+    int id;
+};
+
+struct LGen {
+    c::CXTranslationUnit tu;
+    LArenaBlock *arena;
+    ZMod *m;
+    ZFunc *f;
+    char *error;
+    c::CXCursor at;
+    int terminated;
+    int cur_block;
+    int string_count;
+    int static_count;
+    int darwin;
+    int x86;
+    // symbol index -> declaration
+    c::CXCursor *sym_decls;
+    int capdecls;
+    // record type cache
+    LRecord *records;
+    size_t nrecords;
+    size_t caprecords;
+    // current function
+    LLocal *locals;
+    size_t nlocals;
+    size_t caplocals;
+    LLabel *labels;
+    size_t nlabels;
+    size_t caplabels;
+    int *break_stack;
+    int *continue_stack;
+    size_t loop_depth;
+    size_t loop_cap;
+    LSwitch *sw;
+    const char *fn_name;
+    c::CXType fn_ret;
+    int fn_sig;
+};
+
+static void io_oom() {
+    c::fprintf(c::stderr, "zc: out of memory\n");
+    c::abort();
+}
+
+static void *arena_alloc(LGen *g, size_t size) {
+    size = (size + 15) & ~((size_t)15);
+    LArenaBlock *block = g->arena;
+    if (!block || block->used + size > block->size) {
+        size_t cap = size > 1048576 ? size : 1048576;
+        LArenaBlock *fresh = (LArenaBlock *)z::malloc(sizeof(LArenaBlock) + 16 + cap);
+        if (!fresh) {
+            io_oom();
+            return null;
+        }
+        fresh->next = block;
+        fresh->used = 0;
+        fresh->size = cap;
+        g->arena = fresh;
+        block = fresh;
+    }
+    char *base = (char *)block + ((sizeof(LArenaBlock) + 15) & ~((size_t)15));
+    void *out = base + block->used;
+    block->used += size;
+    c::memset(out, 0, size);
+    return out;
+}
+
+static void arena_free(LGen *g) {
+    LArenaBlock *block = g->arena;
+    while (block) {
+        LArenaBlock *next = block->next;
+        z::free(block);
+        block = next;
+    }
+    g->arena = null;
+}
+
+static char *gstr(LGen *g, const char *text) {
+    size_t n = c::strlen(text);
+    char *out = (char *)arena_alloc(g, n + 1);
+    c::memcpy(out, text, n + 1);
+    return out;
+}
+
+static char *gfmt(LGen *g, const char *fmt, ...) {
+    c::va_list ap;
+    c::va_start(ap, fmt);
+    int n = c::vsnprintf(null, 0, fmt, ap);
+    c::va_end(ap);
+    char *out = (char *)arena_alloc(g, (size_t)n + 1);
+    c::va_start(ap, fmt);
+    c::vsnprintf(out, (size_t)n + 1, fmt, ap);
+    c::va_end(ap);
+    return out;
+}
+
+static void buf_fmt(StrBuf *buf, const char *fmt, ...) {
+    char small[512];
+    c::va_list ap;
+    c::va_start(ap, fmt);
+    int n = c::vsnprintf(small, sizeof(small), fmt, ap);
+    c::va_end(ap);
+    if (n < (int)sizeof(small)) {
+        buf.push(small);
+        return;
+    }
+    char *big = (char *)z::malloc((size_t)n + 1);
+    if (!big) io_oom();
+    c::va_start(ap, fmt);
+    c::vsnprintf(big, (size_t)n + 1, fmt, ap);
+    c::va_end(ap);
+    buf.push(big);
+    z::free(big);
+}
+
+// ---- libclang helpers ----
+
+static char *cx_take(LGen *g, c::CXString s) {
+    const char *text = c::clang_getCString(s);
+    char *out = gstr(g, text ? text : "");
+    c::clang_disposeString(s);
+    return out;
+}
+
+static c::enum_CXChildVisitResult c::zc_zf_collect_visit(c::CXCursor cursor, c::CXCursor parent, void *data) {
+    LCursors *list = (LCursors *)data;
+    if (list->len == list->cap) {
+        size_t cap = list->cap ? list->cap * 2 : 8;
+        c::CXCursor *items = (c::CXCursor *)z::realloc(list->items, cap * sizeof(c::CXCursor));
+        if (!items) io_oom();
+        list->items = items;
+        list->cap = cap;
+    }
+    list->items[list->len++] = cursor;
+    return c::CXChildVisit_Continue;
+}
+
+// Children are copied into the arena so callers never free them.
+static LCursors children(LGen *g, c::CXCursor cursor) {
+    LCursors list;
+    list.items = null;
+    list.len = 0;
+    list.cap = 0;
+    c::clang_visitChildren(cursor, &c::zc_zf_collect_visit, &list);
+    LCursors out;
+    out.len = list.len;
+    out.cap = list.len;
+    out.items = null;
+    if (list.len) {
+        out.items = (c::CXCursor *)arena_alloc(g, list.len * sizeof(c::CXCursor));
+        c::memcpy(out.items, list.items, list.len * sizeof(c::CXCursor));
+    }
+    if (list.items) z::free(list.items);
+    return out;
+}
+
+static LCursors expr_children(LGen *g, c::CXCursor cursor) {
+    LCursors all = children(g, cursor);
+    size_t used = 0;
+    for (size_t i = 0; i < all.len; i++) {
+        if (c::clang_isExpression(c::clang_getCursorKind(all.items[i]))) all.items[used++] = all.items[i];
+    }
+    all.len = used;
+    return all;
+}
+
+static c::enum_CXVisitorResult c::zc_zf_field_visit(c::CXCursor cursor, void *data) {
+    c::zc_zf_collect_visit(cursor, cursor, data);
+    return c::CXVisit_Continue;
+}
+
+static LCursors record_fields(LGen *g, c::CXType type) {
+    LCursors list;
+    list.items = null;
+    list.len = 0;
+    list.cap = 0;
+    c::clang_Type_visitFields(c::clang_getCanonicalType(type), &c::zc_zf_field_visit, &list);
+    LCursors out;
+    out.len = list.len;
+    out.cap = list.len;
+    out.items = null;
+    if (list.len) {
+        out.items = (c::CXCursor *)arena_alloc(g, list.len * sizeof(c::CXCursor));
+        c::memcpy(out.items, list.items, list.len * sizeof(c::CXCursor));
+    }
+    if (list.items) z::free(list.items);
+    return out;
+}
+
+static int ckind(c::CXCursor cursor) {
+    return (int)c::clang_getCursorKind(cursor);
+}
+
+static int is_array_or_function_kind(int kind) {
+    return kind == c::CXType_ConstantArray || kind == c::CXType_IncompleteArray ||
+           kind == c::CXType_VariableArray || kind == c::CXType_DependentSizedArray ||
+           kind == c::CXType_FunctionProto || kind == c::CXType_FunctionNoProto;
+}
+
+// A parameter declared with array or function type really has pointer type
+// (C11 6.7.6.3p7-8); take the adjusted type from the function's prototype.
+static int adjusted_param_type(c::CXCursor parm, c::CXType *out) {
+    c::CXCursor fn = c::clang_getCursorSemanticParent(parm);
+    int nargs = c::clang_Cursor_getNumArguments(fn);
+    for (int i = 0; i < nargs; i++) {
+        if (c::clang_equalCursors(c::clang_Cursor_getArgument(fn, (unsigned int)i), parm)) {
+            c::CXType t = c::clang_getArgType(c::clang_getCanonicalType(c::clang_getCursorType(fn)), (unsigned int)i);
+            if (t.kind == c::CXType_Invalid) return 0;
+            *out = t;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static c::enum_CXChildVisitResult c::zc_zf_only_child(c::CXCursor cursor, c::CXCursor parent, void *data) {
+    c::CXCursor *slot = (c::CXCursor *)data;
+    if (!c::clang_Cursor_isNull(slot[0])) {
+        slot[1] = cursor;
+        return c::CXChildVisit_Break;
+    }
+    slot[0] = cursor;
+    return c::CXChildVisit_Continue;
+}
+
+// libclang reports the declared (unadjusted) type for array/function
+// parameters and for the expressions that name them, so correct those here.
+static c::CXType ctype(c::CXCursor cursor) {
+    c::CXType t = c::clang_getCursorType(cursor);
+    if (!is_array_or_function_kind((int)c::clang_getCanonicalType(t).kind)) return t;
+    c::CXCursor at = cursor;
+    for (int depth = 0; depth < 8; depth++) {
+        int kind = (int)c::clang_getCursorKind(at);
+        if (kind == c::CXCursor_ParmDecl) {
+            c::CXType adjusted;
+            return adjusted_param_type(at, &adjusted) ? adjusted : t;
+        }
+        if (kind == c::CXCursor_DeclRefExpr) {
+            c::CXCursor decl = c::clang_getCursorReferenced(at);
+            if (c::clang_getCursorKind(decl) != c::CXCursor_ParmDecl) return t;
+            at = decl;
+            continue;
+        }
+        if (kind != c::CXCursor_UnexposedExpr && kind != c::CXCursor_ParenExpr) return t;
+        c::CXCursor slot[2];
+        slot[0] = c::clang_getNullCursor();
+        slot[1] = c::clang_getNullCursor();
+        c::clang_visitChildren(at, &c::zc_zf_only_child, slot);
+        if (c::clang_Cursor_isNull(slot[0]) || !c::clang_Cursor_isNull(slot[1])) return t;
+        if (!c::clang_equalTypes(c::clang_getCursorType(slot[0]), t)) return t;
+        at = slot[0];
+    }
+    return t;
+}
+
+static unsigned int cursor_offset(c::CXCursor cursor) {
+    unsigned int offset = 0;
+    c::clang_getFileLocation(c::clang_getRangeStart(c::clang_getCursorExtent(cursor)), null, null, null, &offset);
+    return offset;
+}
+
+static unsigned int cursor_end_offset(c::CXCursor cursor) {
+    unsigned int offset = 0;
+    c::clang_getFileLocation(c::clang_getRangeEnd(c::clang_getCursorExtent(cursor)), null, null, null, &offset);
+    return offset;
+}
+
+static int same_extent(c::CXCursor a, c::CXCursor b) {
+    return cursor_offset(a) == cursor_offset(b) && cursor_end_offset(a) == cursor_end_offset(b);
+}
+
+static c::CXCursor strip_parens(c::CXCursor cursor) {
+    while (c::clang_getCursorKind(cursor) == c::CXCursor_ParenExpr) {
+        LCursors kids;
+        kids.items = null;
+        kids.len = 0;
+        kids.cap = 0;
+        c::clang_visitChildren(cursor, &c::zc_zf_collect_visit, &kids);
+        if (kids.len != 1) {
+            if (kids.items) z::free(kids.items);
+            break;
+        }
+        cursor = kids.items[0];
+        z::free(kids.items);
+    }
+    return cursor;
+}
+
+static void gen_error(LGen *g, c::CXCursor cursor, const char *fmt, ...) {
+    if (g->error) return;
+    char message[1024];
+    c::va_list ap;
+    c::va_start(ap, fmt);
+    c::vsnprintf(message, sizeof(message), fmt, ap);
+    c::va_end(ap);
+    c::CXString file;
+    unsigned int line = 0, column = 0;
+    c::clang_getPresumedLocation(c::clang_getCursorLocation(cursor), &file, &line, &column);
+    const char *name = c::clang_getCString(file);
+    StrBuf buf; buf.init();
+    if (name && *name) buf_fmt(&buf, "%s:%u:%u: %s", name, line, column, message);
+    else buf_fmt(&buf, "%s", message);
+    c::clang_disposeString(file);
+    g->error = buf.take();
+}
+
+// ---- Types ----
+
+static c::CXType canon(c::CXType t) {
+    return c::clang_getCanonicalType(t);
+}
+
+static int tkind(c::CXType t) {
+    return (int)canon(t).kind;
+}
+
+static long long tsize(c::CXType t) {
+    long long size = c::clang_Type_getSizeOf(canon(t));
+    return size < 0 ? 0 : size;
+}
+
+static long long talign(c::CXType t) {
+    long long align = c::clang_Type_getAlignOf(canon(t));
+    return align < 1 ? 1 : align;
+}
+
+static c::CXType enum_int_type(c::CXType t) {
+    return c::clang_getEnumDeclIntegerType(c::clang_getTypeDeclaration(canon(t)));
+}
+
+static int tcat(c::CXType t) {
+    c::CXType ct = canon(t);
+    switch ((int)ct.kind) {
+    case c::CXType_Void: return LCAT_VOID;
+    case c::CXType_Bool: return LCAT_BOOL;
+    case c::CXType_Char_U: case c::CXType_UChar: case c::CXType_Char16: case c::CXType_Char32:
+    case c::CXType_UShort: case c::CXType_UInt: case c::CXType_ULong: case c::CXType_ULongLong:
+    case c::CXType_UInt128: case c::CXType_Char_S: case c::CXType_SChar: case c::CXType_WChar:
+    case c::CXType_Short: case c::CXType_Int: case c::CXType_Long: case c::CXType_LongLong:
+    case c::CXType_Int128: case c::CXType_Enum:
+        return LCAT_INT;
+    case c::CXType_Float: case c::CXType_Double: case c::CXType_LongDouble:
+        return LCAT_FLOAT;
+    case c::CXType_Pointer: case c::CXType_BlockPointer: case c::CXType_NullPtr:
+        return LCAT_PTR;
+    case c::CXType_Record: case c::CXType_ConstantArray: case c::CXType_IncompleteArray:
+        return LCAT_AGG;
+    case c::CXType_FunctionProto: case c::CXType_FunctionNoProto:
+        return LCAT_FUNC;
+    }
+    return LCAT_BAD;
+}
+
+static int tsigned(c::CXType t) {
+    c::CXType ct = canon(t);
+    if (ct.kind == c::CXType_Enum) ct = canon(enum_int_type(ct));
+    switch ((int)ct.kind) {
+    case c::CXType_Char_S: case c::CXType_SChar: case c::CXType_WChar: case c::CXType_Short:
+    case c::CXType_Int: case c::CXType_Long: case c::CXType_LongLong: case c::CXType_Int128:
+        return 1;
+    }
+    return 0;
+}
+
+static long long tbits(c::CXType t) {
+    return tsize(t) * 8;
+}
+
+static int is_array(c::CXType t) {
+    int k = tkind(t);
+    return k == c::CXType_ConstantArray || k == c::CXType_IncompleteArray || k == c::CXType_VariableArray;
+}
+
+static int is_union(c::CXType t) {
+    c::CXCursor decl = c::clang_getTypeDeclaration(canon(t));
+    return c::clang_getCursorKind(decl) == c::CXCursor_UnionDecl;
+}
+
+static c::CXType elem_type(c::CXType t) {
+    c::CXType ct = canon(t);
+    if (ct.kind == c::CXType_Pointer) return c::clang_getPointeeType(ct);
+    return c::clang_getArrayElementType(ct);
+}
+
+static int types_same(c::CXType a, c::CXType b) {
+    return c::clang_equalTypes(c::clang_getUnqualifiedType(canon(a)), c::clang_getUnqualifiedType(canon(b))) != 0;
+}
+
+static int is_volatile(c::CXType t) {
+    return c::clang_isVolatileQualifiedType(t) != 0;
+}
+
+static int zfloat(LGen *g, c::CXType t) {
+    int k = tkind(t);
+    if (k == c::CXType_Float) return zt_float(g->m, 32);
+    if (k == c::CXType_Double) return zt_float(g->m, 64);
+    if (k == c::CXType_LongDouble && tsize(t) == 8) return zt_float(g->m, 64);
+    if (k == c::CXType_LongDouble && g->x86) return zt_float(g->m, 80);
+    if (k == c::CXType_LongDouble && tsize(t) == 16) return zt_float(g->m, 128);
+    gen_error(g, g->at, "floating type '%s' is not supported",
+              cx_take(g, c::clang_getTypeSpelling(t)));
+    return zt_float(g->m, 64);
+}
+
+// ZIR type of an SSA value of C type `t`. Aggregates and functions are
+// handled through their address.
+static int zty(LGen *g, c::CXType t) {
+    int cat = tcat(t);
+    if (cat == LCAT_VOID) return zt_void(g->m);
+    if (cat == LCAT_BOOL) return zt_int(g->m, 8);
+    if (cat == LCAT_INT) {
+        long long bits = tbits(t);
+        if (bits != 8 && bits != 16 && bits != 32 && bits != 64 && bits != 128) {
+            gen_error(g, g->at, "integer type '%s' is not supported",
+                      cx_take(g, c::clang_getTypeSpelling(t)));
+            return zt_int(g->m, 32);
+        }
+        return zt_int(g->m, (int)bits);
+    }
+    if (cat == LCAT_FLOAT) return zfloat(g, t);
+    if (cat == LCAT_BAD) {
+        gen_error(g, g->at, "type '%s' is not supported",
+                  cx_take(g, c::clang_getTypeSpelling(t)));
+    }
+    return zt_ptr(g->m);
+}
+
+static int zrecord(LGen *g, c::CXType t);
+
+// ZIR type describing the memory layout of C type `t`.
+static int zmem(LGen *g, c::CXType t) {
+    int cat = tcat(t);
+    if (cat == LCAT_AGG) {
+        if (is_array(t)) {
+            if (tkind(t) == c::CXType_VariableArray) {
+                gen_error(g, g->at, "variable length arrays are not supported in C header function bodies");
+                return zt_int(g->m, 8);
+            }
+            long long n = c::clang_getArraySize(canon(t));
+            return zt_array(g->m, zmem(g, elem_type(t)), n < 0 ? 0 : n);
+        }
+        return zrecord(g, t);
+    }
+    if (cat == LCAT_FUNC) return zt_int(g->m, 8);
+    return zty(g, t);
+}
+
+static int zrecord(LGen *g, c::CXType t) {
+    c::CXCursor decl = c::clang_getTypeDeclaration(canon(t));
+    for (size_t i = 0; i < g->nrecords; i++) {
+        if (c::clang_equalCursors(g->records[i].decl, decl)) return g->records[i].id;
+    }
+    int id = zt_record_new(g->m, cx_take(g, c::clang_getTypeSpelling(canon(t))), tsize(t), talign(t), is_union(t));
+    if (g->nrecords == g->caprecords) {
+        size_t cap = g->caprecords ? g->caprecords * 2 : 32;
+        LRecord *items = (LRecord *)z::realloc(g->records, cap * sizeof(LRecord));
+        if (!items) io_oom();
+        g->records = items;
+        g->caprecords = cap;
+    }
+    g->records[g->nrecords].decl = decl;
+    g->records[g->nrecords].id = id;
+    g->nrecords++;
+    LCursors fields = record_fields(g, t);
+    ZField *out = (ZField *)arena_alloc(g, (fields.len + 1) * sizeof(ZField));
+    int n = 0;
+    for (size_t i = 0; i < fields.len; i++) {
+        c::CXCursor f = fields.items[i];
+        long long bit = c::clang_Cursor_getOffsetOfField(f);
+        if (bit < 0) {
+            gen_error(g, f, "cannot compute the layout of this field");
+            break;
+        }
+        c::CXType ft = ctype(f);
+        ZField *zf = &out[n];
+        zf->off = bit / 8;
+        if (c::clang_Cursor_isBitField(f)) {
+            int width = c::clang_getFieldDeclBitWidth(f);
+            char *name = cx_take(g, c::clang_getCursorSpelling(f));
+            // Unnamed bitfields only pad; they take no part in the layout ABI.
+            if (width <= 0 || !*name) continue;
+            zf->ty = zty(g, ft);
+            zf->bit_off = (int)(bit % 8);
+            zf->bit_width = width;
+        } else {
+            zf->ty = zmem(g, ft);
+        }
+        n++;
+    }
+    zt_record_set_fields(g->m, id, out, n);
+    return id;
+}
+
+// Type of a parameter or return value in a signature.
+static int sig_type(LGen *g, c::CXType t, int *ext) {
+    *ext = ZE_NONE;
+    int cat = tcat(t);
+    if (cat == LCAT_AGG) return zmem(g, t);
+    if (cat == LCAT_BOOL) *ext = ZE_BOOL;
+    else if (cat == LCAT_INT && tsize(t) < 4) *ext = tsigned(t) ? ZE_SEXT : ZE_ZEXT;
+    else if (cat == LCAT_INT && tsize(t) == 4) *ext = tsigned(t) ? ZE_SEXT32 : ZE_ZEXT32;
+    return zty(g, t);
+}
+
+static int fn_sig(LGen *g, c::CXType fnty) {
+    c::CXType ft = canon(fnty);
+    int ret_ext;
+    int ret = sig_type(g, c::clang_getResultType(ft), &ret_ext);
+    if (ft.kind != c::CXType_FunctionProto) return zir_sig(g->m, ret, ret_ext, null, null, 0, 1, 1);
+    int n = c::clang_getNumArgTypes(ft);
+    if (n < 0) n = 0;
+    int *params = (int *)arena_alloc(g, (size_t)(n + 1) * sizeof(int));
+    int *exts = (int *)arena_alloc(g, (size_t)(n + 1) * sizeof(int));
+    for (int i = 0; i < n; i++) params[i] = sig_type(g, c::clang_getArgType(ft, (unsigned int)i), &exts[i]);
+    return zir_sig(g->m, ret, ret_ext, params, exts, n, c::clang_isFunctionTypeVariadic(ft) != 0, 0);
+}
+
+// ---- Symbols ----
+
+static c::enum_CXChildVisitResult c::zc_zf_asm_label_visit(c::CXCursor cursor, c::CXCursor parent, void *data) {
+    if (c::clang_getCursorKind(cursor) == c::CXCursor_AsmLabelAttr) {
+        *(c::CXCursor *)data = cursor;
+        return c::CXChildVisit_Break;
+    }
+    return c::CXChildVisit_Continue;
+}
+
+// Symbol name of a global declaration, honouring asm labels (glibc redirects
+// such as fscanf -> __isoc99_fscanf).
+static const char *decl_symbol(LGen *g, c::CXCursor decl) {
+    c::CXCursor label = c::clang_getNullCursor();
+    c::clang_visitChildren(decl, &c::zc_zf_asm_label_visit, &label);
+    if (c::clang_Cursor_isNull(label)) {
+        c::CXCursor canonical = c::clang_getCanonicalCursor(decl);
+        c::clang_visitChildren(canonical, &c::zc_zf_asm_label_visit, &label);
+    }
+    if (!c::clang_Cursor_isNull(label)) {
+        char *name = cx_take(g, c::clang_getCursorSpelling(label));
+        if (g->darwin) return gfmt(g, "\x01%s", name);
+        return name;
+    }
+    return cx_take(g, c::clang_getCursorSpelling(decl));
+}
+
+static int lsym(LGen *g, const char *name, c::CXCursor decl, int is_func) {
+    int before = g->m->nsyms;
+    int idx = zir_sym_get(g->m, name, is_func);
+    if (idx >= before) {
+        if (idx >= g->capdecls) {
+            int cap = g->capdecls ? g->capdecls * 2 : 256;
+            while (cap <= idx) cap *= 2;
+            c::CXCursor *items = (c::CXCursor *)z::realloc(g->sym_decls, (size_t)cap * sizeof(c::CXCursor));
+            if (!items) io_oom();
+            g->sym_decls = items;
+            g->capdecls = cap;
+        }
+        g->sym_decls[idx] = decl;
+    }
+    return idx;
+}
+
+// A symbol name for an internal object that is a valid C identifier and
+// cannot collide with names from the program.
+static int internal_sym(LGen *g, const char *kind, const char *hint) {
+    StrBuf name; name.init();
+    zir_buf_fmt(&name, "__z%s%d", kind, g->static_count++);
+    if (hint && *hint) {
+        name.push_char('_');
+        for (const char *p = hint; *p; p++) {
+            char ch = *p;
+            int ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
+            name.push_char(ok ? ch : '_');
+        }
+    }
+    int idx = lsym(g, name.as_str(), c::clang_getNullCursor(), 0);
+    name.drop();
+    return idx;
+}
+
+// ---- Instruction building ----
+
+static ZV vptr(LGen *g, int k, long long n) {
+    return zv_make(k, zt_ptr(g->m), n);
+}
+
+static ZV vint(LGen *g, int ty, long long n) {
+    return zv_int(g->m, ty, n);
+}
+
+static int pbits(LGen *g) {
+    return g->m->ptr_size * 8;
+}
+
+// Pointer-sized integers carry offsets, sizes and pointer differences.
+static ZV vip(LGen *g, long long n) {
+    return zv_int(g->m, zt_iptr(g->m), n);
+}
+
+static int new_block(LGen *g) {
+    return ++g->f->nblocks;
+}
+
+static void emit_label(LGen *g, int block) {
+    ZInst *in = zir_append(g->m, g->f, ZI_LABEL);
+    in->t1 = block;
+    g->cur_block = block;
+    g->terminated = 0;
+}
+
+static void ensure_block(LGen *g) {
+    if (g->terminated) emit_label(g, new_block(g));
+}
+
+// Appends an instruction. Compute every operand before calling: building
+// another instruction may move the instruction array.
+static ZInst *emit_inst(LGen *g, int op) {
+    ensure_block(g);
+    ZInst *in = zir_append(g->m, g->f, op);
+    if (zir_is_term(op)) g->terminated = 1;
+    return in;
+}
+
+static ZV set_dst(LGen *g, ZInst *in, int ty) {
+    in->ty = ty;
+    in->dst = zir_new_temp(g->m, g->f, ty);
+    return zv_make(ZV_TMP, ty, in->dst);
+}
+
+static void br(LGen *g, int block) {
+    ZInst *in = emit_inst(g, ZI_BR);
+    in->t1 = block;
+}
+
+static void condbr(LGen *g, ZV bit, int t, int f) {
+    ZInst *in = emit_inst(g, ZI_CONDBR);
+    in->a = bit;
+    in->t1 = t;
+    in->t2 = f;
+}
+
+static void start_block(LGen *g, int block) {
+    if (!g->terminated) br(g, block);
+    emit_label(g, block);
+}
+
+static ZV zbin(LGen *g, int op, int ty, ZV a, ZV b) {
+    ZInst *in = emit_inst(g, ZI_BIN);
+    in->sub = op;
+    in->a = a;
+    in->b = b;
+    return set_dst(g, in, ty);
+}
+
+static ZV zcmp(LGen *g, int pred, ZV a, ZV b) {
+    ZInst *in = emit_inst(g, ZI_CMP);
+    in->sub = pred;
+    in->a = a;
+    in->b = b;
+    return set_dst(g, in, zt_int(g->m, 1));
+}
+
+static ZV zcast(LGen *g, int kind, int to, ZV a) {
+    ZMod *m = g->m;
+    if (a.k == ZV_INT && m->types[to].kind == ZT_INT) {
+        int from_bits = m->types[a.ty].bits;
+        long long v = a.n;
+        if (kind == ZK_ZEXT && from_bits < 64) v = (long long)((unsigned long long)v & ((1ULL << from_bits) - 1));
+        if (kind == ZK_TRUNC || kind == ZK_ZEXT || kind == ZK_SEXT) return vint(g, to, v);
+    }
+    ZInst *in = emit_inst(g, ZI_CAST);
+    in->sub = kind;
+    in->a = a;
+    return set_dst(g, in, to);
+}
+
+static ZV zload(LGen *g, int ty, ZV p, long long align, int vol) {
+    ZInst *in = emit_inst(g, ZI_LOAD);
+    in->a = p;
+    in->imm = align;
+    in->vol = vol;
+    return set_dst(g, in, ty);
+}
+
+static void zstore(LGen *g, int ty, ZV p, ZV v, long long align, int vol) {
+    ZInst *in = emit_inst(g, ZI_STORE);
+    in->ty = ty;
+    in->a = p;
+    in->b = v;
+    in->imm = align;
+    in->vol = vol;
+}
+
+static ZV ptr_offset(LGen *g, ZV p, ZV idx64, long long scale) {
+    ZInst *in = emit_inst(g, ZI_PTRADD);
+    in->a = p;
+    in->b = idx64;
+    in->imm = scale;
+    return set_dst(g, in, zt_ptr(g->m));
+}
+
+static ZV gep_bytes(LGen *g, ZV base, long long off) {
+    if (off == 0) return base;
+    return ptr_offset(g, base, vip(g, off), 1);
+}
+
+static void emit_memcpy(LGen *g, ZV dst, ZV src, long long size, long long align) {
+    if (size <= 0) return;
+    ZInst *in = emit_inst(g, ZI_MEMCPY);
+    in->a = dst;
+    in->b = src;
+    in->imm = size;
+    in->imm2 = align;
+}
+
+static void emit_memset(LGen *g, ZV dst, long long size, long long align) {
+    if (size <= 0) return;
+    ZV zero = vint(g, zt_int(g->m, 8), 0);
+    ZInst *in = emit_inst(g, ZI_MEMSET);
+    in->a = dst;
+    in->b = zero;
+    in->imm = size;
+    in->imm2 = align;
+}
+
+static ZV new_alloca_bytes(LGen *g, long long size, long long align) {
+    return vptr(g, ZV_ALLOCA, zir_new_alloca(g->m, g->f, size, align));
+}
+
+static ZV new_alloca(LGen *g, c::CXType t) {
+    return new_alloca_bytes(g, tsize(t), talign(t));
+}
+
+// ---- Constants ----
+
+static int eval_int(c::CXCursor e, long long *out) {
+    c::CXEvalResult r = c::clang_Cursor_Evaluate(e);
+    if (!r) return 0;
+    int found = 0;
+    if (c::clang_EvalResult_getKind(r) == c::CXEval_Int) {
+        if (c::clang_EvalResult_isUnsignedInt(r)) *out = (long long)c::clang_EvalResult_getAsUnsigned(r);
+        else *out = c::clang_EvalResult_getAsLongLong(r);
+        found = 1;
+    }
+    c::clang_EvalResult_dispose(r);
+    return found;
+}
+
+static int eval_float(c::CXCursor e, double *out) {
+    c::CXEvalResult r = c::clang_Cursor_Evaluate(e);
+    if (!r) return 0;
+    int found = 0;
+    int kind = (int)c::clang_EvalResult_getKind(r);
+    if (kind == c::CXEval_Float) {
+        *out = c::clang_EvalResult_getAsDouble(r);
+        found = 1;
+    } else if (kind == c::CXEval_Int) {
+        if (c::clang_EvalResult_isUnsignedInt(r)) *out = (double)c::clang_EvalResult_getAsUnsigned(r);
+        else *out = (double)c::clang_EvalResult_getAsLongLong(r);
+        found = 1;
+    }
+    c::clang_EvalResult_dispose(r);
+    return found;
+}
+
+static ZV int_const(LGen *g, long long v, c::CXType t) {
+    return vint(g, zty(g, t), v);
+}
+
+static ZV float_const(LGen *g, double d, c::CXType t) {
+    int ty = zty(g, t);
+    if (g->m->types[ty].bits == 32) d = (double)(float)d;
+    return zv_flt(ty, d);
+}
+
+static ZV zero_value(LGen *g, c::CXType t) {
+    int cat = tcat(t);
+    if (cat == LCAT_FLOAT) return float_const(g, 0.0, t);
+    if (cat == LCAT_INT || cat == LCAT_BOOL) return int_const(g, 0, t);
+    return vptr(g, ZV_NULL, 0);
+}
+
+static void fp80_bits(double d, unsigned long long *mant, unsigned int *se) {
+    unsigned long long bits;
+    c::memcpy(&bits, &d, 8);
+    unsigned int sign = (unsigned int)(bits >> 63);
+    int exp = (int)((bits >> 52) & 0x7FF);
+    unsigned long long frac = bits & 0xFFFFFFFFFFFFFULL;
+    if (exp == 0 && frac == 0) {
+        *mant = 0;
+        *se = sign << 15;
+        return;
+    }
+    if (exp == 0x7FF) {
+        *mant = (1ULL << 63) | (frac << 11);
+        *se = (sign << 15) | 0x7FFF;
+        return;
+    }
+    if (exp == 0) {
+        exp = 1;
+        while (!(frac & (1ULL << 52))) {
+            frac <<= 1;
+            exp--;
+        }
+        frac &= 0xFFFFFFFFFFFFFULL;
+    }
+    *mant = (1ULL << 63) | (frac << 11);
+    *se = (sign << 15) | (unsigned int)(exp - 1023 + 16383);
+}
+
+static LVal lval(ZV v, c::CXType t) {
+    LVal out;
+    out.v = v;
+    out.t = t;
+    return out;
+}
+
+static LVal lnone(c::CXType t) {
+    return lval(zv_none(), t);
+}
+
+static LAddr laddr(ZV p, c::CXType t) {
+    LAddr out;
+    out.p = p;
+    out.t = t;
+    out.align = talign(t);
+    out.bit_off = 0;
+    out.bit_width = 0;
+    out.is_bitfield = 0;
+    return out;
+}
+
+// ---- Conversions ----
+
+static ZV int_resize(LGen *g, ZV v, long long from_bits, long long to_bits, int is_signed) {
+    if (from_bits == to_bits) return v;
+    int to = zt_int(g->m, (int)to_bits);
+    if (to_bits < from_bits) return zcast(g, ZK_TRUNC, to, v);
+    return zcast(g, is_signed ? ZK_SEXT : ZK_ZEXT, to, v);
+}
+
+static ZV to_i1(LGen *g, LVal v) {
+    int cat = tcat(v.t);
+    if (cat == LCAT_FLOAT) return zcmp(g, ZC_UNE, v.v, float_const(g, 0.0, v.t));
+    if (cat == LCAT_PTR || cat == LCAT_FUNC || cat == LCAT_AGG) return zcmp(g, ZC_NE, v.v, vptr(g, ZV_NULL, 0));
+    return zcmp(g, ZC_NE, v.v, vint(g, v.v.ty, 0));
+}
+
+static ZV convert(LGen *g, ZV v, c::CXType from, c::CXType to) {
+    int fc = tcat(from);
+    int tc = tcat(to);
+    if (tc == LCAT_VOID || tc == LCAT_AGG) return v;
+    if (tc == LCAT_BOOL) {
+        if (fc == LCAT_BOOL) return v;
+        return zcast(g, ZK_ZEXT, zt_int(g->m, 8), to_i1(g, lval(v, from)));
+    }
+    if (fc == LCAT_BOOL) fc = LCAT_INT;
+    if (fc == LCAT_INT && tc == LCAT_INT) return int_resize(g, v, v.ty >= 0 ? g->m->types[v.ty].bits : tbits(from), tbits(to), tsigned(from));
+    if (fc == LCAT_INT && tc == LCAT_FLOAT) return zcast(g, tsigned(from) ? ZK_SITOFP : ZK_UITOFP, zty(g, to), v);
+    if (fc == LCAT_FLOAT && tc == LCAT_INT) return zcast(g, tsigned(to) ? ZK_FPTOSI : ZK_FPTOUI, zty(g, to), v);
+    if (fc == LCAT_FLOAT && tc == LCAT_FLOAT) {
+        int ft = zty(g, from), tt = zty(g, to);
+        if (ft == tt) return v;
+        int fb = g->m->types[ft].bits, tb = g->m->types[tt].bits;
+        return zcast(g, fb < tb ? ZK_FPEXT : ZK_FPTRUNC, tt, v);
+    }
+    if ((fc == LCAT_PTR || fc == LCAT_FUNC || fc == LCAT_AGG) && tc == LCAT_PTR) return v;
+    if (fc == LCAT_INT && tc == LCAT_PTR) {
+        if (v.k == ZV_INT && v.n == 0) return vptr(g, ZV_NULL, 0);
+        ZV wide = int_resize(g, v, tbits(from), pbits(g), tsigned(from));
+        return zcast(g, ZK_INTTOPTR, zt_ptr(g->m), wide);
+    }
+    if ((fc == LCAT_PTR || fc == LCAT_FUNC) && tc == LCAT_INT) {
+        ZV wide = zcast(g, ZK_PTRTOINT, zt_iptr(g->m), v);
+        return int_resize(g, wide, pbits(g), tbits(to), 0);
+    }
+    return v;
+}
+
+static ZV to_ip(LGen *g, LVal v) {
+    if (tcat(v.t) == LCAT_BOOL) return int_resize(g, v.v, 8, pbits(g), 0);
+    return int_resize(g, v.v, tbits(v.t), pbits(g), tsigned(v.t));
+}
+
+// ---- Memory ----
+
+static int pow2_bytes(long long n) {
+    return n == 1 || n == 2 || n == 4 || n == 8 || n == 16;
+}
+
+static long long container_bits(long long nbytes) {
+    long long bits = 8;
+    while (bits < nbytes * 8) bits *= 2;
+    return bits;
+}
+
+// Loads the `nbytes` bytes holding a bitfield as one integer of
+// container_bits(nbytes) bits.
+static ZV load_bits(LGen *g, ZV p, long long nbytes, int vol) {
+    long long w = container_bits(nbytes);
+    int wty = zt_int(g->m, (int)w);
+    if (pow2_bytes(nbytes)) return zload(g, wty, p, 1, vol);
+    int i8 = zt_int(g->m, 8);
+    ZV acc = vint(g, wty, 0);
+    for (long long i = 0; i < nbytes; i++) {
+        ZV byte = zload(g, i8, gep_bytes(g, p, i), 1, vol);
+        ZV wide = zcast(g, ZK_ZEXT, wty, byte);
+        if (i) wide = zbin(g, ZB_SHL, wty, wide, vint(g, wty, i * 8));
+        acc = i ? zbin(g, ZB_OR, wty, acc, wide) : wide;
+    }
+    return acc;
+}
+
+static void store_bits(LGen *g, ZV p, ZV v, long long nbytes, int vol) {
+    long long w = container_bits(nbytes);
+    int wty = zt_int(g->m, (int)w);
+    if (pow2_bytes(nbytes)) {
+        zstore(g, wty, p, v, 1, vol);
+        return;
+    }
+    int i8 = zt_int(g->m, 8);
+    for (long long i = 0; i < nbytes; i++) {
+        ZV part = i ? zbin(g, ZB_LSHR, wty, v, vint(g, wty, i * 8)) : v;
+        ZV byte = zcast(g, ZK_TRUNC, i8, part);
+        zstore(g, i8, gep_bytes(g, p, i), byte, 1, vol);
+    }
+}
+
+static LVal load(LGen *g, LAddr a) {
+    int cat = tcat(a.t);
+    if (cat == LCAT_AGG || cat == LCAT_FUNC) return lval(a.p, a.t);
+    int vol = is_volatile(a.t);
+    if (a.is_bitfield) {
+        long long nbytes = (a.bit_off + a.bit_width + 7) / 8;
+        long long w = container_bits(nbytes);
+        int wty = zt_int(g->m, (int)w);
+        long long fb = cat == LCAT_BOOL ? 8 : tbits(a.t);
+        int sgn = tsigned(a.t);
+        ZV raw = load_bits(g, a.p, nbytes, vol);
+        ZV up = zbin(g, ZB_SHL, wty, raw, vint(g, wty, w - a.bit_off - a.bit_width));
+        ZV down = zbin(g, sgn ? ZB_ASHR : ZB_LSHR, wty, up, vint(g, wty, w - a.bit_width));
+        return lval(int_resize(g, down, w, fb, sgn), a.t);
+    }
+    return lval(zload(g, zty(g, a.t), a.p, a.align, vol), a.t);
+}
+
+static void store(LGen *g, LAddr a, ZV v) {
+    int cat = tcat(a.t);
+    if (cat == LCAT_AGG) {
+        emit_memcpy(g, a.p, v, tsize(a.t), a.align < talign(a.t) ? a.align : talign(a.t));
+        return;
+    }
+    int vol = is_volatile(a.t);
+    if (a.is_bitfield) {
+        long long nbytes = (a.bit_off + a.bit_width + 7) / 8;
+        long long w = container_bits(nbytes);
+        int wty = zt_int(g->m, (int)w);
+        long long fb = cat == LCAT_BOOL ? 8 : tbits(a.t);
+        ZV wide = int_resize(g, v, fb, w, 0);
+        ZV low = zbin(g, ZB_LSHR, wty, vint(g, wty, -1), vint(g, wty, w - a.bit_width));
+        ZV masked = zbin(g, ZB_AND, wty, wide, low);
+        ZV shifted = zbin(g, ZB_SHL, wty, masked, vint(g, wty, a.bit_off));
+        ZV hole = zbin(g, ZB_SHL, wty, low, vint(g, wty, a.bit_off));
+        ZV keep = zbin(g, ZB_XOR, wty, hole, vint(g, wty, -1));
+        ZV old = load_bits(g, a.p, nbytes, vol);
+        ZV cleared = zbin(g, ZB_AND, wty, old, keep);
+        ZV merged = zbin(g, ZB_OR, wty, cleared, shifted);
+        store_bits(g, a.p, merged, nbytes, vol);
+        return;
+    }
+    zstore(g, zty(g, a.t), a.p, v, a.align, vol);
+}
+
+// ---- String literals ----
+
+static int hex_digit(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+// Decodes clang's printed form of a string literal into the bytes of its
+// array object (element size `es`, total `size` bytes, zero padded).
+static unsigned char *decode_string(LGen *g, const char *spelling, long long es, long long size) {
+    unsigned char *out = (unsigned char *)arena_alloc(g, (size_t)(size + 8));
+    const char *p = c::strchr(spelling, '"');
+    if (!p) return out;
+    p++;
+    long long pos = 0;
+    while (*p && *p != '"') {
+        unsigned long long unit = 0;
+        if (*p == '\\') {
+            p++;
+            char ch = *p;
+            if (ch == 'n') { unit = 10; p++; }
+            else if (ch == 't') { unit = 9; p++; }
+            else if (ch == 'r') { unit = 13; p++; }
+            else if (ch == 'a') { unit = 7; p++; }
+            else if (ch == 'b') { unit = 8; p++; }
+            else if (ch == 'f') { unit = 12; p++; }
+            else if (ch == 'v') { unit = 11; p++; }
+            else if (ch == 'e') { unit = 27; p++; }
+            else if (ch == 'x' || ch == 'u' || ch == 'U') {
+                p++;
+                while (hex_digit(*p) >= 0) {
+                    unit = unit * 16 + (unsigned long long)hex_digit(*p);
+                    p++;
+                }
+            } else if (ch >= '0' && ch <= '7') {
+                int digits = 0;
+                while (digits < 3 && *p >= '0' && *p <= '7') {
+                    unit = unit * 8 + (unsigned long long)(*p - '0');
+                    p++;
+                    digits++;
+                }
+            } else {
+                unit = (unsigned char)ch;
+                p++;
+            }
+        } else {
+            unit = (unsigned char)*p;
+            p++;
+        }
+        for (long long b = 0; b < es && pos + b < size; b++) out[pos + b] = (unsigned char)(unit >> (8 * b));
+        pos += es;
+    }
+    return out;
+}
+
+static ZV string_global(LGen *g, c::CXCursor lit) {
+    c::CXType t = ctype(lit);
+    long long size = tsize(t);
+    long long es = tsize(elem_type(t));
+    if (es < 1) es = 1;
+    char *spelling = cx_take(g, c::clang_getCursorSpelling(lit));
+    unsigned char *bytes = decode_string(g, spelling, es, size);
+    int sym = internal_sym(g, "str", null);
+    ZSym *s = &g->m->syms[sym];
+    s->linkage = ZL_PRIVATE;
+    s->is_const = 1;
+    s->referenced = 1;
+    zir_var_init(g->m, sym, size, es);
+    c::memcpy(g->m->syms[sym].bytes, bytes, (size_t)size);
+    zir_sym_define(g->m, sym);
+    return vptr(g, ZV_GLOBAL, sym);
+}
+
+// ---- Symbol references ----
+
+static LLocal *find_local(LGen *g, c::CXCursor decl) {
+    for (size_t i = g->nlocals; i > 0; i--) {
+        if (c::clang_equalCursors(g->locals[i - 1].decl, decl)) return &g->locals[i - 1];
+    }
+    return null;
+}
+
+static void add_local(LGen *g, c::CXCursor decl, ZV addr) {
+    if (g->nlocals == g->caplocals) {
+        size_t cap = g->caplocals ? g->caplocals * 2 : 32;
+        LLocal *items = (LLocal *)z::realloc(g->locals, cap * sizeof(LLocal));
+        if (!items) io_oom();
+        g->locals = items;
+        g->caplocals = cap;
+    }
+    g->locals[g->nlocals].decl = decl;
+    g->locals[g->nlocals].addr = addr;
+    g->nlocals++;
+}
+
+static int decl_sig(LGen *g, c::CXCursor decl);
+
+static int global_sym(LGen *g, c::CXCursor decl) {
+    int is_func = c::clang_getCursorKind(decl) == c::CXCursor_FunctionDecl;
+    const char *name = decl_symbol(g, decl);
+    int idx = lsym(g, name, decl, is_func);
+    ZSym *s = &g->m->syms[idx];
+    s->referenced = 1;
+    if (is_func) {
+        if (s->sig < 0) {
+            int sig = decl_sig(g, decl);
+            g->m->syms[idx].sig = sig;
+        }
+    } else if (!s->defined) {
+        s->tls = c::clang_getCursorTLSKind(decl) != c::CXTLS_None;
+        s->align = talign(ctype(decl));
+    }
+    return idx;
+}
+
+static ZV use_global(LGen *g, c::CXCursor decl) {
+    return vptr(g, ZV_GLOBAL, global_sym(g, decl));
+}
+
+// ---- Expressions ----
+
+static LVal gen_expr(LGen *g, c::CXCursor e);
+static ZV ensure_static_local(LGen *g, c::CXCursor decl);
+static int decl_sig(LGen *g, c::CXCursor decl);
+static void init_local(LGen *g, ZV base, c::CXType t, c::CXCursor init);
+
+static int is_implicit_cast(LGen *g, c::CXCursor e, c::CXCursor *inner) {
+    if (ckind(e) != c::CXCursor_UnexposedExpr) return 0;
+    LCursors kids = expr_children(g, e);
+    if (kids.len != 1) return 0;
+    *inner = kids.items[0];
+    if (same_extent(e, kids.items[0])) return 1;
+    // va_arg is also unexposed; anything else with one child is a cast.
+    // Pointer va_lists (Win64, Apple arm64, RISC-V) are only recognizable by
+    // their typedef name.
+    char *spelling = cx_take(g, c::clang_getTypeSpelling(canon(ctype(kids.items[0]))));
+    if (c::strstr(spelling, "va_list") != null) return 0;
+    char *sugared = cx_take(g, c::clang_getTypeSpelling(ctype(kids.items[0])));
+    return c::strstr(sugared, "va_list") == null;
+}
+
+static int is_designated(LGen *g, c::CXCursor e) {
+    if (ckind(e) != c::CXCursor_UnexposedExpr) return 0;
+    return children(g, e).len >= 2;
+}
+
+// Strips parentheses and casts that do not change the value representation.
+static c::CXCursor strip_casts(LGen *g, c::CXCursor e) {
+    while (1) {
+        e = strip_parens(e);
+        c::CXCursor inner;
+        if (ckind(e) == c::CXCursor_UnexposedExpr && is_implicit_cast(g, e, &inner)) {
+            e = inner;
+            continue;
+        }
+        if (ckind(e) == c::CXCursor_CStyleCastExpr) {
+            LCursors kids = expr_children(g, e);
+            if (kids.len == 0) break;
+            e = kids.items[kids.len - 1];
+            continue;
+        }
+        break;
+    }
+    return e;
+}
+
+static long long elem_size(c::CXType ptr) {
+    long long es = tsize(elem_type(ptr));
+    return es < 1 ? 1 : es;
+}
+
+static LAddr member_addr(LGen *g, c::CXCursor e) {
+    LCursors kids = expr_children(g, e);
+    c::CXCursor field = c::clang_getCursorReferenced(e);
+    if (kids.len == 0 || c::clang_Cursor_isNull(field)) {
+        gen_error(g, e, "unsupported member access");
+        return laddr(vptr(g, ZV_NULL, 0), ctype(e));
+    }
+    c::CXCursor base = kids.items[0];
+    c::CXType bt = canon(ctype(base));
+    c::CXType rec = bt;
+    int through_ptr = bt.kind == c::CXType_Pointer;
+    if (through_ptr) rec = canon(c::clang_getPointeeType(bt));
+    LVal bv = gen_expr(g, base);
+    char *fname = cx_take(g, c::clang_getCursorSpelling(field));
+    long long bit = -1;
+    if (*fname) bit = c::clang_Type_getOffsetOf(rec, fname);
+    if (bit < 0) bit = c::clang_Cursor_getOffsetOfField(field);
+    if (bit < 0) {
+        gen_error(g, e, "cannot compute offset of field '%s'", fname);
+        bit = 0;
+    }
+    LAddr a = laddr(gep_bytes(g, bv.v, bit / 8), ctype(e));
+    // Members of packed records may be underaligned.
+    long long ra = talign(rec);
+    long long fa = a.align;
+    long long off = bit / 8;
+    long long align = fa;
+    if (ra < align) align = ra;
+    while (align > 1 && off % align) align /= 2;
+    a.align = align;
+    if (c::clang_Cursor_isBitField(field)) {
+        a.is_bitfield = 1;
+        a.bit_off = bit % 8;
+        a.bit_width = c::clang_getFieldDeclBitWidth(field);
+    }
+    return a;
+}
+
+static LAddr gen_lvalue(LGen *g, c::CXCursor e) {
+    int kind = ckind(e);
+    c::CXType t = ctype(e);
+    if (kind == c::CXCursor_ParenExpr) {
+        LCursors kids = expr_children(g, e);
+        if (kids.len == 1) {
+            LAddr inner = gen_lvalue(g, kids.items[0]);
+            inner.t = t;
+            return inner;
+        }
+    }
+    if (kind == c::CXCursor_DeclRefExpr) {
+        c::CXCursor decl = c::clang_getCursorReferenced(e);
+        int dk = ckind(decl);
+        if (dk == c::CXCursor_VarDecl || dk == c::CXCursor_ParmDecl) {
+            LLocal *local = find_local(g, decl);
+            if (local) return laddr(local->addr, t);
+            if (dk == c::CXCursor_VarDecl && c::clang_getCursorLinkage(decl) == c::CXLinkage_NoLinkage &&
+                c::clang_Cursor_hasVarDeclGlobalStorage(decl) == 1) {
+                return laddr(ensure_static_local(g, decl), t);
+            }
+            return laddr(use_global(g, decl), t);
+        }
+        if (dk == c::CXCursor_FunctionDecl) return laddr(use_global(g, decl), t);
+        gen_error(g, e, "unsupported reference to '%s'", cx_take(g, c::clang_getCursorSpelling(e)));
+        return laddr(vptr(g, ZV_NULL, 0), t);
+    }
+    if (kind == c::CXCursor_MemberRefExpr) return member_addr(g, e);
+    if (kind == c::CXCursor_ArraySubscriptExpr) {
+        LCursors kids = expr_children(g, e);
+        if (kids.len != 2) {
+            gen_error(g, e, "malformed subscript");
+            return laddr(vptr(g, ZV_NULL, 0), t);
+        }
+        c::CXCursor pe = kids.items[0];
+        c::CXCursor ie = kids.items[1];
+        if (tcat(ctype(pe)) != LCAT_PTR) {
+            pe = kids.items[1];
+            ie = kids.items[0];
+        }
+        LVal p = gen_expr(g, pe);
+        LVal i = gen_expr(g, ie);
+        ZV idx = to_ip(g, i);
+        return laddr(ptr_offset(g, p.v, idx, elem_size(ctype(pe))), t);
+    }
+    if (kind == c::CXCursor_UnaryOperator && c::clang_getCursorUnaryOperatorKind(e) == c::CXUnaryOperator_Deref) {
+        LCursors kids = expr_children(g, e);
+        LVal p = gen_expr(g, kids.items[0]);
+        return laddr(p.v, t);
+    }
+    if (kind == c::CXCursor_UnaryOperator && c::clang_getCursorUnaryOperatorKind(e) == c::CXUnaryOperator_Extension) {
+        LCursors kids = expr_children(g, e);
+        return gen_lvalue(g, kids.items[0]);
+    }
+    if (kind == c::CXCursor_StringLiteral) return laddr(string_global(g, e), t);
+    if (kind == c::CXCursor_CompoundLiteralExpr) {
+        LCursors kids = expr_children(g, e);
+        ZV tmp = new_alloca(g, t);
+        if (kids.len) init_local(g, tmp, t, kids.items[kids.len - 1]);
+        return laddr(tmp, t);
+    }
+    c::CXCursor inner;
+    if (kind == c::CXCursor_UnexposedExpr && is_implicit_cast(g, e, &inner) && types_same(ctype(inner), t)) {
+        LAddr a = gen_lvalue(g, inner);
+        a.t = t;
+        return a;
+    }
+    if (tcat(t) == LCAT_AGG || tcat(t) == LCAT_FUNC) {
+        LVal v = gen_expr(g, e);
+        return laddr(v.v, t);
+    }
+    gen_error(g, e, "expression is not addressable");
+    return laddr(vptr(g, ZV_NULL, 0), t);
+}
+
+static int cmp_pred(int op, int is_float, int is_signed) {
+    if (is_float) {
+        if (op == 11) return ZC_OLT;
+        if (op == 12) return ZC_OGT;
+        if (op == 13) return ZC_OLE;
+        if (op == 14) return ZC_OGE;
+        if (op == 15) return ZC_OEQ;
+        return ZC_UNE;
+    }
+    if (op == 11) return is_signed ? ZC_SLT : ZC_ULT;
+    if (op == 12) return is_signed ? ZC_SGT : ZC_UGT;
+    if (op == 13) return is_signed ? ZC_SLE : ZC_ULE;
+    if (op == 14) return is_signed ? ZC_SGE : ZC_UGE;
+    if (op == 15) return ZC_EQ;
+    return ZC_NE;
+}
+
+// Plain arithmetic on two values of ZIR type `ty`; `op` is a
+// CXBinaryOperatorKind for the non-assigning operators (Mul..Or).
+static ZV arith(LGen *g, int op, int ty, ZV l, ZV r, int is_float, int is_signed) {
+    int zop = -1;
+    if (is_float) {
+        if (op == 3) zop = ZB_FMUL;
+        else if (op == 4) zop = ZB_FDIV;
+        else if (op == 6) zop = ZB_FADD;
+        else if (op == 7) zop = ZB_FSUB;
+    } else {
+        if (op == 3) zop = ZB_MUL;
+        else if (op == 4) zop = is_signed ? ZB_SDIV : ZB_UDIV;
+        else if (op == 5) zop = is_signed ? ZB_SREM : ZB_UREM;
+        else if (op == 6) zop = ZB_ADD;
+        else if (op == 7) zop = ZB_SUB;
+        else if (op == 8) zop = ZB_SHL;
+        else if (op == 9) zop = is_signed ? ZB_ASHR : ZB_LSHR;
+        else if (op == 17) zop = ZB_AND;
+        else if (op == 18) zop = ZB_XOR;
+        else if (op == 19) zop = ZB_OR;
+    }
+    if (zop < 0) {
+        gen_error(g, g->at, "unsupported arithmetic operator");
+        return l;
+    }
+    return zbin(g, zop, ty, l, r);
+}
+
+static ZV bool_to(LGen *g, ZV bit, c::CXType t) {
+    if (tcat(t) == LCAT_FLOAT) return zcast(g, ZK_UITOFP, zty(g, t), bit);
+    return zcast(g, ZK_ZEXT, zty(g, t), bit);
+}
+
+static ZV pointer_add(LGen *g, LVal p, LVal i, int subtract) {
+    ZV idx = to_ip(g, i);
+    if (subtract) idx = zbin(g, ZB_SUB, zt_iptr(g->m), vip(g, 0), idx);
+    return ptr_offset(g, p.v, idx, elem_size(p.t));
+}
+
+// Materialises a value computed on several control flow paths: each path
+// stores into one slot and the merge block loads it (ZIR has no phi).
+static ZV merge_slot(LGen *g, int ty) {
+    long long size = g->m->types[ty].size;
+    long long align = g->m->types[ty].align;
+    return new_alloca_bytes(g, size < 1 ? 1 : size, align < 1 ? 1 : align);
+}
+
+static LVal gen_binary(LGen *g, c::CXCursor e, int op, c::CXCursor le, c::CXCursor re) {
+    c::CXType t = ctype(e);
+    if (op == 33) {
+        gen_expr(g, le);
+        return gen_expr(g, re);
+    }
+    if (op == 20 || op == 21) {
+        int i8 = zt_int(g->m, 8);
+        ZV slot = merge_slot(g, i8);
+        int rhs_block = new_block(g);
+        int end_block = new_block(g);
+        LVal lv = gen_expr(g, le);
+        ZV lb = to_i1(g, lv);
+        zstore(g, i8, slot, vint(g, i8, op == 20 ? 0 : 1), 1, 0);
+        if (op == 20) condbr(g, lb, rhs_block, end_block);
+        else condbr(g, lb, end_block, rhs_block);
+        start_block(g, rhs_block);
+        LVal rv = gen_expr(g, re);
+        ZV rb = to_i1(g, rv);
+        ZV rbyte = zcast(g, ZK_ZEXT, i8, rb);
+        zstore(g, i8, slot, rbyte, 1, 0);
+        br(g, end_block);
+        start_block(g, end_block);
+        ZV res = zload(g, i8, slot, 1, 0);
+        ZV bit = zcast(g, ZK_TRUNC, zt_int(g->m, 1), res);
+        return lval(bool_to(g, bit, t), t);
+    }
+    if (op == 22) {
+        LAddr a = gen_lvalue(g, le);
+        LVal v = gen_expr(g, re);
+        ZV cv = convert(g, v.v, v.t, a.t);
+        store(g, a, cv);
+        if (tcat(a.t) == LCAT_AGG) return lval(a.p, t);
+        if (a.is_bitfield) {
+            // The value of a bitfield assignment is the truncated field value.
+            return load(g, a);
+        }
+        return lval(cv, t);
+    }
+    if (op >= 23 && op <= 32) {
+        int base_op = op - 20;
+        if (op == 28) base_op = 8;
+        else if (op == 29) base_op = 9;
+        else if (op == 30) base_op = 17;
+        else if (op == 31) base_op = 18;
+        else if (op == 32) base_op = 19;
+        LAddr a = gen_lvalue(g, le);
+        LVal r = gen_expr(g, re);
+        LVal old = load(g, a);
+        ZV nv;
+        if (tcat(a.t) == LCAT_PTR) {
+            nv = pointer_add(g, old, r, base_op == 7);
+        } else if (base_op == 8 || base_op == 9) {
+            long long lb = tcat(a.t) == LCAT_BOOL ? 8 : tbits(a.t);
+            long long cb = lb < 32 ? 32 : lb;
+            int sgn = lb < 32 ? 1 : tsigned(a.t);
+            if (tcat(a.t) == LCAT_BOOL) sgn = 0;
+            ZV lv = int_resize(g, old.v, lb, cb, tsigned(a.t));
+            ZV rv = int_resize(g, r.v, tbits(r.t), cb, tsigned(r.t));
+            ZV res = arith(g, base_op, zt_int(g->m, (int)cb), lv, rv, 0, sgn);
+            if (tcat(a.t) == LCAT_BOOL) nv = zcast(g, ZK_ZEXT, zt_int(g->m, 8), zcmp(g, ZC_NE, res, vint(g, res.ty, 0)));
+            else nv = int_resize(g, res, cb, lb, 0);
+        } else {
+            c::CXType ct = r.t;
+            ZV lv = convert(g, old.v, a.t, ct);
+            ZV res = arith(g, base_op, zty(g, ct), lv, r.v, tcat(ct) == LCAT_FLOAT, tsigned(ct));
+            nv = convert(g, res, ct, a.t);
+        }
+        store(g, a, nv);
+        if (a.is_bitfield) return load(g, a);
+        return lval(nv, t);
+    }
+    LVal l = gen_expr(g, le);
+    LVal r = gen_expr(g, re);
+    int lc = tcat(l.t);
+    int rc = tcat(r.t);
+    if (op >= 11 && op <= 16) {
+        int is_float = lc == LCAT_FLOAT;
+        int is_ptr = lc == LCAT_PTR || rc == LCAT_PTR || lc == LCAT_FUNC || rc == LCAT_FUNC;
+        ZV lv = l.v;
+        ZV rv = r.v;
+        if (is_ptr) {
+            if (lc != LCAT_PTR && lc != LCAT_FUNC) lv = convert(g, lv, l.t, r.t);
+            if (rc != LCAT_PTR && rc != LCAT_FUNC) rv = convert(g, rv, r.t, l.t);
+        }
+        ZV cmp = zcmp(g, cmp_pred(op, is_float, !is_ptr && tsigned(l.t)), lv, rv);
+        return lval(bool_to(g, cmp, t), t);
+    }
+    if ((op == 6 || op == 7) && (lc == LCAT_PTR || rc == LCAT_PTR)) {
+        if (lc == LCAT_PTR && rc == LCAT_PTR) {
+            int i64 = zt_iptr(g->m);
+            ZV a = zcast(g, ZK_PTRTOINT, i64, l.v);
+            ZV b = zcast(g, ZK_PTRTOINT, i64, r.v);
+            ZV d = zbin(g, ZB_SUB, i64, a, b);
+            long long es = elem_size(l.t);
+            if (es > 1) d = zbin(g, ZB_SDIV, i64, d, vip(g, es));
+            return lval(int_resize(g, d, pbits(g), tbits(t), 1), t);
+        }
+        if (lc == LCAT_PTR) return lval(pointer_add(g, l, r, op == 7), t);
+        return lval(pointer_add(g, r, l, 0), t);
+    }
+    if (op == 8 || op == 9) {
+        ZV rv = int_resize(g, r.v, tbits(r.t), tbits(l.t), tsigned(r.t));
+        return lval(arith(g, op, zty(g, l.t), l.v, rv, 0, tsigned(l.t)), t);
+    }
+    if (op >= 3 && op <= 19) {
+        ZV lv = convert(g, l.v, l.t, t);
+        ZV rv = convert(g, r.v, r.t, t);
+        return lval(arith(g, op, zty(g, t), lv, rv, tcat(t) == LCAT_FLOAT, tsigned(t)), t);
+    }
+    gen_error(g, e, "unsupported binary operator");
+    return lval(int_const(g, 0, t), t);
+}
+
+static LVal gen_incdec(LGen *g, c::CXCursor e, c::CXCursor operand, int op) {
+    LAddr a = gen_lvalue(g, operand);
+    LVal old = load(g, a);
+    int inc = op == c::CXUnaryOperator_PostInc || op == c::CXUnaryOperator_PreInc;
+    int cat = tcat(a.t);
+    ZV nv;
+    if (cat == LCAT_PTR) {
+        long long es = elem_size(a.t);
+        nv = ptr_offset(g, old.v, vip(g, inc ? es : -es), 1);
+    } else if (cat == LCAT_FLOAT) {
+        nv = zbin(g, inc ? ZB_FADD : ZB_FSUB, zty(g, a.t), old.v, float_const(g, 1.0, a.t));
+    } else if (cat == LCAT_BOOL) {
+        int i8 = zt_int(g->m, 8);
+        if (inc) nv = vint(g, i8, 1);
+        else nv = zbin(g, ZB_XOR, i8, old.v, vint(g, i8, 1));
+    } else {
+        int ty = zty(g, a.t);
+        nv = zbin(g, inc ? ZB_ADD : ZB_SUB, ty, old.v, vint(g, ty, 1));
+    }
+    store(g, a, nv);
+    int post = op == c::CXUnaryOperator_PostInc || op == c::CXUnaryOperator_PostDec;
+    if (!post && a.is_bitfield) return load(g, a);
+    return lval(post ? old.v : nv, ctype(e));
+}
+
+static LVal gen_unary(LGen *g, c::CXCursor e) {
+    int op = (int)c::clang_getCursorUnaryOperatorKind(e);
+    LCursors kids = expr_children(g, e);
+    c::CXType t = ctype(e);
+    if (kids.len != 1) {
+        gen_error(g, e, "malformed unary expression");
+        return lnone(t);
+    }
+    c::CXCursor x = kids.items[0];
+    if (op >= c::CXUnaryOperator_PostInc && op <= c::CXUnaryOperator_PreDec) return gen_incdec(g, e, x, op);
+    if (op == c::CXUnaryOperator_AddrOf) return lval(gen_lvalue(g, x).p, t);
+    if (op == c::CXUnaryOperator_Deref) return load(g, gen_lvalue(g, e));
+    if (op == c::CXUnaryOperator_Plus || op == c::CXUnaryOperator_Extension) {
+        LVal v = gen_expr(g, x);
+        return lval(convert(g, v.v, v.t, t), t);
+    }
+    if (op == c::CXUnaryOperator_Minus) {
+        LVal v = gen_expr(g, x);
+        ZV cv = convert(g, v.v, v.t, t);
+        if (tcat(t) == LCAT_FLOAT) {
+            ZInst *in = emit_inst(g, ZI_FNEG);
+            in->a = cv;
+            return lval(set_dst(g, in, zty(g, t)), t);
+        }
+        int ty = zty(g, t);
+        return lval(zbin(g, ZB_SUB, ty, vint(g, ty, 0), cv), t);
+    }
+    if (op == c::CXUnaryOperator_Not) {
+        LVal v = gen_expr(g, x);
+        ZV cv = convert(g, v.v, v.t, t);
+        int ty = zty(g, t);
+        return lval(zbin(g, ZB_XOR, ty, cv, vint(g, ty, -1)), t);
+    }
+    if (op == c::CXUnaryOperator_LNot) {
+        LVal v = gen_expr(g, x);
+        ZV bit = to_i1(g, v);
+        int i1 = zt_int(g->m, 1);
+        ZV n = zbin(g, ZB_XOR, i1, bit, vint(g, i1, 1));
+        return lval(bool_to(g, n, t), t);
+    }
+    if (op == c::CXUnaryOperator_Real || op == c::CXUnaryOperator_Imag) {
+        gen_error(g, e, "complex numbers are not supported");
+        return lnone(t);
+    }
+    gen_error(g, e, "unsupported unary operator");
+    return lnone(t);
+}
+
+static LVal gen_conditional(LGen *g, c::CXCursor e) {
+    LCursors kids = expr_children(g, e);
+    c::CXType t = ctype(e);
+    if (kids.len != 3) {
+        gen_error(g, e, "unsupported conditional expression");
+        return lnone(t);
+    }
+    int cat = tcat(t);
+    int ty = (cat == LCAT_AGG || cat == LCAT_FUNC) ? zt_ptr(g->m) : zty(g, t);
+    ZV slot = zv_none();
+    if (cat != LCAT_VOID) slot = merge_slot(g, ty);
+    long long align = cat == LCAT_VOID ? 1 : g->m->types[ty].align;
+    int then_block = new_block(g);
+    int else_block = new_block(g);
+    int end_block = new_block(g);
+    LVal cv = gen_expr(g, kids.items[0]);
+    ZV bit = to_i1(g, cv);
+    condbr(g, bit, then_block, else_block);
+    start_block(g, then_block);
+    LVal a = gen_expr(g, kids.items[1]);
+    if (cat != LCAT_VOID) {
+        ZV av = convert(g, a.v, a.t, t);
+        zstore(g, ty, slot, av, align, 0);
+    }
+    br(g, end_block);
+    start_block(g, else_block);
+    LVal b = gen_expr(g, kids.items[2]);
+    if (cat != LCAT_VOID) {
+        ZV bv = convert(g, b.v, b.t, t);
+        zstore(g, ty, slot, bv, align, 0);
+    }
+    br(g, end_block);
+    start_block(g, end_block);
+    if (cat == LCAT_VOID) return lnone(t);
+    return lval(zload(g, ty, slot, align, 0), t);
+}
+
+// ---- Calls ----
+
+// Signature of a declared function. A definition without a prototype
+// (`int f() {...}`) takes the parameters it actually declares.
+static int decl_sig(LGen *g, c::CXCursor decl) {
+    c::CXType ft = canon(ctype(decl));
+    if (ft.kind == c::CXType_FunctionProto) return fn_sig(g, ft);
+    c::CXCursor def = c::clang_getCursorDefinition(decl);
+    if (c::clang_Cursor_isNull(def)) return fn_sig(g, ft);
+    int ret_ext;
+    int ret = sig_type(g, c::clang_getResultType(ft), &ret_ext);
+    int n = c::clang_Cursor_getNumArguments(def);
+    if (n < 0) n = 0;
+    int *params = (int *)arena_alloc(g, (size_t)(n + 1) * sizeof(int));
+    int *exts = (int *)arena_alloc(g, (size_t)(n + 1) * sizeof(int));
+    for (int i = 0; i < n; i++) {
+        c::CXType pt = ctype(c::clang_Cursor_getArgument(def, (unsigned int)i));
+        params[i] = sig_type(g, pt, &exts[i]);
+    }
+    return zir_sig(g->m, ret, ret_ext, params, exts, n, 0, 1);
+}
+
+static ZInst *emit_call(LGen *g, int sig, ZV callee, ZV *args, int *argty, int nargs) {
+    ZInst *in = emit_inst(g, ZI_CALL);
+    in->sig = sig;
+    in->a = callee;
+    in->nargs = nargs;
+    in->args = args;
+    in->argty = argty;
+    return in;
+}
+
+// Address of a va_list operand. Array va_lists (SysV) already decay to their
+// address and struct ones (AAPCS64) are addressed values; plain `char *` /
+// `void *` va_lists (Win64, Apple arm64, RISC-V) need their address taken.
+static ZV va_list_addr(LGen *g, c::CXCursor e) {
+    c::CXCursor x = e;
+    c::CXCursor inner;
+    while (is_implicit_cast(g, x, &inner)) x = inner;
+    c::CXType t = canon(ctype(x));
+    if (t.kind == c::CXType_Pointer) {
+        int pk = canon(c::clang_getPointeeType(t)).kind;
+        if (pk == c::CXType_Char_S || pk == c::CXType_Char_U || pk == c::CXType_SChar || pk == c::CXType_Void) {
+            return gen_lvalue(g, x).p;
+        }
+    }
+    return gen_expr(g, e).v;
+}
+
+// Returns 1 when the call was a builtin handled inline.
+static int gen_builtin(LGen *g, c::CXCursor e, const char *name, LCursors args, LVal *out) {
+    c::CXType t = ctype(e);
+    *out = lnone(t);
+    if (c::strcmp(name, "__builtin_va_start") == 0 || c::strcmp(name, "__builtin_c23_va_start") == 0) {
+        ZV ap = va_list_addr(g, args.items[0]);
+        ZInst *in = emit_inst(g, ZI_VASTART);
+        in->a = ap;
+        return 1;
+    }
+    if (c::strcmp(name, "__builtin_va_end") == 0) {
+        ZV ap = va_list_addr(g, args.items[0]);
+        ZInst *in = emit_inst(g, ZI_VAEND);
+        in->a = ap;
+        return 1;
+    }
+    if (c::strcmp(name, "__builtin_va_copy") == 0) {
+        ZV dst = va_list_addr(g, args.items[0]);
+        ZV src = va_list_addr(g, args.items[1]);
+        ZInst *in = emit_inst(g, ZI_VACOPY);
+        in->a = dst;
+        in->b = src;
+        return 1;
+    }
+    if (c::strcmp(name, "__builtin_expect") == 0 || c::strcmp(name, "__builtin_expect_with_probability") == 0 ||
+        c::strcmp(name, "__builtin_assume_aligned") == 0) {
+        LVal v = gen_expr(g, args.items[0]);
+        for (size_t i = 1; i < args.len; i++) gen_expr(g, args.items[i]);
+        *out = lval(convert(g, v.v, v.t, t), t);
+        return 1;
+    }
+    if (c::strcmp(name, "__builtin_unreachable") == 0) {
+        emit_inst(g, ZI_UNREACHABLE);
+        return 1;
+    }
+    if (c::strcmp(name, "__builtin_trap") == 0 || c::strcmp(name, "__builtin_abort") == 0) {
+        ZInst *in = emit_inst(g, ZI_INTRIN);
+        in->sub = ZN_TRAP;
+        in->ty = zt_void(g->m);
+        emit_inst(g, ZI_UNREACHABLE);
+        return 1;
+    }
+    if (c::strcmp(name, "__builtin_alloca") == 0) {
+        LVal n = gen_expr(g, args.items[0]);
+        ZV size = to_ip(g, n);
+        ZInst *in = emit_inst(g, ZI_DYNALLOCA);
+        in->a = size;
+        in->imm = 16;
+        *out = lval(set_dst(g, in, zt_ptr(g->m)), t);
+        return 1;
+    }
+    if (c::strcmp(name, "__builtin_constant_p") == 0) {
+        long long v;
+        *out = lval(int_const(g, eval_int(args.items[0], &v) ? 1 : 0, t), t);
+        return 1;
+    }
+    if (c::strncmp(name, "__builtin_bswap", 15) == 0 || c::strncmp(name, "__builtin_clz", 13) == 0 ||
+        c::strncmp(name, "__builtin_ctz", 13) == 0 || c::strncmp(name, "__builtin_popcount", 18) == 0) {
+        LVal v = gen_expr(g, args.items[0]);
+        int op = ZN_BSWAP;
+        if (c::strncmp(name, "__builtin_clz", 13) == 0) op = ZN_CTLZ;
+        else if (c::strncmp(name, "__builtin_ctz", 13) == 0) op = ZN_CTTZ;
+        else if (c::strncmp(name, "__builtin_popcount", 18) == 0) op = ZN_CTPOP;
+        int ty = zty(g, v.t);
+        if (op == ZN_BSWAP && g->m->types[ty].bits == 8) {
+            *out = lval(convert(g, v.v, v.t, t), t);
+            return 1;
+        }
+        ZInst *in = emit_inst(g, ZI_INTRIN);
+        in->sub = op;
+        in->a = v.v;
+        ZV r = set_dst(g, in, ty);
+        *out = lval(int_resize(g, r, tbits(v.t), tbits(t), 0), t);
+        return 1;
+    }
+    return 0;
+}
+
+// ---- Typed packs (Z ABI) ----
+//
+// `__zc_pack(0, a, b, ...)` is emitted by the translator for calls to
+// functions taking `...name`. It becomes an array of {TypeInfo *, void *}
+// pairs pointing at per-call copies of the arguments, returned as a
+// z::reflect::Args {items, count}. The layouts here must match
+// zstd/src/reflect.z and docs/abi.md.
+
+static void gi_write(LGen *g, int sym, long long off, unsigned long long v, long long n);
+
+#define ZTI_VOID     0
+#define ZTI_BOOL     1
+#define ZTI_INT      2
+#define ZTI_UINT     3
+#define ZTI_FLOAT    4
+#define ZTI_POINTER  5
+#define ZTI_ARRAY    6
+#define ZTI_STRUCT   7
+#define ZTI_UNION    8
+#define ZTI_ENUM     9
+#define ZTI_FUNCTION 10
+#define ZTI_OPAQUE   11
+
+#define ZTI_CONST    1
+#define ZTI_VOLATILE 2
+#define ZTI_CHAR     4
+#define ZTI_C_TYPE   8
+#define ZTI_VARIADIC 16
+#define ZTI_SHALLOW  32
+
+// z::reflect::TypeInfo / Field layouts for pointer size P (see front/lower.z).
+static long long ZTI_SIZE(long long P) { return 5 * P + 16; }
+static long long ZTI_ALIGN(long long P) { return 3 * P; }
+static long long ZTF_SIZE(long long P) { return 4 * P + 8; }
+
+// Name of a record or enum as Z spells it: lowered Z types keep their
+// mangled tag (_Z<path>E), C types become c::struct_tag / c::Typedef.
+static int tag_z_path(const char *tag, StrBuf *path) {
+    size_t n = c::strlen(tag);
+    if (n < 4 || tag[0] != '_' || tag[1] != 'Z' || tag[n - 1] != 'E') return 0;
+    for (size_t i = 2; i + 1 < n; i++) path->push_char(tag[i]);
+    return 1;
+}
+
+static const char *record_tag(LGen *g, c::CXType t, int *z_type) {
+    c::CXType ct = canon(c::clang_getUnqualifiedType(t));
+    c::CXCursor decl = c::clang_getTypeDeclaration(ct);
+    char *tag = cx_take(g, c::clang_getCursorSpelling(decl));
+    *z_type = 0;
+    if (c::clang_Cursor_isAnonymous(decl) || !*tag || c::strstr(tag, "(unnamed") || c::strstr(tag, "(anonymous")) {
+        // Anonymous records are named by the typedef that introduced them.
+        c::CXType u = c::clang_getUnqualifiedType(t);
+        while (u.kind == c::CXType_Elaborated) u = c::clang_Type_getNamedType(u);
+        if (u.kind == c::CXType_Typedef) return cx_take(g, c::clang_getTypedefName(u));
+        return "__anon";
+    }
+    size_t n = c::strlen(tag);
+    if (n >= 4 && tag[0] == '_' && tag[1] == 'Z' && tag[n - 1] == 'E') {
+        *z_type = 1;
+        return tag;
+    }
+    int kind = ckind(decl);
+    return gfmt(g, "%s_%s", kind == c::CXCursor_UnionDecl ? "union" : kind == c::CXCursor_EnumDecl ? "enum" : "struct", tag);
+}
+
+static void type_code(LGen *g, c::CXType t, StrBuf *out) {
+    if (c::clang_isConstQualifiedType(t)) out->push_char('K');
+    if (c::clang_isVolatileQualifiedType(t)) out->push_char('V');
+    c::CXType ct = canon(c::clang_getUnqualifiedType(t));
+    switch ((int)ct.kind) {
+    case c::CXType_Void: out->push_char('v'); return;
+    case c::CXType_Bool: out->push_char('b'); return;
+    case c::CXType_Char_S: case c::CXType_Char_U: out->push_char('c'); return;
+    case c::CXType_SChar: out->push_char('a'); return;
+    case c::CXType_UChar: out->push("Uc"); return;
+    case c::CXType_Short: out->push_char('s'); return;
+    case c::CXType_UShort: out->push("Us"); return;
+    case c::CXType_Int: out->push_char('i'); return;
+    case c::CXType_UInt: out->push("Ui"); return;
+    case c::CXType_Long: out->push_char('l'); return;
+    case c::CXType_ULong: out->push("Ul"); return;
+    case c::CXType_LongLong: out->push_char('x'); return;
+    case c::CXType_ULongLong: out->push("Ux"); return;
+    case c::CXType_Int128: out->push_char('n'); return;
+    case c::CXType_UInt128: out->push("Un"); return;
+    case c::CXType_Float: out->push_char('f'); return;
+    case c::CXType_Double: out->push_char('d'); return;
+    case c::CXType_LongDouble: out->push_char('g'); return;
+    case c::CXType_Pointer:
+        out->push_char('Q');
+        type_code(g, c::clang_getPointeeType(ct), out);
+        return;
+    case c::CXType_ConstantArray:
+        zir_buf_fmt(out, "B%lld", c::clang_getArraySize(ct));
+        type_code(g, c::clang_getArrayElementType(ct), out);
+        return;
+    case c::CXType_IncompleteArray:
+        out->push_char('A');
+        type_code(g, c::clang_getArrayElementType(ct), out);
+        return;
+    case c::CXType_FunctionProto: case c::CXType_FunctionNoProto: {
+        out->push_char('F');
+        type_code(g, c::clang_getResultType(ct), out);
+        out->push_char('P');
+        int n = ct.kind == c::CXType_FunctionProto ? c::clang_getNumArgTypes(ct) : 0;
+        for (int i = 0; i < n; i++) type_code(g, c::clang_getArgType(ct, (unsigned int)i), out);
+        if (ct.kind == c::CXType_FunctionNoProto || c::clang_isFunctionTypeVariadic(ct)) out->push_char('z');
+        out->push_char('E');
+        return;
+    }
+    case c::CXType_Record: case c::CXType_Enum: {
+        int z_type = 0;
+        const char *tag = record_tag(g, t, &z_type);
+        if (z_type) {
+            out->push_char('T');
+            tag_z_path(tag, out);
+        } else {
+            zir_buf_fmt(out, "YN%zu%s", c::strlen(tag), tag);
+        }
+        return;
+    }
+    }
+    char *spelling = cx_take(g, c::clang_getTypeSpelling(ct));
+    zir_buf_fmt(out, "u%zu%s", c::strlen(spelling), spelling);
+}
+
+// Human-readable spelling: Z paths for Z types, C spellings otherwise.
+static void type_display(LGen *g, c::CXType t, StrBuf *out) {
+    c::CXType ct = canon(c::clang_getUnqualifiedType(t));
+    int is_const = c::clang_isConstQualifiedType(t) != 0;
+    if (ct.kind == c::CXType_Pointer) {
+        c::CXType pointee = c::clang_getPointeeType(ct);
+        int pk = tkind(pointee);
+        if (pk == c::CXType_FunctionProto || pk == c::CXType_FunctionNoProto) {
+            c::CXType fn = canon(pointee);
+            type_display(g, c::clang_getResultType(fn), out);
+            out->push(" (*)(");
+            int n = pk == c::CXType_FunctionProto ? c::clang_getNumArgTypes(fn) : 0;
+            for (int i = 0; i < n; i++) {
+                if (i) out->push(", ");
+                type_display(g, c::clang_getArgType(fn, (unsigned int)i), out);
+            }
+            if (pk == c::CXType_FunctionNoProto || c::clang_isFunctionTypeVariadic(fn)) out->push(n ? ", ..." : "...");
+            out->push(")");
+        } else {
+            type_display(g, pointee, out);
+            out->push(" *");
+        }
+        if (is_const) out->push(" const");
+        return;
+    }
+    if (ct.kind == c::CXType_ConstantArray || ct.kind == c::CXType_IncompleteArray) {
+        type_display(g, c::clang_getArrayElementType(ct), out);
+        if (ct.kind == c::CXType_ConstantArray) zir_buf_fmt(out, "[%lld]", c::clang_getArraySize(ct));
+        else out->push("[]");
+        return;
+    }
+    if (is_const) out->push("const ");
+    if (c::clang_isVolatileQualifiedType(t)) out->push("volatile ");
+    if (ct.kind == c::CXType_Record || ct.kind == c::CXType_Enum) {
+        int z_type = 0;
+        const char *tag = record_tag(g, t, &z_type);
+        if (!z_type) {
+            // struct_stat -> struct stat
+            size_t n = c::strlen(tag);
+            for (size_t i = 0; i < n; i++) {
+                int keyword = (i == 6 && c::strncmp(tag, "struct_", 7) == 0) ||
+                              (i == 5 && c::strncmp(tag, "union_", 6) == 0) ||
+                              (i == 4 && c::strncmp(tag, "enum_", 5) == 0);
+                out->push_char(keyword ? ' ' : tag[i]);
+            }
+            return;
+        }
+        // _ZN1z4main_S3VecE -> z::main::Vec; generic arguments stay mangled.
+        const char *p = tag + 2;
+        int first = 1;
+        if (*p == 'N') {
+            p++;
+            while (*p >= '0' && *p <= '9') {
+                long n = c::strtol(p, (char **)&p, 10);
+                if (!first) out->push("::");
+                for (long i = 0; i < n && *p; i++) out->push_char(*p++);
+                first = 0;
+            }
+            if (*p == '_') p++;
+        }
+        if (*p == 'S' || *p == 'T') p++;
+        long n = c::strtol(p, (char **)&p, 10);
+        if (!first) out->push("::");
+        for (long i = 0; i < n && *p; i++) out->push_char(*p++);
+        return;
+    }
+    if (ct.kind == c::CXType_FunctionProto || ct.kind == c::CXType_FunctionNoProto) {
+        type_display(g, c::clang_getResultType(ct), out);
+        out->push(" (");
+        int n = ct.kind == c::CXType_FunctionProto ? c::clang_getNumArgTypes(ct) : 0;
+        for (int i = 0; i < n; i++) {
+            if (i) out->push(", ");
+            type_display(g, c::clang_getArgType(ct, (unsigned int)i), out);
+        }
+        out->push(")");
+        return;
+    }
+    out->push(cx_take(g, c::clang_getTypeSpelling(c::clang_getUnqualifiedType(ct))));
+}
+
+static int text_global(LGen *g, const char *text) {
+    long long n = (long long)c::strlen(text) + 1;
+    int sym = internal_sym(g, "tn", null);
+    ZSym *s = &g->m->syms[sym];
+    s->linkage = ZL_PRIVATE;
+    s->is_const = 1;
+    zir_var_init(g->m, sym, n, 1);
+    c::memcpy(g->m->syms[sym].bytes, text, (size_t)n);
+    zir_sym_define(g->m, sym);
+    return sym;
+}
+
+static int type_kind(c::CXType t, unsigned int *flags) {
+    c::CXType ct = canon(t);
+    switch ((int)ct.kind) {
+    case c::CXType_Void: return ZTI_VOID;
+    case c::CXType_Bool: return ZTI_BOOL;
+    case c::CXType_Char_S: *flags |= ZTI_CHAR; return ZTI_INT;
+    case c::CXType_Char_U: *flags |= ZTI_CHAR; return ZTI_UINT;
+    case c::CXType_Float: case c::CXType_Double: case c::CXType_LongDouble: return ZTI_FLOAT;
+    case c::CXType_Pointer: return ZTI_POINTER;
+    case c::CXType_ConstantArray: case c::CXType_IncompleteArray: return ZTI_ARRAY;
+    case c::CXType_Record:
+        if (c::clang_Type_getSizeOf(ct) < 0) return ZTI_OPAQUE;
+        return is_union(ct) ? ZTI_UNION : ZTI_STRUCT;
+    case c::CXType_Enum: return ZTI_ENUM;
+    case c::CXType_FunctionProto: case c::CXType_FunctionNoProto: return ZTI_FUNCTION;
+    }
+    if (tcat(ct) == LCAT_INT) return tsigned(ct) ? ZTI_INT : ZTI_UINT;
+    return ZTI_OPAQUE;
+}
+
+static int type_info(LGen *g, c::CXType t, int deep);
+
+// A TypeInfo-relative field table: {name, type, offset, bit_offset, bit_width}.
+static int field_table(LGen *g, const char *code, int count) {
+    StrBuf name; name.init();
+    name.push("__ztf_");
+    name.push(code);
+    int sym = lsym(g, name.as_str(), c::clang_getNullCursor(), 0);
+    name.drop();
+    g->m->syms[sym].linkage = ZL_INTERNAL;
+    g->m->syms[sym].is_const = 1;
+    zir_var_init(g->m, sym, (long long)count * ZTF_SIZE(g->m->ptr_size), g->m->ptr_size);
+    zir_sym_define(g->m, sym);
+    return sym;
+}
+
+// Emits (once per module) the TypeInfo of `t`. Records are always complete,
+// even behind a pointer: the symbol is defined before its fields are visited,
+// so self-referential types terminate.
+static int type_info(LGen *g, c::CXType t, int deep) {
+    StrBuf code; code.init();
+    type_code(g, t, &code);
+    int kind;
+    unsigned int flags = 0;
+    kind = type_kind(t, &flags);
+    c::CXType base = canon(t);
+    while (base.kind == c::CXType_ConstantArray || base.kind == c::CXType_IncompleteArray) base = canon(c::clang_getArrayElementType(base));
+    int shallow = 0;
+    StrBuf name; name.init();
+    name.push(shallow ? "__zts_" : "__zti_");
+    name.push(code.as_str());
+    int found = zir_sym_find(g->m, name.as_str());
+    if (found >= 0) {
+        name.drop();
+        code.drop();
+        return found;
+    }
+    int sym = lsym(g, name.as_str(), c::clang_getNullCursor(), 0);
+    name.drop();
+    g->m->syms[sym].linkage = ZL_INTERNAL;
+    g->m->syms[sym].is_const = 1;
+    long long P = g->m->ptr_size;
+    zir_var_init(g->m, sym, ZTI_SIZE(P), P);
+    zir_sym_define(g->m, sym);
+
+    StrBuf display; display.init();
+    type_display(g, t, &display);
+    zir_var_reloc(g->m, sym, 0, text_global(g, code.as_str()), 0);
+    zir_var_reloc(g->m, sym, P, text_global(g, display.as_str()), 0);
+    display.drop();
+
+    if (c::clang_isConstQualifiedType(t)) flags |= ZTI_CONST;
+    if (c::clang_isVolatileQualifiedType(t)) flags |= ZTI_VOLATILE;
+    c::CXType ct = canon(c::clang_getUnqualifiedType(t));
+    long long size = kind == ZTI_FUNCTION || kind == ZTI_VOID || kind == ZTI_OPAQUE ? 0 : tsize(ct);
+    long long align = kind == ZTI_FUNCTION || kind == ZTI_VOID || kind == ZTI_OPAQUE ? 1 : talign(ct);
+    unsigned long long count = 0;
+    int elem = -1;
+    int fields = -1;
+    if (kind == ZTI_STRUCT || kind == ZTI_UNION) {
+        int z_type = 0;
+        record_tag(g, ct, &z_type);
+        if (!z_type) flags |= ZTI_C_TYPE;
+        if (shallow) {
+            flags |= ZTI_SHALLOW;
+        } else {
+            LCursors list = record_fields(g, ct);
+            if (list.len) {
+                fields = field_table(g, code.as_str(), (int)list.len);
+                for (size_t i = 0; i < list.len; i++) {
+                    c::CXCursor f = list.items[i];
+                    long long off = (long long)i * ZTF_SIZE(P);
+                    long long bit = c::clang_Cursor_getOffsetOfField(f);
+                    if (bit < 0) bit = 0;
+                    zir_var_reloc(g->m, fields, off, text_global(g, cx_take(g, c::clang_getCursorSpelling(f))), 0);
+                    zir_var_reloc(g->m, fields, off + P, type_info(g, ctype(f), 1), 0);
+                    gi_write(g, fields, off + 2 * P, (unsigned long long)(bit / 8), P);
+                    if (c::clang_Cursor_isBitField(f)) {
+                        gi_write(g, fields, off + 3 * P, (unsigned long long)(bit % 8), 4);
+                        gi_write(g, fields, off + 3 * P + 4, (unsigned long long)c::clang_getFieldDeclBitWidth(f), 4);
+                    }
+                }
+                zir_var_finish(g->m, fields);
+                count = list.len;
+            }
+        }
+    } else if (kind == ZTI_ENUM) {
+        int z_type = 0;
+        record_tag(g, ct, &z_type);
+        if (!z_type) flags |= ZTI_C_TYPE;
+        elem = type_info(g, enum_int_type(ct), 0);
+        LCursors items = children(g, c::clang_getTypeDeclaration(ct));
+        size_t n = 0;
+        for (size_t i = 0; i < items.len; i++) if (ckind(items.items[i]) == c::CXCursor_EnumConstantDecl) n++;
+        if (n) {
+            fields = field_table(g, code.as_str(), (int)n);
+            size_t at = 0;
+            for (size_t i = 0; i < items.len; i++) {
+                c::CXCursor item = items.items[i];
+                if (ckind(item) != c::CXCursor_EnumConstantDecl) continue;
+                long long off = (long long)at++ * ZTF_SIZE(P);
+                zir_var_reloc(g->m, fields, off, text_global(g, cx_take(g, c::clang_getCursorSpelling(item))), 0);
+                gi_write(g, fields, off + 2 * P, (unsigned long long)c::clang_getEnumConstantDeclValue(item), P);
+            }
+            zir_var_finish(g->m, fields);
+            count = n;
+        }
+    } else if (kind == ZTI_POINTER) {
+        elem = type_info(g, c::clang_getPointeeType(ct), 0);
+    } else if (kind == ZTI_ARRAY) {
+        elem = type_info(g, c::clang_getArrayElementType(ct), deep);
+        if (ct.kind == c::CXType_ConstantArray) count = (unsigned long long)c::clang_getArraySize(ct);
+    } else if (kind == ZTI_FUNCTION) {
+        elem = type_info(g, c::clang_getResultType(ct), 0);
+        int n = ct.kind == c::CXType_FunctionProto ? c::clang_getNumArgTypes(ct) : 0;
+        if (ct.kind == c::CXType_FunctionNoProto || c::clang_isFunctionTypeVariadic(ct)) flags |= ZTI_VARIADIC;
+        if (n > 0) {
+            fields = field_table(g, code.as_str(), n);
+            for (int i = 0; i < n; i++) {
+                long long off = (long long)i * ZTF_SIZE(P);
+                zir_var_reloc(g->m, fields, off, text_global(g, ""), 0);
+                zir_var_reloc(g->m, fields, off + P, type_info(g, c::clang_getArgType(ct, (unsigned int)i), 0), 0);
+            }
+            zir_var_finish(g->m, fields);
+            count = (unsigned long long)n;
+        }
+    }
+    gi_write(g, sym, 2 * P, (unsigned long long)size, P);
+    gi_write(g, sym, ZTI_ALIGN(P), (unsigned long long)align, 4);
+    gi_write(g, sym, ZTI_ALIGN(P) + 4, (unsigned long long)kind, 4);
+    gi_write(g, sym, ZTI_ALIGN(P) + 8, (unsigned long long)flags, 4);
+    gi_write(g, sym, ZTI_ALIGN(P) + 12, count, 4);
+    if (elem >= 0) zir_var_reloc(g->m, sym, ZTI_ALIGN(P) + 16, elem, 0);
+    if (fields >= 0) zir_var_reloc(g->m, sym, ZTI_ALIGN(P) + 16 + P, fields, 0);
+    zir_var_finish(g->m, sym);
+    code.drop();
+    return sym;
+}
+
+static int arithmetic_cat(c::CXType t) {
+    int cat = tcat(t);
+    return cat == LCAT_INT || cat == LCAT_FLOAT || cat == LCAT_BOOL;
+}
+
+// The argument as written, before the default argument promotions that C
+// applies to variadic arguments (char -> int, float -> double).
+static c::CXCursor unpromoted(LGen *g, c::CXCursor e) {
+    while (1) {
+        c::CXCursor p = strip_parens(e);
+        c::CXCursor inner;
+        if (ckind(p) != c::CXCursor_UnexposedExpr || !is_implicit_cast(g, p, &inner)) return e;
+        if (!arithmetic_cat(ctype(p)) || !arithmetic_cat(ctype(inner))) return e;
+        e = inner;
+    }
+    return e;
+}
+
+static LVal gen_pack(LGen *g, c::CXCursor e, LCursors args) {
+    c::CXType t = ctype(e);
+    if (tcat(t) != LCAT_AGG || tsize(t) != 2 * g->m->ptr_size) {
+        gen_error(g, e, "__zc_pack must return z::reflect::Args (a {items, count} record)");
+        return lnone(t);
+    }
+    int n = args.len > 0 ? (int)args.len - 1 : 0;
+    long long ps = g->m->ptr_size;
+    ZV items = n ? new_alloca_bytes(g, (long long)n * 2 * ps, ps) : vptr(g, ZV_NULL, 0);
+    for (int i = 0; i < n; i++) {
+        c::CXCursor arg = unpromoted(g, args.items[i + 1]);
+        c::CXType at = c::clang_getUnqualifiedType(ctype(arg));
+        int cat = tcat(at);
+        // Arrays and functions arrive already decayed to pointers.
+        if (cat == LCAT_VOID || cat == LCAT_BAD || cat == LCAT_FUNC || (cat == LCAT_AGG && is_array(at))) {
+            gen_error(g, arg, "this value cannot be passed in a typed variadic pack");
+            continue;
+        }
+        ZV entry = gep_bytes(g, items, (long long)i * 2 * ps);
+        if (cat == LCAT_AGG && tsize(at) == 2 * ps) {
+            // A z::reflect::Any is forwarded as the value it describes.
+            int z_type = 0;
+            const char *tag = record_tag(g, at, &z_type);
+            if (z_type && c::strcmp(tag, "_ZN1z7reflect_S3AnyE") == 0) {
+                LVal any = gen_expr(g, arg);
+                emit_memcpy(g, entry, any.v, 2 * ps, ps);
+                continue;
+            }
+        }
+        int info = type_info(g, at, 1);
+        LVal v = gen_expr(g, arg);
+        ZV slot = new_alloca(g, at);
+        if (cat == LCAT_AGG) {
+            emit_memcpy(g, slot, v.v, tsize(at), talign(at));
+        } else {
+            ZV value = convert(g, v.v, v.t, at);
+            zstore(g, zty(g, at), slot, value, talign(at), 0);
+        }
+        g->m->syms[info].referenced = 1;
+        zstore(g, zt_ptr(g->m), entry, vptr(g, ZV_GLOBAL, info), ps, 0);
+        ZV data = gep_bytes(g, items, (long long)i * 2 * ps + ps);
+        zstore(g, zt_ptr(g->m), data, slot, ps, 0);
+    }
+    ZV dst = new_alloca(g, t);
+    zstore(g, zt_ptr(g->m), dst, items, ps, 0);
+    ZV count = gep_bytes(g, dst, ps);
+    zstore(g, zt_iptr(g->m), count, vip(g, n), ps, 0);
+    return lval(dst, t);
+}
+
+static LVal gen_call(LGen *g, c::CXCursor e) {
+    c::CXType t = ctype(e);
+    LCursors kids = expr_children(g, e);
+    if (kids.len == 0) {
+        gen_error(g, e, "malformed call");
+        return lnone(t);
+    }
+    c::CXCursor callee = kids.items[0];
+    LCursors args;
+    args.items = kids.items + 1;
+    args.len = kids.len - 1;
+    args.cap = args.len;
+    c::CXCursor target = strip_casts(g, callee);
+    c::CXType fnty;
+    ZV callee_v;
+    int callee_sig = -1;
+    if (ckind(target) == c::CXCursor_DeclRefExpr && ckind(c::clang_getCursorReferenced(target)) == c::CXCursor_FunctionDecl) {
+        c::CXCursor decl = c::clang_getCursorReferenced(target);
+        char *name = cx_take(g, c::clang_getCursorSpelling(decl));
+        if (c::strcmp(name, "__zc_pack") == 0) return gen_pack(g, e, args);
+        if (c::strncmp(name, "__builtin_", 10) == 0 || c::strncmp(name, "__sync_", 7) == 0 ||
+            c::strncmp(name, "__atomic_", 9) == 0 || c::strncmp(name, "__c11_atomic_", 13) == 0) {
+            long long iv;
+            double fv;
+            int cat = tcat(t);
+            if (cat == LCAT_INT && eval_int(e, &iv)) return lval(int_const(g, iv, t), t);
+            if (cat == LCAT_FLOAT && eval_float(e, &fv)) return lval(float_const(g, fv, t), t);
+            LVal out;
+            if (gen_builtin(g, e, name, args, &out)) return out;
+            if (c::strncmp(name, "__builtin_", 10) != 0) {
+                gen_error(g, e, "'%s' is not supported in C header function bodies", name);
+                return lval(zero_value(g, t), t);
+            }
+            int idx = lsym(g, name + 10, decl, 1);
+            ZSym *s = &g->m->syms[idx];
+            s->referenced = 1;
+            if (s->sig < 0) {
+                int sig = fn_sig(g, ctype(decl));
+                g->m->syms[idx].sig = sig;
+            }
+            callee_v = vptr(g, ZV_GLOBAL, idx);
+            callee_sig = g->m->syms[idx].sig;
+        } else {
+            callee_v = use_global(g, decl);
+            callee_sig = g->m->syms[callee_v.n].sig;
+        }
+        fnty = ctype(decl);
+    } else {
+        c::CXType ct = canon(ctype(callee));
+        if (ct.kind == c::CXType_Pointer) fnty = c::clang_getPointeeType(ct);
+        else fnty = ct;
+        callee_v = gen_expr(g, callee).v;
+    }
+    fnty = canon(fnty);
+    int has_proto = fnty.kind == c::CXType_FunctionProto;
+    int nfixed = has_proto ? c::clang_getNumArgTypes(fnty) : (int)args.len;
+    if (nfixed < 0) nfixed = 0;
+    int n = (int)args.len;
+    ZV *vals = (ZV *)zir_alloc(g->m, (size_t)(n + 1) * sizeof(ZV));
+    int *tys = (int *)zir_alloc(g->m, (size_t)(n + 1) * sizeof(int));
+    int *exts = (int *)arena_alloc(g, (size_t)(n + 1) * sizeof(int));
+    for (int i = 0; i < n; i++) {
+        c::CXType at = ctype(args.items[i]);
+        if (has_proto && i < nfixed) at = c::clang_getArgType(fnty, (unsigned int)i);
+        LVal v = gen_expr(g, args.items[i]);
+        vals[i] = convert(g, v.v, v.t, at);
+        tys[i] = sig_type(g, at, &exts[i]);
+        if (tcat(at) == LCAT_FUNC) tys[i] = zt_ptr(g->m);
+    }
+    int sig;
+    if (has_proto) {
+        sig = fn_sig(g, fnty);
+    } else if (callee_sig >= 0 && !g->m->sigs[callee_sig].variadic && g->m->sigs[callee_sig].nparams == n) {
+        // A call to a definition without a prototype uses the parameters it
+        // declares.
+        sig = callee_sig;
+        for (int i = 0; i < n; i++) {
+            int pt = g->m->sigs[sig].params[i];
+            if (pt != tys[i]) {
+                c::CXCursor def = c::clang_getCursorDefinition(c::clang_getCursorReferenced(target));
+                c::CXType want = ctype(c::clang_Cursor_getArgument(def, (unsigned int)i));
+                vals[i] = convert(g, vals[i], ctype(args.items[i]), want);
+                tys[i] = pt;
+            }
+        }
+    } else {
+        int ret_ext;
+        int ret = sig_type(g, c::clang_getResultType(fnty), &ret_ext);
+        sig = zir_sig(g->m, ret, ret_ext, tys, exts, n, 0, 1);
+    }
+    c::CXType rt = c::clang_getResultType(fnty);
+    int rcat = tcat(rt);
+    if (rcat == LCAT_AGG) {
+        ZV dst = new_alloca(g, rt);
+        ZInst *in = emit_call(g, sig, callee_v, vals, tys, n);
+        in->ty = zt_void(g->m);
+        in->c = dst;
+        return lval(dst, t);
+    }
+    ZInst *in = emit_call(g, sig, callee_v, vals, tys, n);
+    if (rcat == LCAT_VOID) {
+        in->ty = zt_void(g->m);
+        return lnone(t);
+    }
+    return lval(set_dst(g, in, zty(g, rt)), t);
+}
+
+static LVal gen_va_arg(LGen *g, c::CXCursor e, c::CXCursor ap) {
+    c::CXType t = ctype(e);
+    int cat = tcat(t);
+    if (cat == LCAT_AGG || tkind(t) == c::CXType_LongDouble) {
+        gen_error(g, e, "va_arg of this type is not supported in C header function bodies");
+        return lval(zero_value(g, t), t);
+    }
+    ZV list = va_list_addr(g, ap);
+    ZInst *in = emit_inst(g, ZI_VAARG);
+    in->a = list;
+    return lval(set_dst(g, in, zty(g, t)), t);
+}
+
+static LVal gen_expr(LGen *g, c::CXCursor e) {
+    int kind = ckind(e);
+    c::CXType t = ctype(e);
+    if (g->error) return lval(zero_value(g, t), t);
+    g->at = e;
+    switch (kind) {
+    case c::CXCursor_IntegerLiteral:
+    case c::CXCursor_CharacterLiteral:
+    case c::CXCursor_CXXBoolLiteralExpr:
+    case c::CXCursor_UnaryExpr: {
+        long long v = 0;
+        if (!eval_int(e, &v)) gen_error(g, e, "cannot evaluate constant");
+        return lval(int_const(g, v, t), t);
+    }
+    case c::CXCursor_FloatingLiteral: {
+        double v = 0;
+        if (!eval_float(e, &v)) gen_error(g, e, "cannot evaluate constant");
+        return lval(float_const(g, v, t), t);
+    }
+    case c::CXCursor_CXXNullPtrLiteralExpr:
+        return lval(vptr(g, ZV_NULL, 0), t);
+    case c::CXCursor_ParenExpr: {
+        LCursors kids = expr_children(g, e);
+        if (kids.len == 1) return gen_expr(g, kids.items[0]);
+        break;
+    }
+    case c::CXCursor_DeclRefExpr: {
+        c::CXCursor decl = c::clang_getCursorReferenced(e);
+        if (ckind(decl) == c::CXCursor_EnumConstantDecl) {
+            return lval(int_const(g, c::clang_getEnumConstantDeclValue(decl), t), t);
+        }
+        return load(g, gen_lvalue(g, e));
+    }
+    case c::CXCursor_MemberRefExpr:
+    case c::CXCursor_ArraySubscriptExpr:
+    case c::CXCursor_StringLiteral:
+    case c::CXCursor_CompoundLiteralExpr:
+        return load(g, gen_lvalue(g, e));
+    case c::CXCursor_UnaryOperator:
+        return gen_unary(g, e);
+    case c::CXCursor_BinaryOperator:
+    case c::CXCursor_CompoundAssignOperator: {
+        LCursors kids = expr_children(g, e);
+        if (kids.len != 2) break;
+        return gen_binary(g, e, (int)c::clang_getCursorBinaryOperatorKind(e), kids.items[0], kids.items[1]);
+    }
+    case c::CXCursor_ConditionalOperator:
+        return gen_conditional(g, e);
+    case c::CXCursor_CallExpr:
+        return gen_call(g, e);
+    case c::CXCursor_GenericSelectionExpr:
+        gen_error(g, e, "`_Generic` is not supported; use overloaded functions or generics instead");
+        return lval(zero_value(g, t), t);
+    case c::CXCursor_CStyleCastExpr: {
+        LCursors kids = expr_children(g, e);
+        if (kids.len == 0) break;
+        c::CXCursor x = kids.items[kids.len - 1];
+        LVal v = gen_expr(g, x);
+        if (tcat(t) == LCAT_VOID) return lnone(t);
+        return lval(convert(g, v.v, v.t, t), t);
+    }
+    case c::CXCursor_UnexposedExpr: {
+        LCursors kids = expr_children(g, e);
+        if (kids.len == 0) return lval(zero_value(g, t), t);
+        if (kids.len != 1) break;
+        c::CXCursor x = kids.items[0];
+        if (!is_implicit_cast(g, e, &x)) return gen_va_arg(g, e, kids.items[0]);
+        c::CXType xt = ctype(x);
+        int xc = tcat(xt);
+        int tc = tcat(t);
+        if (xc == LCAT_AGG && is_array(xt) && tc == LCAT_PTR) return lval(gen_lvalue(g, x).p, t);
+        if (xc == LCAT_FUNC && tc == LCAT_PTR) return lval(gen_lvalue(g, x).p, t);
+        LVal v = gen_expr(g, x);
+        if (tc == LCAT_VOID) return lnone(t);
+        return lval(convert(g, v.v, v.t, t), t);
+    }
+    case c::CXCursor_InitListExpr: {
+        LCursors kids = expr_children(g, e);
+        if (tcat(t) != LCAT_AGG) {
+            if (kids.len == 0) return lval(zero_value(g, t), t);
+            LVal v = gen_expr(g, kids.items[0]);
+            return lval(convert(g, v.v, v.t, t), t);
+        }
+        ZV tmp = new_alloca(g, t);
+        init_local(g, tmp, t, e);
+        return lval(tmp, t);
+    }
+    case c::CXCursor_StmtExpr:
+        gen_error(g, e, "statement expressions are not supported in C header function bodies");
+        return lval(zero_value(g, t), t);
+    case c::CXCursor_AddrLabelExpr:
+        gen_error(g, e, "computed goto is not supported");
+        return lval(zero_value(g, t), t);
+    }
+    long long iv;
+    double fv;
+    if (tcat(t) == LCAT_INT && eval_int(e, &iv)) return lval(int_const(g, iv, t), t);
+    if (tcat(t) == LCAT_FLOAT && eval_float(e, &fv)) return lval(float_const(g, fv, t), t);
+    gen_error(g, e, "this C expression is not supported in header function bodies (%s)",
+              cx_take(g, c::clang_getCursorKindSpelling(c::clang_getCursorKind(e))));
+    return lval(zero_value(g, t), t);
+}
+
+// ---- Initializers ----
+//
+// Initializer lists are walked in their syntactic form, so brace elision and
+// designators are resolved here following C11 6.7.9. A sink either stores
+// into local memory or fills the byte image of a global symbol.
+
+static LSink local_sink(ZV base) {
+    LSink s;
+    s.global = 0;
+    s.sym = -1;
+    s.base = base;
+    return s;
+}
+
+static LSink global_sink(int sym) {
+    LSink s;
+    s.global = 1;
+    s.sym = sym;
+    s.base = zv_none();
+    return s;
+}
+
+static void gi_write(LGen *g, int sym, long long off, unsigned long long v, long long n) {
+    ZSym *s = &g->m->syms[sym];
+    for (long long i = 0; i < n && off + i < s->size; i++) s->bytes[off + i] = (unsigned char)(v >> (8 * i));
+}
+
+static LConst cnull() {
+    LConst k;
+    k.sym = -1;
+    k.off = 0;
+    k.is_null = 1;
+    k.is_int = 1;
+    k.ival = 0;
+    return k;
+}
+
+static const char *const_addr(LGen *g, c::CXCursor e, LConst *k);
+static void init_value(LGen *g, LSink s, c::CXType t, long long off, c::CXCursor e);
+static void init_sub(LGen *g, LSink s, c::CXType t, long long off, LCursors items, size_t *idx);
+
+// Defines the object for a compound literal at file scope.
+static int anon_global(LGen *g, c::CXType t, c::CXCursor init) {
+    int sym = internal_sym(g, "lit", null);
+    g->m->syms[sym].linkage = ZL_INTERNAL;
+    zir_var_init(g->m, sym, tsize(t), talign(t));
+    init_value(g, global_sink(sym), t, 0, init);
+    zir_var_finish(g->m, sym);
+    zir_sym_define(g->m, sym);
+    return sym;
+}
+
+static const char *const_lvalue(LGen *g, c::CXCursor e, LConst *k) {
+    e = strip_parens(e);
+    int kind = ckind(e);
+    *k = cnull();
+    k->is_null = 0;
+    k->is_int = 0;
+    if (kind == c::CXCursor_DeclRefExpr) {
+        c::CXCursor decl = c::clang_getCursorReferenced(e);
+        ZV addr;
+        if (ckind(decl) == c::CXCursor_VarDecl && c::clang_getCursorLinkage(decl) == c::CXLinkage_NoLinkage) {
+            LLocal *local = find_local(g, decl);
+            if (local) addr = local->addr;
+            else addr = ensure_static_local(g, decl);
+        } else {
+            addr = use_global(g, decl);
+        }
+        if (addr.k != ZV_GLOBAL) return "initializer element is not a compile-time constant";
+        k->sym = (int)addr.n;
+        return null;
+    }
+    if (kind == c::CXCursor_StringLiteral) {
+        k->sym = (int)string_global(g, e).n;
+        return null;
+    }
+    if (kind == c::CXCursor_CompoundLiteralExpr) {
+        LCursors kids = expr_children(g, e);
+        k->sym = anon_global(g, ctype(e), kids.items[kids.len - 1]);
+        return null;
+    }
+    if (kind == c::CXCursor_MemberRefExpr) {
+        LCursors kids = expr_children(g, e);
+        c::CXCursor field = c::clang_getCursorReferenced(e);
+        c::CXType bt = canon(ctype(kids.items[0]));
+        const char *bad;
+        if (bt.kind == c::CXType_Pointer) {
+            bad = const_addr(g, kids.items[0], k);
+            bt = canon(c::clang_getPointeeType(bt));
+        } else {
+            bad = const_lvalue(g, kids.items[0], k);
+        }
+        if (bad) return bad;
+        char *fname = cx_take(g, c::clang_getCursorSpelling(field));
+        long long bit = *fname ? c::clang_Type_getOffsetOf(bt, fname) : -1;
+        if (bit < 0) bit = c::clang_Cursor_getOffsetOfField(field);
+        k->off += bit / 8;
+        if (k->is_int) k->ival += bit / 8;
+        return null;
+    }
+    if (kind == c::CXCursor_ArraySubscriptExpr) {
+        LCursors kids = expr_children(g, e);
+        c::CXCursor pe = kids.items[0];
+        c::CXCursor ie = kids.items[1];
+        if (tcat(ctype(pe)) != LCAT_PTR) {
+            pe = kids.items[1];
+            ie = kids.items[0];
+        }
+        long long idx;
+        if (!eval_int(ie, &idx)) return "array index is not a constant";
+        const char *bad = const_addr(g, pe, k);
+        if (bad) return bad;
+        k->off += idx * elem_size(ctype(pe));
+        if (k->is_int) k->ival += idx * elem_size(ctype(pe));
+        return null;
+    }
+    if (kind == c::CXCursor_UnaryOperator && c::clang_getCursorUnaryOperatorKind(e) == c::CXUnaryOperator_Deref) {
+        LCursors kids = expr_children(g, e);
+        return const_addr(g, kids.items[0], k);
+    }
+    c::CXCursor inner;
+    if (kind == c::CXCursor_UnexposedExpr && is_implicit_cast(g, e, &inner)) return const_lvalue(g, inner, k);
+    return "initializer element is not a compile-time constant";
+}
+
+// Evaluates an address constant: a symbol plus byte offset, or an integer.
+static const char *const_addr(LGen *g, c::CXCursor e, LConst *k) {
+    *k = cnull();
+    e = strip_parens(e);
+    int kind = ckind(e);
+    c::CXType t = ctype(e);
+    if (kind == c::CXCursor_UnexposedExpr || kind == c::CXCursor_CStyleCastExpr) {
+        LCursors kids = expr_children(g, e);
+        if (kids.len >= 1) {
+            c::CXCursor x = kids.items[kids.len - 1];
+            c::CXCursor inner;
+            if (kind == c::CXCursor_CStyleCastExpr || is_implicit_cast(g, e, &inner)) {
+                c::CXType xt = ctype(x);
+                if ((is_array(xt) || tcat(xt) == LCAT_FUNC) && tcat(t) == LCAT_PTR) return const_lvalue(g, x, k);
+                if (tcat(xt) == LCAT_PTR || tcat(xt) == LCAT_INT || tcat(xt) == LCAT_FUNC) return const_addr(g, x, k);
+            }
+        }
+    }
+    if (kind == c::CXCursor_UnaryOperator && c::clang_getCursorUnaryOperatorKind(e) == c::CXUnaryOperator_AddrOf) {
+        LCursors kids = expr_children(g, e);
+        return const_lvalue(g, kids.items[0], k);
+    }
+    if (kind == c::CXCursor_DeclRefExpr && ckind(c::clang_getCursorReferenced(e)) == c::CXCursor_FunctionDecl) {
+        return const_lvalue(g, e, k);
+    }
+    if (kind == c::CXCursor_BinaryOperator) {
+        int op = (int)c::clang_getCursorBinaryOperatorKind(e);
+        LCursors kids = expr_children(g, e);
+        if ((op == 6 || op == 7) && kids.len == 2) {
+            c::CXCursor pe = kids.items[0];
+            c::CXCursor ie = kids.items[1];
+            if (tcat(ctype(pe)) != LCAT_PTR) {
+                pe = kids.items[1];
+                ie = kids.items[0];
+            }
+            if (tcat(ctype(pe)) == LCAT_PTR) {
+                long long idx;
+                if (!eval_int(ie, &idx)) return "initializer element is not a compile-time constant";
+                const char *bad = const_addr(g, pe, k);
+                if (bad) return bad;
+                k->off += (op == 7 ? -idx : idx) * elem_size(ctype(pe));
+                if (k->is_int) k->ival += (op == 7 ? -idx : idx) * elem_size(ctype(pe));
+                return null;
+            }
+        }
+    }
+    long long v;
+    if (eval_int(e, &v)) {
+        k->is_int = 1;
+        k->is_null = v == 0;
+        k->ival = v;
+        return null;
+    }
+    return "initializer element is not a compile-time constant";
+}
+
+static int is_string_init(LGen *g, c::CXType t, c::CXCursor e) {
+    c::CXCursor s = strip_parens(e);
+    if (ckind(s) != c::CXCursor_StringLiteral) return 0;
+    return is_array(t) && tcat(elem_type(t)) == LCAT_INT;
+}
+
+static void init_bytes(LGen *g, LSink s, long long off, long long size, c::CXCursor lit) {
+    c::CXType lt = ctype(lit);
+    long long n = tsize(lt);
+    if (n > size) n = size;
+    if (s.global) {
+        long long es = tsize(elem_type(lt));
+        unsigned char *bytes = decode_string(g, cx_take(g, c::clang_getCursorSpelling(lit)), es < 1 ? 1 : es, tsize(lt));
+        ZSym *sym = &g->m->syms[s.sym];
+        for (long long i = 0; i < n && off + i < sym->size; i++) sym->bytes[off + i] = bytes[i];
+        return;
+    }
+    ZV src = string_global(g, lit);
+    emit_memcpy(g, gep_bytes(g, s.base, off), src, n, 1);
+}
+
+static void init_scalar(LGen *g, LSink s, c::CXType t, long long off, long long bit_off, long long bit_width, c::CXCursor e) {
+    int cat = tcat(t);
+    if (!s.global) {
+        LVal v = gen_expr(g, e);
+        ZV cv = convert(g, v.v, v.t, t);
+        LAddr a = laddr(gep_bytes(g, s.base, off), t);
+        if (bit_width > 0) {
+            a.is_bitfield = 1;
+            a.bit_off = bit_off;
+            a.bit_width = bit_width;
+        }
+        store(g, a, cv);
+        return;
+    }
+    int sym = s.sym;
+    if (cat == LCAT_INT || cat == LCAT_BOOL) {
+        long long v;
+        if (!eval_int(e, &v)) {
+            LConst k;
+            const char *bad = const_addr(g, e, &k);
+            if (!bad && !k.is_int && tsize(t) == 8 && bit_width == 0) {
+                zir_var_reloc(g->m, sym, off, k.sym, k.off);
+                return;
+            }
+            gen_error(g, e, "initializer element is not a compile-time constant");
+            return;
+        }
+        if (cat == LCAT_BOOL) v = v != 0;
+        if (bit_width > 0) {
+            unsigned long long mask = bit_width >= 64 ? ~0ULL : ((1ULL << bit_width) - 1);
+            unsigned long long bits = ((unsigned long long)v & mask) << bit_off;
+            long long nbytes = (bit_off + bit_width + 7) / 8;
+            ZSym *zs = &g->m->syms[sym];
+            for (long long i = 0; i < nbytes && i < 8; i++) {
+                unsigned char keep = 0xFF;
+                long long lo = i * 8, hi = lo + 8;
+                for (long long b = lo; b < hi; b++) {
+                    if (b >= bit_off && b < bit_off + bit_width) keep &= (unsigned char)~(1u << (b - lo));
+                }
+                zs->bytes[off + i] = (unsigned char)((zs->bytes[off + i] & keep) | (unsigned char)(bits >> (8 * i)));
+            }
+            return;
+        }
+        gi_write(g, sym, off, (unsigned long long)v, tsize(t));
+        if (tsize(t) == 16) gi_write(g, sym, off + 8, v < 0 && tsigned(t) ? ~0ULL : 0, 8);
+        return;
+    }
+    if (cat == LCAT_FLOAT) {
+        double d;
+        if (!eval_float(e, &d)) {
+            gen_error(g, e, "initializer element is not a compile-time constant");
+            return;
+        }
+        int ty = zty(g, t);
+        int bits = g->m->types[ty].bits;
+        if (bits == 32) {
+            float f = (float)d;
+            unsigned int u;
+            c::memcpy(&u, &f, 4);
+            gi_write(g, sym, off, u, 4);
+        } else if (bits == 64) {
+            unsigned long long u;
+            c::memcpy(&u, &d, 8);
+            gi_write(g, sym, off, u, 8);
+        } else {
+            unsigned long long mant;
+            unsigned int se;
+            fp80_bits(d, &mant, &se);
+            gi_write(g, sym, off, mant, 8);
+            gi_write(g, sym, off + 8, se, 2);
+        }
+        return;
+    }
+    if (cat == LCAT_PTR) {
+        LConst k;
+        const char *bad = const_addr(g, e, &k);
+        if (bad) {
+            gen_error(g, e, "%s", bad);
+            return;
+        }
+        if (k.is_int) gi_write(g, sym, off, (unsigned long long)k.ival, tsize(t));
+        else zir_var_reloc(g->m, sym, off, k.sym, k.off);
+        return;
+    }
+    gen_error(g, e, "unsupported initializer");
+}
+
+static long long array_len(c::CXType t) {
+    long long n = c::clang_getArraySize(canon(t));
+    return n < 0 ? 0 : n;
+}
+
+// Positional fields of a record that take part in initialization.
+static LCursors init_fields(LGen *g, c::CXType t) {
+    LCursors fields = record_fields(g, t);
+    size_t used = 0;
+    for (size_t i = 0; i < fields.len; i++) {
+        c::CXCursor f = fields.items[i];
+        if (c::clang_Cursor_isBitField(f)) {
+            char *name = cx_take(g, c::clang_getCursorSpelling(f));
+            if (!*name) continue;
+        }
+        fields.items[used++] = f;
+    }
+    fields.len = used;
+    return fields;
+}
+
+static void init_field(LGen *g, LSink s, long long off, c::CXCursor f, LCursors items, size_t *idx) {
+    long long bit = c::clang_Cursor_getOffsetOfField(f);
+    c::CXType ft = ctype(f);
+    if (c::clang_Cursor_isBitField(f)) {
+        c::CXCursor item = items.items[*idx];
+        if (ckind(item) == c::CXCursor_InitListExpr) {
+            LCursors inner = expr_children(g, item);
+            (*idx)++;
+            if (inner.len == 0) return;
+            item = inner.items[0];
+        } else {
+            (*idx)++;
+        }
+        init_scalar(g, s, ft, off + bit / 8, bit % 8, c::clang_getFieldDeclBitWidth(f), item);
+        return;
+    }
+    init_sub(g, s, ft, off + bit / 8, items, idx);
+}
+
+// Applies one designated initializer `designators = value` inside type `t`.
+static void init_designated(LGen *g, LSink s, c::CXType t, long long off, LCursors parts, size_t first, c::CXCursor value) {
+    if (first >= parts.len) {
+        LCursors one;
+        one.items = &value;
+        one.len = 1;
+        one.cap = 1;
+        size_t idx = 0;
+        init_sub(g, s, t, off, one, &idx);
+        return;
+    }
+    c::CXCursor d = parts.items[first];
+    if (ckind(d) == c::CXCursor_MemberRef) {
+        c::CXCursor field = c::clang_getCursorReferenced(d);
+        char *fname = cx_take(g, c::clang_getCursorSpelling(field));
+        long long bit = c::clang_Type_getOffsetOf(canon(t), fname);
+        if (bit < 0) bit = c::clang_Cursor_getOffsetOfField(field);
+        if (c::clang_Cursor_isBitField(field) && first + 1 == parts.len) {
+            c::CXCursor item = value;
+            if (ckind(item) == c::CXCursor_InitListExpr) {
+                LCursors inner = expr_children(g, item);
+                if (inner.len == 0) return;
+                item = inner.items[0];
+            }
+            init_scalar(g, s, ctype(field), off + bit / 8, bit % 8, c::clang_getFieldDeclBitWidth(field), item);
+            return;
+        }
+        init_designated(g, s, ctype(field), off + bit / 8, parts, first + 1, value);
+        return;
+    }
+    long long index;
+    if (!eval_int(d, &index)) {
+        gen_error(g, d, "array designator is not a constant");
+        return;
+    }
+    c::CXType et = elem_type(t);
+    init_designated(g, s, et, off + index * tsize(et), parts, first + 1, value);
+}
+
+// Top-level designator position inside `t` (field index or array index).
+static long long designator_position(LGen *g, c::CXType t, c::CXCursor d, LCursors fields) {
+    if (ckind(d) == c::CXCursor_MemberRef) {
+        c::CXCursor field = c::clang_getCursorReferenced(d);
+        for (size_t i = 0; i < fields.len; i++) {
+            if (c::clang_equalCursors(fields.items[i], field)) return (long long)i;
+        }
+        char *fname = cx_take(g, c::clang_getCursorSpelling(field));
+        long long bit = c::clang_Type_getOffsetOf(canon(t), fname);
+        for (size_t i = fields.len; i > 0; i--) {
+            if (c::clang_Cursor_getOffsetOfField(fields.items[i - 1]) <= bit) return (long long)(i - 1);
+        }
+        return 0;
+    }
+    long long index = 0;
+    eval_int(d, &index);
+    return index;
+}
+
+// Fills aggregate `t` from items[*idx..]. With `braced` the list belongs to
+// this aggregate; otherwise only as many items as it needs are consumed.
+static void init_aggregate(LGen *g, LSink s, c::CXType t, long long off, LCursors items, size_t *idx, int braced) {
+    int arr = is_array(t);
+    int uni = !arr && is_union(t);
+    LCursors fields;
+    fields.items = null;
+    fields.len = 0;
+    fields.cap = 0;
+    long long count;
+    c::CXType et;
+    long long es = 0;
+    if (arr) {
+        et = elem_type(t);
+        es = tsize(et);
+        count = array_len(t);
+        if (tkind(t) == c::CXType_IncompleteArray) count = 0x7fffffff;
+    } else {
+        fields = init_fields(g, t);
+        count = uni ? (fields.len ? 1 : 0) : (long long)fields.len;
+    }
+    long long pos = 0;
+    while (*idx < items.len && !g->error) {
+        c::CXCursor item = items.items[*idx];
+        if (is_designated(g, item)) {
+            if (!braced) return;
+            LCursors parts = children(g, item);
+            c::CXCursor value = parts.items[parts.len - 1];
+            parts.len--;
+            pos = designator_position(g, t, parts.items[0], fields);
+            init_designated(g, s, t, off, parts, 0, value);
+            (*idx)++;
+            pos++;
+            if (uni) pos = count;
+            continue;
+        }
+        if (pos >= count) {
+            if (braced) (*idx)++;
+            else return;
+            continue;
+        }
+        if (arr) init_sub(g, s, et, off + pos * es, items, idx);
+        else init_field(g, s, off, fields.items[pos], items, idx);
+        pos++;
+    }
+}
+
+// Initializes subobject `t` from items[*idx], applying brace elision.
+static void init_sub(LGen *g, LSink s, c::CXType t, long long off, LCursors items, size_t *idx) {
+    c::CXCursor item = items.items[*idx];
+    if (ckind(item) == c::CXCursor_InitListExpr) {
+        init_value(g, s, t, off, item);
+        (*idx)++;
+        return;
+    }
+    if (tcat(t) != LCAT_AGG || is_string_init(g, t, item) || types_same(ctype(item), t)) {
+        init_value(g, s, t, off, item);
+        (*idx)++;
+        return;
+    }
+    init_aggregate(g, s, t, off, items, idx, 0);
+}
+
+static void init_value(LGen *g, LSink s, c::CXType t, long long off, c::CXCursor e) {
+    if (g->error) return;
+    c::CXCursor x = strip_parens(e);
+    if (ckind(x) == c::CXCursor_InitListExpr) {
+        LCursors items = expr_children(g, x);
+        if (tcat(t) != LCAT_AGG) {
+            if (items.len) init_scalar(g, s, t, off, 0, 0, items.items[0]);
+            return;
+        }
+        if (items.len == 1 && is_string_init(g, t, items.items[0])) {
+            init_bytes(g, s, off, tsize(t), strip_parens(items.items[0]));
+            return;
+        }
+        size_t idx = 0;
+        init_aggregate(g, s, t, off, items, &idx, 1);
+        return;
+    }
+    if (is_string_init(g, t, x)) {
+        init_bytes(g, s, off, tsize(t), x);
+        return;
+    }
+    if (tcat(t) == LCAT_AGG) {
+        c::CXCursor y = strip_casts(g, x);
+        if (ckind(y) == c::CXCursor_CompoundLiteralExpr) {
+            LCursors kids = expr_children(g, y);
+            if (kids.len) {
+                init_value(g, s, t, off, kids.items[kids.len - 1]);
+                return;
+            }
+        }
+        if (s.global) {
+            gen_error(g, e, "initializer element is not a compile-time constant");
+            return;
+        }
+        LVal v = gen_expr(g, e);
+        emit_memcpy(g, gep_bytes(g, s.base, off), v.v, tsize(t), talign(t));
+        return;
+    }
+    init_scalar(g, s, t, off, 0, 0, e);
+}
+
+static void init_local(LGen *g, ZV base, c::CXType t, c::CXCursor init) {
+    c::CXCursor x = strip_parens(init);
+    if (tcat(t) == LCAT_AGG && (ckind(x) == c::CXCursor_InitListExpr || is_string_init(g, t, x))) {
+        emit_memset(g, base, tsize(t), talign(t));
+    }
+    init_value(g, local_sink(base), t, 0, init);
+}
+
+// ---- Static locals and globals ----
+
+static void define_global(LGen *g, int sym, c::CXCursor decl, c::CXType t, c::CXCursor init) {
+    zir_var_init(g->m, sym, tsize(t), talign(t));
+    ZSym *s = &g->m->syms[sym];
+    s->tls = c::clang_getCursorTLSKind(decl) != c::CXTLS_None;
+    if (!c::clang_Cursor_isNull(init)) init_value(g, global_sink(sym), t, 0, init);
+    zir_var_finish(g->m, sym);
+    zir_sym_define(g->m, sym);
+}
+
+static ZV ensure_static_local(LGen *g, c::CXCursor decl) {
+    LLocal *local = find_local(g, decl);
+    if (local) return local->addr;
+    char *var = cx_take(g, c::clang_getCursorSpelling(decl));
+    int sym = internal_sym(g, "s", var);
+    g->m->syms[sym].linkage = ZL_INTERNAL;
+    g->m->syms[sym].referenced = 1;
+    ZV addr = vptr(g, ZV_GLOBAL, sym);
+    add_local(g, decl, addr);
+    define_global(g, sym, decl, ctype(decl), c::clang_Cursor_getVarDeclInitializer(decl));
+    return addr;
+}
+
+static void gen_global_var(LGen *g, c::CXCursor decl) {
+    const char *name = decl_symbol(g, decl);
+    int sym = lsym(g, name, decl, 0);
+    if (g->m->syms[sym].defined) return;
+    if (c::clang_getCursorLinkage(decl) == c::CXLinkage_Internal) g->m->syms[sym].linkage = ZL_INTERNAL;
+    define_global(g, sym, decl, ctype(decl), c::clang_Cursor_getVarDeclInitializer(decl));
+}
+
+// ---- Statements ----
+
+static void gen_stmt(LGen *g, c::CXCursor s);
+
+static void push_loop(LGen *g, int brk, int cont) {
+    if (g->loop_depth == g->loop_cap) {
+        size_t cap = g->loop_cap ? g->loop_cap * 2 : 16;
+        int *b = (int *)z::realloc(g->break_stack, cap * sizeof(int));
+        if (!b) io_oom();
+        g->break_stack = b;
+        int *c2 = (int *)z::realloc(g->continue_stack, cap * sizeof(int));
+        if (!c2) io_oom();
+        g->continue_stack = c2;
+        g->loop_cap = cap;
+    }
+    g->break_stack[g->loop_depth] = brk;
+    g->continue_stack[g->loop_depth] = cont;
+    g->loop_depth++;
+}
+
+static int label_block(LGen *g, const char *name) {
+    for (size_t i = 0; i < g->nlabels; i++) {
+        if (c::strcmp(g->labels[i].name, name) == 0) return g->labels[i].block;
+    }
+    if (g->nlabels == g->caplabels) {
+        size_t cap = g->caplabels ? g->caplabels * 2 : 8;
+        LLabel *items = (LLabel *)z::realloc(g->labels, cap * sizeof(LLabel));
+        if (!items) io_oom();
+        g->labels = items;
+        g->caplabels = cap;
+    }
+    g->labels[g->nlabels].name = gstr(g, name);
+    g->labels[g->nlabels].block = new_block(g);
+    return g->labels[g->nlabels++].block;
+}
+
+static void collect_cases(LGen *g, c::CXCursor stmt, LSwitch *sw) {
+    LCursors kids = children(g, stmt);
+    for (size_t i = 0; i < kids.len; i++) {
+        c::CXCursor k = kids.items[i];
+        int kind = ckind(k);
+        if (!c::clang_isStatement(c::clang_getCursorKind(k)) && !c::clang_isDeclaration(c::clang_getCursorKind(k))) continue;
+        if (kind == c::CXCursor_SwitchStmt) continue;
+        if (kind == c::CXCursor_CaseStmt || kind == c::CXCursor_DefaultStmt) {
+            if (sw->len == sw->cap) {
+                size_t cap = sw->cap ? sw->cap * 2 : 16;
+                LCase *items = (LCase *)arena_alloc(g, cap * sizeof(LCase));
+                if (sw->len) c::memcpy(items, sw->cases, sw->len * sizeof(LCase));
+                sw->cases = items;
+                sw->cap = cap;
+            }
+            sw->cases[sw->len].stmt = k;
+            sw->cases[sw->len].block = new_block(g);
+            sw->len++;
+        }
+        collect_cases(g, k, sw);
+    }
+}
+
+static int case_block(LGen *g, c::CXCursor stmt) {
+    for (LSwitch *sw = g->sw; sw; sw = sw->outer) {
+        for (size_t i = 0; i < sw->len; i++) {
+            if (c::clang_equalCursors(sw->cases[i].stmt, stmt)) return sw->cases[i].block;
+        }
+    }
+    return -1;
+}
+
+static void gen_switch(LGen *g, c::CXCursor stmt) {
+    LCursors kids = children(g, stmt);
+    if (kids.len < 2) {
+        gen_error(g, stmt, "malformed switch statement");
+        return;
+    }
+    c::CXCursor cond = kids.items[kids.len - 2];
+    c::CXCursor body = kids.items[kids.len - 1];
+    LVal v = gen_expr(g, cond);
+    LSwitch *sw = (LSwitch *)arena_alloc(g, sizeof(LSwitch));
+    collect_cases(g, body, sw);
+    int end_block = new_block(g);
+    int default_block = end_block;
+    long long *vals = (long long *)zir_alloc(g->m, (sw->len + 1) * sizeof(long long));
+    int *blocks = (int *)zir_alloc(g->m, (sw->len + 1) * sizeof(int));
+    int n = 0;
+    int bits = g->m->types[v.v.ty].bits;
+    for (size_t i = 0; i < sw->len; i++) {
+        c::CXCursor cs = sw->cases[i].stmt;
+        if (ckind(cs) == c::CXCursor_DefaultStmt) {
+            default_block = sw->cases[i].block;
+            continue;
+        }
+        LCursors parts = expr_children(g, cs);
+        if (children(g, cs).len == 3) gen_error(g, cs, "case ranges are not supported in C header function bodies");
+        long long value = 0;
+        if (parts.len == 0 || !eval_int(parts.items[0], &value)) {
+            gen_error(g, cs, "case value is not a constant");
+            continue;
+        }
+        vals[n] = zir_wrap(value, bits);
+        blocks[n] = sw->cases[i].block;
+        n++;
+    }
+    ZInst *in = emit_inst(g, ZI_SWITCH);
+    in->a = v.v;
+    in->t1 = default_block;
+    in->case_vals = vals;
+    in->case_blocks = blocks;
+    in->ncases = n;
+    sw->outer = g->sw;
+    g->sw = sw;
+    push_loop(g, end_block, g->loop_depth ? g->continue_stack[g->loop_depth - 1] : -1);
+    gen_stmt(g, body);
+    g->loop_depth--;
+    g->sw = sw->outer;
+    start_block(g, end_block);
+}
+
+static unsigned int token_offset(c::CXTranslationUnit tu, c::CXToken tok) {
+    unsigned int offset = 0;
+    c::clang_getFileLocation(c::clang_getTokenLocation(tu, tok), null, null, null, &offset);
+    return offset;
+}
+
+static void gen_for(LGen *g, c::CXCursor stmt) {
+    LCursors kids = children(g, stmt);
+    c::CXToken *tokens = null;
+    unsigned int ntok = 0;
+    c::clang_tokenize(g->tu, c::clang_getCursorExtent(stmt), &tokens, &ntok);
+    unsigned int semi1 = 0, semi2 = 0, close = 0;
+    int depth = 0;
+    int semis = 0;
+    for (unsigned int i = 0; i < ntok; i++) {
+        if (c::clang_getTokenKind(tokens[i]) != c::CXToken_Punctuation) continue;
+        c::CXString sp = c::clang_getTokenSpelling(g->tu, tokens[i]);
+        const char *s = c::clang_getCString(sp);
+        if (c::strcmp(s, "(") == 0) depth++;
+        else if (c::strcmp(s, ")") == 0) {
+            depth--;
+            if (depth == 0) {
+                close = token_offset(g->tu, tokens[i]);
+                c::clang_disposeString(sp);
+                break;
+            }
+        } else if (c::strcmp(s, ";") == 0 && depth == 1) {
+            if (semis == 0) semi1 = token_offset(g->tu, tokens[i]);
+            else semi2 = token_offset(g->tu, tokens[i]);
+            semis++;
+        }
+        c::clang_disposeString(sp);
+    }
+    if (tokens) c::clang_disposeTokens(g->tu, tokens, ntok);
+    if (semis != 2 || kids.len == 0) {
+        gen_error(g, stmt, "cannot analyze for statement");
+        return;
+    }
+    c::CXCursor init = c::clang_getNullCursor();
+    c::CXCursor cond = c::clang_getNullCursor();
+    c::CXCursor inc = c::clang_getNullCursor();
+    c::CXCursor body = kids.items[kids.len - 1];
+    for (size_t i = 0; i + 1 < kids.len; i++) {
+        unsigned int off = cursor_offset(kids.items[i]);
+        if (off < semi1) init = kids.items[i];
+        else if (off < semi2) cond = kids.items[i];
+        else if (off < close) inc = kids.items[i];
+    }
+    if (!c::clang_Cursor_isNull(init)) gen_stmt(g, init);
+    int cond_block = new_block(g);
+    int body_block = new_block(g);
+    int inc_block = new_block(g);
+    int end_block = new_block(g);
+    start_block(g, cond_block);
+    if (!c::clang_Cursor_isNull(cond)) {
+        LVal cv = gen_expr(g, cond);
+        ZV bit = to_i1(g, cv);
+        condbr(g, bit, body_block, end_block);
+    }
+    start_block(g, body_block);
+    push_loop(g, end_block, inc_block);
+    gen_stmt(g, body);
+    g->loop_depth--;
+    start_block(g, inc_block);
+    if (!c::clang_Cursor_isNull(inc)) gen_expr(g, inc);
+    br(g, cond_block);
+    start_block(g, end_block);
+}
+
+static void emit_default_return(LGen *g, int is_main) {
+    c::CXType rt = g->fn_ret;
+    int cat = tcat(rt);
+    if (cat == LCAT_VOID) {
+        emit_inst(g, ZI_RET);
+        return;
+    }
+    if (cat == LCAT_AGG) {
+        ZV tmp = new_alloca(g, rt);
+        emit_memset(g, tmp, tsize(rt), talign(rt));
+        ZInst *in = emit_inst(g, ZI_RETAGG);
+        in->ty = zmem(g, rt);
+        in->a = tmp;
+        return;
+    }
+    ZV zero = zero_value(g, rt);
+    ZInst *in = emit_inst(g, ZI_RET);
+    in->a = zero;
+}
+
+static void gen_return(LGen *g, c::CXCursor stmt) {
+    LCursors kids = expr_children(g, stmt);
+    if (kids.len == 0) {
+        emit_default_return(g, 0);
+        return;
+    }
+    LVal v = gen_expr(g, kids.items[0]);
+    c::CXType rt = g->fn_ret;
+    int cat = tcat(rt);
+    if (cat == LCAT_VOID) {
+        emit_inst(g, ZI_RET);
+        return;
+    }
+    if (cat == LCAT_AGG) {
+        int ty = zmem(g, rt);
+        ZInst *in = emit_inst(g, ZI_RETAGG);
+        in->ty = ty;
+        in->a = v.v;
+        return;
+    }
+    ZV cv = convert(g, v.v, v.t, rt);
+    ZInst *in = emit_inst(g, ZI_RET);
+    in->a = cv;
+}
+
+static void gen_local_decl(LGen *g, c::CXCursor decl) {
+    if (ckind(decl) != c::CXCursor_VarDecl) return;
+    int sc = (int)c::clang_Cursor_getStorageClass(decl);
+    if (sc == c::CX_SC_Extern) return;
+    if (c::clang_Cursor_hasVarDeclGlobalStorage(decl) == 1) {
+        ensure_static_local(g, decl);
+        return;
+    }
+    c::CXType t = ctype(decl);
+    if (tkind(t) == c::CXType_VariableArray) {
+        gen_error(g, decl, "variable length arrays are not supported in C header function bodies");
+        return;
+    }
+    ZV addr = new_alloca(g, t);
+    add_local(g, decl, addr);
+    c::CXCursor init = c::clang_Cursor_getVarDeclInitializer(decl);
+    if (!c::clang_Cursor_isNull(init)) init_local(g, addr, t, init);
+}
+
+static void gen_cond_branch(LGen *g, c::CXCursor cond, int t, int f) {
+    LVal cv = gen_expr(g, cond);
+    ZV bit = to_i1(g, cv);
+    condbr(g, bit, t, f);
+}
+
+static void gen_stmt(LGen *g, c::CXCursor s) {
+    if (g->error) return;
+    g->at = s;
+    int kind = ckind(s);
+    switch (kind) {
+    case c::CXCursor_CompoundStmt: {
+        LCursors kids = children(g, s);
+        for (size_t i = 0; i < kids.len; i++) gen_stmt(g, kids.items[i]);
+        return;
+    }
+    case c::CXCursor_DeclStmt: {
+        LCursors kids = children(g, s);
+        for (size_t i = 0; i < kids.len; i++) gen_local_decl(g, kids.items[i]);
+        return;
+    }
+    case c::CXCursor_NullStmt:
+        return;
+    case c::CXCursor_IfStmt: {
+        LCursors kids = children(g, s);
+        if (kids.len < 2) break;
+        int then_block = new_block(g);
+        int else_block = new_block(g);
+        int end_block = kids.len > 2 ? new_block(g) : else_block;
+        gen_cond_branch(g, kids.items[0], then_block, else_block);
+        start_block(g, then_block);
+        gen_stmt(g, kids.items[1]);
+        if (kids.len > 2) {
+            br(g, end_block);
+            start_block(g, else_block);
+            gen_stmt(g, kids.items[2]);
+        }
+        start_block(g, end_block);
+        return;
+    }
+    case c::CXCursor_WhileStmt: {
+        LCursors kids = children(g, s);
+        if (kids.len < 2) break;
+        int cond_block = new_block(g);
+        int body_block = new_block(g);
+        int end_block = new_block(g);
+        start_block(g, cond_block);
+        gen_cond_branch(g, kids.items[kids.len - 2], body_block, end_block);
+        start_block(g, body_block);
+        push_loop(g, end_block, cond_block);
+        gen_stmt(g, kids.items[kids.len - 1]);
+        g->loop_depth--;
+        br(g, cond_block);
+        start_block(g, end_block);
+        return;
+    }
+    case c::CXCursor_DoStmt: {
+        LCursors kids = children(g, s);
+        if (kids.len < 2) break;
+        int body_block = new_block(g);
+        int cond_block = new_block(g);
+        int end_block = new_block(g);
+        start_block(g, body_block);
+        push_loop(g, end_block, cond_block);
+        gen_stmt(g, kids.items[0]);
+        g->loop_depth--;
+        start_block(g, cond_block);
+        gen_cond_branch(g, kids.items[1], body_block, end_block);
+        start_block(g, end_block);
+        return;
+    }
+    case c::CXCursor_ForStmt:
+        gen_for(g, s);
+        return;
+    case c::CXCursor_SwitchStmt:
+        gen_switch(g, s);
+        return;
+    case c::CXCursor_CaseStmt:
+    case c::CXCursor_DefaultStmt: {
+        int block = case_block(g, s);
+        if (block < 0) {
+            gen_error(g, s, "case label outside of switch");
+            return;
+        }
+        start_block(g, block);
+        LCursors kids = children(g, s);
+        if (kids.len) {
+            c::CXCursor sub = kids.items[kids.len - 1];
+            if (kind == c::CXCursor_DefaultStmt || kids.len > 1) gen_stmt(g, sub);
+        }
+        return;
+    }
+    case c::CXCursor_BreakStmt:
+        if (!g->loop_depth) {
+            gen_error(g, s, "break outside of loop");
+            return;
+        }
+        br(g, g->break_stack[g->loop_depth - 1]);
+        return;
+    case c::CXCursor_ContinueStmt: {
+        int target = g->loop_depth ? g->continue_stack[g->loop_depth - 1] : -1;
+        if (target < 0) {
+            gen_error(g, s, "continue outside of loop");
+            return;
+        }
+        br(g, target);
+        return;
+    }
+    case c::CXCursor_ReturnStmt:
+        gen_return(g, s);
+        return;
+    case c::CXCursor_LabelStmt: {
+        char *name = cx_take(g, c::clang_getCursorSpelling(s));
+        start_block(g, label_block(g, name));
+        LCursors kids = children(g, s);
+        if (kids.len) gen_stmt(g, kids.items[kids.len - 1]);
+        return;
+    }
+    case c::CXCursor_GotoStmt: {
+        LCursors kids = children(g, s);
+        if (kids.len == 0) break;
+        char *name = cx_take(g, c::clang_getCursorSpelling(c::clang_getCursorReferenced(kids.items[0])));
+        br(g, label_block(g, name));
+        return;
+    }
+    case c::CXCursor_GCCAsmStmt:
+    case c::CXCursor_MSAsmStmt:
+        gen_error(g, s, "inline assembly is not supported in C header function bodies");
+        return;
+    case c::CXCursor_IndirectGotoStmt:
+        gen_error(g, s, "computed goto is not supported in C header function bodies");
+        return;
+    }
+    if (c::clang_isExpression(c::clang_getCursorKind(s))) {
+        gen_expr(g, s);
+        return;
+    }
+    if (c::clang_isDeclaration(c::clang_getCursorKind(s))) return;
+    gen_error(g, s, "this C statement is not supported in header function bodies (%s)",
+              cx_take(g, c::clang_getCursorKindSpelling(c::clang_getCursorKind(s))));
+}
+
+// ---- Functions ----
+
+static void gen_function(LGen *g, c::CXCursor decl, int sym) {
+    ZFunc *f = zir_func_new(g->m);
+    g->f = f;
+    g->terminated = 0;
+    g->cur_block = 0;
+    g->nlocals = 0;
+    g->nlabels = 0;
+    g->loop_depth = 0;
+    g->sw = null;
+    g->fn_name = g->m->syms[sym].name;
+    c::CXType fnty = canon(ctype(decl));
+    g->fn_ret = c::clang_getResultType(fnty);
+    int sig = g->m->syms[sym].sig;
+    g->fn_sig = sig;
+    emit_label(g, new_block(g));
+    int nparams = c::clang_Cursor_getNumArguments(decl);
+    if (nparams < 0) nparams = 0;
+    if (nparams != g->m->sigs[sig].nparams) {
+        gen_error(g, decl, "parameter count does not match the function type");
+        return;
+    }
+    for (int i = 0; i < nparams; i++) {
+        c::CXCursor param = c::clang_Cursor_getArgument(decl, (unsigned int)i);
+        c::CXType pt = ctype(param);
+        int ty = g->m->sigs[sig].params[i];
+        if (zt_is_agg(g->m, ty)) {
+            add_local(g, param, vptr(g, ZV_PARAM, i));
+            continue;
+        }
+        ZV slot = new_alloca(g, pt);
+        add_local(g, param, slot);
+        zstore(g, ty, slot, zv_make(ZV_PARAM, ty, i), talign(pt), 0);
+    }
+    LCursors kids = children(g, decl);
+    if (kids.len) gen_stmt(g, kids.items[kids.len - 1]);
+    if (!g->terminated) emit_default_return(g, c::strcmp(g->fn_name, "main") == 0);
+    g->m->syms[sym].fn = f;
+    g->f = null;
+    g->fn_name = null;
+}
+
+static void define_function(LGen *g, c::CXCursor def) {
+    const char *name = decl_symbol(g, def);
+    int sym = lsym(g, name, def, 1);
+    if (g->m->syms[sym].defined) return;
+    int sig = decl_sig(g, def);
+    ZSym *s = &g->m->syms[sym];
+    s->sig = sig;
+    if (c::clang_getCursorLinkage(def) == c::CXLinkage_Internal) s->linkage = ZL_INTERNAL;
+    else if (c::clang_Cursor_isFunctionInlined(def) && !c::clang_Location_isFromMainFile(c::clang_getCursorLocation(def))) {
+        s->linkage = ZL_LINKONCE;
+    }
+    zir_sym_define(g->m, sym);
+    gen_function(g, def, sym);
+}
+
+// ---- Entry point ----
+
+// Clang promotes some warnings to errors by default where GCC only warns. The
+// C backend accepts those, so only keep the ones GCC also rejects.
+static int diag_is_error(c::CXDiagnostic d) {
+    int severity = (int)c::clang_getDiagnosticSeverity(d);
+    if (severity < c::CXDiagnostic_Error) return 0;
+    if (severity == c::CXDiagnostic_Fatal) return 1;
+    c::CXString option = c::clang_getDiagnosticOption(d, null);
+    const char *name = c::clang_getCString(option);
+    int keep = !name || !*name ||
+               c::strcmp(name, "-Wimplicit-function-declaration") == 0 ||
+               c::strcmp(name, "-Wimplicit-int") == 0 ||
+               c::strcmp(name, "-Wint-conversion") == 0 ||
+               c::strcmp(name, "-Wincompatible-pointer-types") == 0 ||
+               c::strcmp(name, "-Wreturn-mismatch") == 0 ||
+               c::strcmp(name, "-Wreturn-type") == 0;
+    c::clang_disposeString(option);
+    return keep;
+}
+
+// Appends "\x1e<lowered C line>\x1e<C column>" so the driver can map the
+// column of the lowered C back onto the original Z line.
+static void push_c_line_context(StrBuf *buf, c::CXTranslationUnit tu, c::CXSourceLocation loc) {
+    c::CXFile file = null;
+    unsigned int line = 0, column = 0, offset = 0;
+    c::clang_getSpellingLocation(loc, &file, &line, &column, &offset);
+    if (!file || !column) return;
+    size_t size = 0;
+    const char *text = c::clang_getFileContents(tu, file, &size);
+    if (!text || offset > size) return;
+    size_t start = offset;
+    while (start > 0 && text[start - 1] != '\n') start--;
+    size_t end = offset;
+    while (end < size && text[end] != '\n' && text[end] != '\r') end++;
+    buf->push_char('\x1e');
+    for (size_t i = start; i < end; i++) buf->push_char(text[i] == '\x1e' ? ' ' : text[i]);
+    buf_fmt(buf, "\x1e%u", (unsigned int)(offset - start + 1));
+}
+
+static char *tu_errors(c::CXTranslationUnit tu) {
+    StrBuf buf; buf.init();
+    unsigned int n = c::clang_getNumDiagnostics(tu);
+    for (unsigned int i = 0; i < n; i++) {
+        c::CXDiagnostic d = c::clang_getDiagnostic(tu, i);
+        if (diag_is_error(d)) {
+            c::CXString file;
+            unsigned int line = 0, column = 0;
+            c::clang_getPresumedLocation(c::clang_getDiagnosticLocation(d), &file, &line, &column);
+            c::CXString msg = c::clang_getDiagnosticSpelling(d);
+            const char *name = c::clang_getCString(file);
+            if (buf.len) buf.push_char('\n');
+            if (name && *name) buf_fmt(&buf, "%s:%u:%u: %s", name, line, column, c::clang_getCString(msg));
+            else buf.push(c::clang_getCString(msg));
+            push_c_line_context(&buf, tu, c::clang_getDiagnosticLocation(d));
+            c::clang_disposeString(msg);
+            c::clang_disposeString(file);
+        }
+        c::clang_disposeDiagnostic(d);
+    }
+    if (!buf.len) {
+        buf.drop();
+        return null;
+    }
+    return buf.take();
+}
+
+// Lowers the bodies of header-defined static/inline functions and static
+// variables that `m` references but does not define. `text` is the same
+// #include header text the typed front end parsed; `args` are its clang
+// flags. Returns 0 and sets *error_out (heap allocated) on failure.
+int zir_add_c_definitions(ZMod *m, const char *text, const char **args, int nargs, char **error_out) {
+    *error_out = null;
+    const char **argv = (const char **)z::malloc(sizeof(char *) * (size_t)(nargs + 6));
+    if (!argv) io_oom();
+    int argc = 0;
+    const char *resource = zc::front::cheader::cheader_resource_dir();
+    if (resource) {
+        argv[argc++] = "-resource-dir";
+        argv[argc++] = resource;
+    }
+    argv[argc++] = "-x";
+    argv[argc++] = "c";
+    for (int i = 0; i < nargs; i++) argv[argc++] = args[i];
+    c::struct_CXUnsavedFile unsaved;
+    unsaved.Filename = "<zc:headers>.c";
+    unsaved.Contents = text;
+    unsaved.Length = (unsigned long)c::strlen(text);
+    void *index = c::clang_createIndex(0, 0);
+    c::CXTranslationUnit tu = null;
+    int status = c::clang_parseTranslationUnit2(index, "<zc:headers>.c", argv, argc, &unsaved, 1, 0, &tu);
+    z::free(argv);
+    if (status != 0 || !tu) {
+        c::clang_disposeIndex(index);
+        StrBuf msg; msg.init();
+        buf_fmt(&msg, "libclang failed to parse the C headers (error %d)", status);
+        *error_out = msg.take();
+        return 0;
+    }
+    char *errors = tu_errors(tu);
+    if (errors) {
+        c::clang_disposeTranslationUnit(tu);
+        c::clang_disposeIndex(index);
+        *error_out = errors;
+        return 0;
+    }
+
+    LGen gen;
+    c::memset(&gen, 0, sizeof(LGen));
+    LGen *g = &gen;
+    g->tu = tu;
+    g->at = c::clang_getTranslationUnitCursor(tu);
+    g->m = m;
+    g->darwin = m->darwin;
+    g->x86 = c::strncmp(m->triple, "x86_64", 6) == 0 || c::strncmp(m->triple, "i386", 4) == 0 ||
+             c::strncmp(m->triple, "i686", 4) == 0;
+    // Internal names from this pass must not collide with the module's own.
+    g->static_count = m->nsyms;
+    g->capdecls = 256;
+    while (g->capdecls <= m->nsyms) g->capdecls *= 2;
+    g->sym_decls = (c::CXCursor *)z::malloc((size_t)g->capdecls * sizeof(c::CXCursor));
+    if (!g->sym_decls) io_oom();
+    for (int i = 0; i < g->capdecls; i++) g->sym_decls[i] = c::clang_getNullCursor();
+
+    // Index the top-level declarations by name, preferring definitions.
+    LCursors top = children(g, g->at);
+    int existing = m->nsyms;
+    for (int i = 0; i < existing; i++) {
+        ZSym *sym = &m->syms[i];
+        if (!sym->referenced || sym->defined) continue;
+        for (size_t k = 0; k < top.len; k++) {
+            c::CXCursor d = top.items[k];
+            int kind = ckind(d);
+            if (kind != c::CXCursor_FunctionDecl && kind != c::CXCursor_VarDecl) continue;
+            if ((kind == c::CXCursor_FunctionDecl) != (sym->is_func != 0)) continue;
+            char *name = cx_take(g, c::clang_getCursorSpelling(d));
+            if (c::strcmp(name, sym->name) != 0) continue;
+            g->sym_decls[i] = d;
+            if (c::clang_isCursorDefinition(d)) break;
+        }
+    }
+
+    // Define what is needed, then whatever those definitions reference.
+    for (int i = 0; i < m->nsyms && !g->error; i++) {
+        ZSym *sym = &m->syms[i];
+        if (!sym->referenced || sym->defined) continue;
+        c::CXCursor decl = g->sym_decls[i];
+        if (c::clang_Cursor_isNull(decl)) continue;
+        c::CXCursor def = c::clang_getCursorDefinition(decl);
+        if (c::clang_Cursor_isNull(def)) {
+            if (!sym->is_func && c::clang_getCursorLinkage(decl) == c::CXLinkage_Internal &&
+                (int)c::clang_Cursor_getStorageClass(decl) != c::CX_SC_Extern) {
+                gen_global_var(g, decl);
+            }
+            continue;
+        }
+        int internal = c::clang_getCursorLinkage(def) == c::CXLinkage_Internal;
+        if (sym->is_func) {
+            if (!internal && !c::clang_Cursor_isFunctionInlined(def)) continue;
+            if (c::strcmp(decl_symbol(g, def), sym->name) == 0) define_function(g, def);
+        } else if (internal) {
+            gen_global_var(g, def);
+        }
+    }
+
+    int ok = 1;
+    if (g->error) {
+        *error_out = g->error;
+        ok = 0;
+    } else {
+        const char *check = c::getenv("ZC_ZIR_VERIFY");
+        char *bad = check && *check ? zir_verify(m) : null;
+        if (bad) {
+            *error_out = bad;
+            ok = 0;
+        }
+    }
+    if (g->sym_decls) z::free(g->sym_decls);
+    if (g->records) z::free(g->records);
+    if (g->locals) z::free(g->locals);
+    if (g->labels) z::free(g->labels);
+    if (g->break_stack) z::free(g->break_stack);
+    if (g->continue_stack) z::free(g->continue_stack);
+    arena_free(g);
+    c::clang_disposeTranslationUnit(tu);
+    c::clang_disposeIndex(index);
+    return ok;
+}
+
+// Compiles lowered C to textual LLVM IR. `args` are extra compiler flags
+// (-I/-D/-U/-std). On failure returns null and sets *error_out to
+

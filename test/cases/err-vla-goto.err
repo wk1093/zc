@@ -1,0 +1,2 @@
+error: this `goto` jumps into the scope of a variable length array
+error: could not compile `t` due to 1 previous error

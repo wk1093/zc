@@ -1,0 +1,2 @@
+error: `_Generic` is not supported; use overloaded functions or generics instead
+ --> ./src/main.z:4:12

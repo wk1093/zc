@@ -1,0 +1,392 @@
+ns zc::dist;
+
+// `zc dist`: a build staged like an install (bin/, lib/z/) plus every
+// non-system shared library it loads, archived as
+// <out>/dist/<output>-<version>-<triple>.tar.gz. C backend builds archive the
+// generated C package instead.
+//
+// Dependencies come from the binaries themselves (ELF DT_NEEDED, PE imports,
+// Mach-O LC_LOAD_DYLIB) and are looked up only in the project's own library
+// directories and rpaths, so a library that is not found there is part of the
+// target system (libc, libm, kernel32, libSystem, ...).
+
+import z;
+import z::io;
+import z::vec;
+import z::fs;
+import z::string;
+import z::process;
+import zc::build as ::;
+import zc::compiler as ::;
+import zc::llvmobj;
+
+using namespace z;
+using namespace zc;
+
+static char *join(const char *dir, const char *name) {
+    char *base = string::concat(dir, "/");
+    char *path = string::concat(base, name);
+    z::free(base);
+    return path;
+}
+
+static const char *base_name(const char *path) {
+    const char *slash = string::rchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+static int ends_with(const char *s, const char *suffix) {
+    size_t n = string::len(s), m = string::len(suffix);
+    return n >= m && string::cmp(s + n - m, suffix) == 0;
+}
+
+// Bounds-checked little/big-endian reads from a loaded file.
+struct Image {
+    const unsigned char *data;
+    size_t size;
+    int big;
+};
+
+static unsigned long read_uint(const Image *im, size_t at, int bytes) {
+    if (at + (size_t)bytes > im->size || at + (size_t)bytes < at) return 0;
+    unsigned long v = 0;
+    for (int i = 0; i < bytes; i++) {
+        unsigned long b = im->data[at + (size_t)(im->big ? i : bytes - 1 - i)];
+        v = (v << 8) | b;
+    }
+    return v;
+}
+
+static char *read_cstr(const Image *im, size_t at) {
+    if (at >= im->size) return null;
+    size_t end = at;
+    while (end < im->size && im->data[end]) end++;
+    if (end == im->size || end == at) return null;
+    return string::ndup((const char *)im->data + at, end - at);
+}
+
+static void elf_needed(const Image *im, vec::Vec<char *> *needed, vec::Vec<char *> *rpaths) {
+    int wide = im->data[4] == 2;
+    Image e = *im;
+    e.big = im->data[5] == 2;
+    size_t shoff = read_uint(&e, wide ? 0x28 : 0x20, wide ? 8 : 4);
+    size_t shentsize = read_uint(&e, wide ? 0x3a : 0x2e, 2);
+    size_t shnum = read_uint(&e, wide ? 0x3c : 0x30, 2);
+    if (!shoff || shentsize < (wide ? 64u : 40u)) return;
+    for (size_t i = 0; i < shnum; i++) {
+        size_t sh = shoff + i * shentsize;
+        if (read_uint(&e, sh + 4, 4) != 6) continue;  // SHT_DYNAMIC
+        size_t off = read_uint(&e, sh + (wide ? 0x18 : 0x10), wide ? 8 : 4);
+        size_t size = read_uint(&e, sh + (wide ? 0x20 : 0x14), wide ? 8 : 4);
+        size_t link = read_uint(&e, sh + (wide ? 0x28 : 0x18), 4);
+        if (link >= shnum) return;
+        size_t strsh = shoff + link * shentsize;
+        size_t stroff = read_uint(&e, strsh + (wide ? 0x18 : 0x10), wide ? 8 : 4);
+        size_t entsize = wide ? 16 : 8;
+        for (size_t at = off; at + entsize <= off + size; at += entsize) {
+            unsigned long tag = read_uint(&e, at, wide ? 8 : 4);
+            unsigned long val = read_uint(&e, at + entsize / 2, wide ? 8 : 4);
+            if (tag == 0) break;
+            if (tag != 1 && tag != 15 && tag != 29) continue;  // DT_NEEDED, DT_RPATH, DT_RUNPATH
+            char *text = read_cstr(&e, stroff + val);
+            if (!text) continue;
+            if (tag == 1) { needed->push(text); continue; }
+            for (char *p = text; *p;) {
+                char *colon = string::chr(p, ':');
+                size_t n = colon ? (size_t)(colon - p) : string::len(p);
+                if (n) rpaths->push(string::ndup(p, n));
+                p = colon ? colon + 1 : p + n;
+            }
+            z::free(text);
+        }
+        return;
+    }
+}
+
+static size_t pe_offset(const Image *im, size_t sections, size_t count, unsigned long rva) {
+    for (size_t i = 0; i < count; i++) {
+        size_t sec = sections + i * 40;
+        unsigned long vsize = read_uint(im, sec + 8, 4);
+        unsigned long vaddr = read_uint(im, sec + 12, 4);
+        unsigned long raw_size = read_uint(im, sec + 16, 4);
+        unsigned long raw = read_uint(im, sec + 20, 4);
+        unsigned long span = vsize > raw_size ? vsize : raw_size;
+        if (rva >= vaddr && rva < vaddr + span) return (size_t)(rva - vaddr + raw);
+    }
+    return 0;
+}
+
+static void pe_needed(const Image *im, vec::Vec<char *> *needed) {
+    size_t pe = read_uint(im, 0x3c, 4);
+    if (read_uint(im, pe, 4) != 0x4550) return;  // "PE\0\0"
+    size_t count = read_uint(im, pe + 6, 2);
+    size_t opt_size = read_uint(im, pe + 20, 2);
+    size_t opt = pe + 24;
+    unsigned long magic = read_uint(im, opt, 2);
+    size_t dir = opt + (magic == 0x20b ? 120 : 104);  // data directory 1: imports
+    if (dir + 8 > opt + opt_size) return;
+    unsigned long rva = read_uint(im, dir, 4);
+    size_t sections = opt + opt_size;
+    size_t at = rva ? pe_offset(im, sections, count, rva) : 0;
+    for (; at; at += 20) {
+        unsigned long name_rva = read_uint(im, at + 12, 4);
+        if (!name_rva) break;
+        char *name = read_cstr(im, pe_offset(im, sections, count, name_rva));
+        if (name) needed->push(name);
+    }
+}
+
+static void macho_needed(const Image *im, vec::Vec<char *> *needed, vec::Vec<char *> *rpaths) {
+    unsigned long magic = read_uint(im, 0, 4);
+    size_t at = magic == 0xfeedfacf ? 32 : 28;
+    size_t ncmds = read_uint(im, 16, 4);
+    for (size_t i = 0; i < ncmds && at + 8 <= im->size; i++) {
+        unsigned long cmd = read_uint(im, at, 4);
+        size_t size = read_uint(im, at + 4, 4);
+        if (size < 8) return;
+        // LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB; LC_RPATH
+        if (cmd == 0xc || cmd == 0x80000018 || cmd == 0x8000001f || cmd == 0x8000001c) {
+            char *text = read_cstr(im, at + read_uint(im, at + 8, 4));
+            if (text) (cmd == 0x8000001c ? rpaths : needed)->push(text);
+        }
+        at += size;
+    }
+}
+
+// The shared libraries `path` loads, as written in the binary; non-binaries
+// have none.
+static void binary_needed(const char *path, vec::Vec<char *> *needed, vec::Vec<char *> *rpaths) {
+    size_t len = 0;
+    result<char *> r = fs::read(path, &len);
+    if (r.error) return;
+    Image im;
+    im.data = (const unsigned char *)r.val;
+    im.size = len;
+    im.big = 0;
+    if (len > 64 && im.data[0] == 0x7f && im.data[1] == 'E' && im.data[2] == 'L' && im.data[3] == 'F') {
+        elf_needed(&im, needed, rpaths);
+    } else if (len > 64 && im.data[0] == 'M' && im.data[1] == 'Z') {
+        pe_needed(&im, needed);
+    } else if (len > 32 && (read_uint(&im, 0, 4) == 0xfeedfacf || read_uint(&im, 0, 4) == 0xfeedface)) {
+        macho_needed(&im, needed, rpaths);
+    }
+    z::free(r.val);
+}
+
+static int list_has(const vec::Vec<char *> *list, const char *s) {
+    for (size_t i = 0; i < list->length; i++) {
+        if (string::cmp(list->data[i], s) == 0) return 1;
+    }
+    return 0;
+}
+
+static void free_list(vec::Vec<char *> *list) {
+    for (size_t i = 0; i < list->length; i++) z::free(list->data[i]);
+    list->free();
+}
+
+static void add_dir(vec::Vec<char *> *dirs, const char *dir) {
+    if (dir && *dir && dir[0] != '$' && dir[0] != '@' && !list_has(dirs, dir)) dirs->push(string::dup(dir));
+}
+
+// MinGW's runtime DLLs (libwinpthread, libgcc_s, libstdc++) are not part of
+// Windows; the cross compiler knows where they are.
+static char *compiler_file(const char *name) {
+    const char *cc = find_compiler();
+    if (!cc || !*cc) return null;
+    process::Command cmd = process::Command::new(cc);
+    char *flag = string::concat("-print-file-name=", name);
+    cmd.arg(flag);
+    z::free(flag);
+    result<process::Output> r = cmd.output();
+    cmd.free();
+    if (r.error) return null;
+    char *path = null;
+    if (r.val.success()) {
+        char *text = string::dup(r.val.out.cstr());
+        size_t n = string::len(text);
+        while (n && (text[n - 1] == '\n' || text[n - 1] == '\r')) text[--n] = 0;
+        if (text[0] == '/' && fs::is_file(text)) path = text;
+        else z::free(text);
+    }
+    r.val.free();
+    return path;
+}
+
+// Where a needed library is, if it is not a system library.
+static char *resolve_needed(const char *name, const vec::Vec<char *> *dirs, int coff) {
+    // Absolute Mach-O install names outside @rpath are system frameworks/libraries.
+    if (name[0] == '/' && (string::ncmp(name, "/usr/lib/", 9) == 0 || string::ncmp(name, "/System/", 8) == 0)) {
+        return null;
+    }
+    const char *file = base_name(name);
+    for (size_t i = 0; i < dirs->length; i++) {
+        char *path = join(dirs->data[i], file);
+        if (fs::is_file(path)) return path;
+        z::free(path);
+    }
+    return coff ? compiler_file(file) : null;
+}
+
+static int copy_tree(const char *from, const char *to) {
+    result<vec::Vec<char *>> names = fs::list(from);
+    if (names.error) return 0;
+    fs::mkdir_all(to);
+    int ok_all = 1;
+    for (size_t i = 0; i < names.val.length && ok_all; i++) {
+        char *src = join(from, names.val.data[i]);
+        char *dst = join(to, names.val.data[i]);
+        if (fs::is_dir(src)) ok_all = copy_tree(src, dst);
+        else ok_all = !fs::copy(src, dst).error;
+        z::free(src);
+        z::free(dst);
+    }
+    fs::free_list(&names.val);
+    return ok_all;
+}
+
+static void remove_if_empty(const char *dir) {
+    result<vec::Vec<char *>> names = fs::list(dir);
+    if (names.error) return;
+    int empty = names.val.length == 0;
+    fs::free_list(&names.val);
+    if (empty) fs::remove(dir);
+}
+
+// Every regular file directly in `dir`.
+static void files_in(const char *dir, vec::Vec<char *> *out) {
+    result<vec::Vec<char *>> names = fs::list(dir);
+    if (names.error) return;
+    for (size_t i = 0; i < names.val.length; i++) {
+        char *path = join(dir, names.val.data[i]);
+        if (fs::is_file(path)) out->push(path);
+        else z::free(path);
+    }
+    fs::free_list(&names.val);
+}
+
+// Copies the non-system shared libraries the staged binaries load (and the
+// ones those load) beside them.
+static int bundle_dependencies(const ProjectConfig *cfg, const char *stage, int coff) {
+    char *bin = join(stage, "bin");
+    char *lib = join(stage, "lib/z");
+    defer z::free(bin);
+    defer z::free(lib);
+    // Windows finds DLLs next to the executable; elsewhere executables have
+    // an $ORIGIN/../lib/z (@loader_path) rpath.
+    const char *dest = coff && string::cmp(cfg->target, "exe") == 0 ? bin : lib;
+
+    vec::Vec<char *> dirs = vec::Vec<char *>::new();
+    add_dir(&dirs, cfg->out_dir);
+    for (size_t i = 0; i < cfg->num_lib_dirs; i++) add_dir(&dirs, cfg->lib_dirs[i]);
+    for (size_t i = 0; i < cfg->num_dylib_dirs; i++) add_dir(&dirs, cfg->dylib_dirs[i]);
+    for (size_t i = 0; i < cfg->num_ldflags + cfg->c_links.length; i++) {
+        const char *flag = i < cfg->num_ldflags ? cfg->ldflags[i] : cfg->c_links.data[i - cfg->num_ldflags];
+        if (string::ncmp(flag, "-L", 2) != 0) continue;
+        char *dir = flag[2] == '/' ? string::dup(flag + 2) : join(cfg->base_dir, flag + 2);
+        add_dir(&dirs, dir);
+        z::free(dir);
+    }
+
+    vec::Vec<char *> work = vec::Vec<char *>::new();
+    files_in(bin, &work);
+    files_in(lib, &work);
+    vec::Vec<char *> seen = vec::Vec<char *>::new();
+    for (size_t i = 0; i < work.length; i++) seen.push(string::dup(base_name(work.data[i])));
+    int ok_all = 1;
+    for (size_t w = 0; w < work.length && ok_all; w++) {
+        vec::Vec<char *> needed = vec::Vec<char *>::new();
+        vec::Vec<char *> rpaths = vec::Vec<char *>::new();
+        binary_needed(work.data[w], &needed, &rpaths);
+        for (size_t i = 0; i < rpaths.length; i++) add_dir(&dirs, rpaths.data[i]);
+        for (size_t i = 0; i < needed.length && ok_all; i++) {
+            const char *file = base_name(needed.data[i]);
+            if (list_has(&seen, file)) continue;
+            seen.push(string::dup(file));
+            char *found = resolve_needed(needed.data[i], &dirs, coff);
+            if (!found) continue;
+            fs::mkdir_all(dest);
+            char *copy = join(dest, file);
+            ok_all = !fs::copy(found, copy).error;
+            if (ok_all) io::printf("  bundle     %s\n", found);
+            else io::eprintf("error: could not copy %s\n", found);
+            z::free(found);
+            work.push(copy);
+        }
+        free_list(&needed);
+        free_list(&rpaths);
+    }
+    free_list(&work);
+    free_list(&seen);
+    free_list(&dirs);
+    return ok_all;
+}
+
+static char *dist_triple(const ProjectConfig *cfg) {
+    if (cfg->triple && *cfg->triple) return string::dup(cfg->triple);
+    // The host as `--target` spells it: x86_64-pc-linux-gnu -> x86_64-linux-gnu
+    char *host = llvmobj::host_triple();
+    const char *dash = string::chr(host, '-');
+    if (dash && (string::ncmp(dash, "-pc-", 4) == 0 || string::ncmp(dash, "-unknown-linux", 14) == 0)) {
+        const char *rest = string::chr(dash + 1, '-');
+        char *arch = string::ndup(host, (size_t)(dash - host));
+        char *name = string::concat(arch, rest);
+        z::free(arch);
+        z::free(host);
+        return name;
+    }
+    return host;
+}
+
+// Stages and archives a built project into `dist_dir`.
+result<char *> dist_project(const ProjectConfig *cfg, const char *dist_dir, const vec::Vec<InstallDoc> *docs) {
+    char *triple = dist_triple(cfg);
+    char name[1024];
+    io::format(name, sizeof(name), "%s-%s-%s", cfg->output, cfg->version ? cfg->version : "0.0.0", triple);
+    z::free(triple);
+    char *stage = join(dist_dir, name);
+    defer z::free(stage);
+    if (fs::exists(stage)) fs::remove_all(stage);
+    fs::mkdir_all(stage);
+
+    if (string::cmp(cfg->backend, "c") == 0) {
+        char *c_dir = join(cfg->out_dir, "c");
+        int copied = copy_tree(c_dir, stage);
+        z::free(c_dir);
+        if (!copied) return err("could not copy the C package");
+    } else {
+        char *lib = join(stage, "lib/z");
+        char *bin = join(stage, "bin");
+        set_install_quiet(1);
+        result<void> ir = install_project(cfg, lib, bin, docs);
+        set_install_quiet(0);
+        char *manifests = join(lib, ".installed");
+        fs::remove_all(manifests);
+        z::free(manifests);
+        int coff = string::find(name, "mingw") || string::find(name, "windows") || string::find(name, "cygwin");
+        int bundled = ir.error ? 0 : bundle_dependencies(cfg, stage, coff);
+        remove_if_empty(lib);
+        char *lib_root = join(stage, "lib");
+        remove_if_empty(lib_root);
+        z::free(lib_root);
+        z::free(lib);
+        z::free(bin);
+        if (ir.error) return err(ir.errmsg);
+        if (!bundled) return err("could not bundle the shared libraries the build needs");
+    }
+
+    char archive[2048];
+    io::format(archive, sizeof(archive), "%s/%s.tar.gz", dist_dir, name);
+    fs::remove(archive);
+    process::Command tar = process::Command::new("tar");
+    tar.args("-czf", archive, "-C", dist_dir, name);
+    result<process::Output> r = tar.output();
+    tar.free();
+    if (r.error) return err("could not run tar");
+    int packed = r.val.success();
+    if (!packed) io::eprintf("%s", r.val.errs.cstr());
+    r.val.free();
+    if (!packed) return err("tar failed");
+    fs::remove_all(stage);
+    return ok(string::dup(archive));
+}

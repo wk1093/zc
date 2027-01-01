@@ -1,0 +1,9 @@
+linux unix
+arch known 1
+windows 0
+cpus 1
+page power of two 1
+pid 1
+hostname 1
+'/' ':' ''
+libm.so

@@ -1,0 +1,1664 @@
+ns zc::front::types;
+
+// Semantic types for the typed front end: target data model, constructors and
+// predicates, C conversions (promotions, usual arithmetic conversions,
+// compatibility), record layout, diagnostics spelling, and the bridges to the
+// other representations of a type:
+//   - mangle::Thing, for symbol names and .sym files (must match the names
+//     other modules and libraries were built with, byte for byte);
+//   - libclang CXType, for declarations that come from C headers.
+
+cdep "stdio.h";
+cdep "stdarg.h";
+cdep "stdlib.h";
+cdep "string.h";
+
+import z;
+import z::string;
+import zc::mangle as ::;
+import zc::front::ast as ::;
+import zc::front::cheader as ::;
+
+using namespace z;
+using namespace zc;
+
+struct TyCtx;
+void ty_spell(Type *t, StrBuf *out);
+int is_implicit_native(const char *name);
+Thing *ty_to_thing_unq(TyCtx *c, Type *t, int member);
+int ty_record_path(TyCtx *c, Type *u, StrBuf *out);
+Type *ty_from_cx(TyCtx *c, c::CXType t);
+Type *ty_from_cx_unq(TyCtx *c, c::CXType t);
+Type *ty_c_named(TyCtx *c, const char *name);
+int ty_is_vm(Type *t);
+
+// ---- String map ----
+
+struct SEntry {
+    char *key;
+    void *val;
+};
+
+struct SMap {
+    FArena *a;
+    SEntry *slots;
+    size_t cap;
+    size_t count;
+};
+
+static unsigned long long sm_hash(const char *s) {
+    unsigned long long h = 1469598103934665603ULL;
+    for (; *s; s++) {
+        h ^= (unsigned char)*s;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+void smap_init(SMap *m, FArena *a) {
+    m->a = a;
+    m->slots = null;
+    m->cap = 0;
+    m->count = 0;
+}
+
+static size_t sm_slot(SMap *m, const char *key) {
+    size_t slot = (size_t)(sm_hash(key) & (m->cap - 1));
+    while (m->slots[slot].key) {
+        if (c::strcmp(m->slots[slot].key, key) == 0) return slot;
+        slot = (slot + 1) & (m->cap - 1);
+    }
+    return slot;
+}
+
+void *smap_get(SMap *m, const char *key) {
+    if (!m->cap || !key) return null;
+    SEntry *e = &m->slots[sm_slot(m, key)];
+    return e->key ? e->val : null;
+}
+
+void smap_put(SMap *m, const char *key, void *val) {
+    if ((m->count + 1) * 2 > m->cap) {
+        SEntry *old = m->slots;
+        size_t oldcap = m->cap;
+        m->cap = m->cap ? m->cap * 2 : 64;
+        m->slots = (SEntry *)fa_alloc(m->a, m->cap * sizeof(SEntry));
+        for (size_t i = 0; i < oldcap; i++) {
+            if (old[i].key) m->slots[sm_slot(m, old[i].key)] = old[i];
+        }
+    }
+    size_t slot = sm_slot(m, key);
+    if (!m->slots[slot].key) {
+        m->slots[slot].key = fa_str(m->a, key);
+        m->count++;
+    }
+    m->slots[slot].val = val;
+}
+
+// ---- Target ----
+
+struct Target {
+    const char *triple;
+    int ptr_size;
+    int long_size;
+    int align64;       // alignment of long long and double (4 on i386 System V)
+    int ldbl_size;
+    int ldbl_align;
+    int ldbl_bits;     // 64 (double), 80 (x87) or 128 (IEEE quad)
+    int char_signed;
+    int wchar_size;
+    int wchar_signed;
+    int win64;
+    int darwin;
+    int x86;
+    int ms_bitfields;
+};
+
+static int has(const char *s, const char *needle) {
+    return s && c::strstr(s, needle) != null;
+}
+
+static int starts(const char *s, const char *prefix) {
+    return s && c::strncmp(s, prefix, c::strlen(prefix)) == 0;
+}
+
+static int triple_i386(const char *triple) {
+    return starts(triple, "i386") || starts(triple, "i486") || starts(triple, "i586") || starts(triple, "i686");
+}
+
+// The 32-bit targets (keep in sync with zir_triple_ptr_size).
+static int triple_ilp32(const char *triple) {
+    return triple_i386(triple) || starts(triple, "arm-") || starts(triple, "armv") || starts(triple, "armel") ||
+           starts(triple, "armhf") || starts(triple, "thumb") || starts(triple, "wasm32") || starts(triple, "riscv32");
+}
+
+void target_from_triple(Target *t, const char *triple) {
+    c::memset(t, 0, sizeof(Target));
+    t->triple = triple;
+    t->ptr_size = 8;
+    t->long_size = 8;
+    t->ldbl_size = 16;
+    t->ldbl_align = 16;
+    t->ldbl_bits = 80;
+    t->char_signed = 1;
+    t->wchar_size = 4;
+    t->wchar_signed = 1;
+    t->darwin = has(triple, "apple") || has(triple, "darwin") || has(triple, "macos") || has(triple, "ios");
+    t->x86 = triple && (c::strncmp(triple, "x86_64", 6) == 0 || c::strncmp(triple, "i386", 4) == 0 ||
+                        c::strncmp(triple, "i686", 4) == 0 || c::strncmp(triple, "amd64", 5) == 0);
+    int windows = has(triple, "windows") || has(triple, "mingw") || has(triple, "win32") || has(triple, "cygwin");
+    int arm64 = triple && (c::strncmp(triple, "aarch64", 7) == 0 || c::strncmp(triple, "arm64", 5) == 0);
+    int riscv = triple && c::strncmp(triple, "riscv64", 7) == 0;
+    t->align64 = 8;
+    if (triple_ilp32(triple)) {
+        // ILP32: i386 System V, 32-bit ARM (AAPCS) and wasm32
+        t->ptr_size = 4;
+        t->long_size = 4;
+        if (triple_i386(triple)) {
+            if (!windows) t->align64 = 4;
+            t->ldbl_size = 12;
+            t->ldbl_align = 4;
+        } else if (c::strncmp(triple, "wasm32", 6) == 0) {
+            t->ldbl_bits = 128;
+        } else {
+            t->ldbl_size = 8;
+            t->ldbl_align = 8;
+            t->ldbl_bits = 64;
+            t->char_signed = 0;
+            t->wchar_signed = 0;
+        }
+        if (windows) {
+            t->wchar_size = 2;
+            t->wchar_signed = 0;
+            t->ms_bitfields = 1;
+        }
+        return;
+    }
+    if (windows) {
+        t->win64 = 1;
+        t->long_size = 4;
+        t->wchar_size = 2;
+        t->wchar_signed = 0;
+        t->ms_bitfields = 1;
+        if (has(triple, "msvc")) {
+            t->ldbl_size = 8;
+            t->ldbl_align = 8;
+            t->ldbl_bits = 64;
+        }
+    } else if (arm64) {
+        if (t->darwin) {
+            t->ldbl_size = 8;
+            t->ldbl_align = 8;
+            t->ldbl_bits = 64;
+        } else {
+            t->char_signed = 0;
+            t->wchar_signed = 0;
+            t->ldbl_bits = 128;
+        }
+    } else if (riscv) {
+        t->char_signed = 0;
+        t->ldbl_bits = 128;
+    }
+}
+
+// ---- Context ----
+
+struct TyCtx {
+    FArena *a;
+    Target tg;
+    Type *builtins[26];
+    SMap zrecords;     // "a::b::Name" -> Record * (Z structs, local and imported)
+    SMap ztypedefs;    // "a::b::Name" -> Type * (TY_TYPEDEF, imported Z typedefs)
+    SMap crecords;     // USR -> Record * (C header records)
+    SMap cenums;       // USR -> EnumT *
+    SMap ctypedefs;    // C typedef name -> Type *
+    SMap sums;         // "R<code>" / "O<code>" -> Record *
+    Namespace *reflect_ns;
+    CHeader *ch;
+    char *error;
+};
+
+TyCtx *tyctx_new(FArena *a, const char *triple) {
+    TyCtx *c = (TyCtx *)fa_alloc(a, sizeof(TyCtx));
+    c->a = a;
+    target_from_triple(&c->tg, triple ? fa_str(a, triple) : null);
+    for (int k = TY_VOID; k <= TY_LDOUBLE; k++) c->builtins[k] = ty_new(a, k);
+    smap_init(&c->zrecords, a);
+    smap_init(&c->ztypedefs, a);
+    smap_init(&c->crecords, a);
+    smap_init(&c->cenums, a);
+    smap_init(&c->ctypedefs, a);
+    smap_init(&c->sums, a);
+    return c;
+}
+
+Type *ty_basic(TyCtx *c, int kind) {
+    return c->builtins[kind];
+}
+
+// ---- Constructors ----
+
+Type *ty_copy(TyCtx *c, Type *t) {
+    Type *out = (Type *)fa_alloc(c->a, sizeof(Type));
+    *out = *t;
+    return out;
+}
+
+Type *ty_qualified(TyCtx *c, Type *t, int quals) {
+    if (!t || t->quals == quals) return t;
+    Type *out = ty_copy(c, t);
+    out->quals = quals;
+    return out;
+}
+
+Type *ty_add_quals(TyCtx *c, Type *t, int quals) {
+    if (!t || (t->quals | quals) == t->quals) return t;
+    return ty_qualified(c, t, t->quals | quals);
+}
+
+Type *ty_ptr(TyCtx *c, Type *base) {
+    Type *t = ty_new(c->a, TY_PTR);
+    t->base = base;
+    return t;
+}
+
+Type *ty_array(TyCtx *c, Type *elem, long long count) {
+    Type *t = ty_new(c->a, TY_ARRAY);
+    t->base = elem;
+    t->count = count;
+    return t;
+}
+
+Type *ty_func(TyCtx *c, Type *ret, Type **params, int n, int variadic) {
+    Type *t = ty_new(c->a, TY_FUNC);
+    t->base = ret;
+    t->params = params;
+    t->nparams = n;
+    t->variadic = variadic;
+    return t;
+}
+
+Type *ty_record(TyCtx *c, Record *r) {
+    Type *t = ty_new(c->a, TY_RECORD);
+    t->rec = r;
+    return t;
+}
+
+Type *ty_enum(TyCtx *c, EnumT *e) {
+    Type *t = ty_new(c->a, TY_ENUM);
+    t->en = e;
+    t->base = e->base;
+    return t;
+}
+
+Type *ty_typedef(TyCtx *c, const char *name, Type *target, int is_c) {
+    Type *t = ty_new(c->a, TY_TYPEDEF);
+    t->name = fa_str(c->a, name);
+    t->base = target;
+    t->c_typedef = is_c;
+    return t;
+}
+
+// ---- Canonical view ----
+
+// The type with typedef sugar removed (qualifiers of the sugar are not
+// included; use ty_quals for those).
+Type *ty_unq(Type *t) {
+    while (t && t->kind == TY_TYPEDEF) t = t->base;
+    return t;
+}
+
+int ty_quals(Type *t) {
+    int q = 0;
+    while (t) {
+        q |= t->quals;
+        if (t->kind != TY_TYPEDEF) break;
+        t = t->base;
+    }
+    return q;
+}
+
+int ty_kind(Type *t) {
+    t = ty_unq(t);
+    return t ? t->kind : 0;
+}
+
+// Canonical type with all qualifiers of the typedef chain applied.
+Type *ty_canon(TyCtx *c, Type *t) {
+    Type *u = ty_unq(t);
+    int q = ty_quals(t);
+    if (!u || u->quals == q) return u;
+    return ty_qualified(c, u, q);
+}
+
+Type *ty_unqualified(TyCtx *c, Type *t) {
+    Type *u = ty_unq(t);
+    return ty_qualified(c, u, 0);
+}
+
+// ---- Predicates ----
+
+int ty_is_void(Type *t) { return ty_kind(t) == TY_VOID; }
+int ty_is_ptr(Type *t) { return ty_kind(t) == TY_PTR; }
+int ty_is_array(Type *t) { return ty_kind(t) == TY_ARRAY; }
+int ty_is_func(Type *t) { return ty_kind(t) == TY_FUNC; }
+int ty_is_record(Type *t) { return ty_kind(t) == TY_RECORD; }
+int ty_is_enum(Type *t) { return ty_kind(t) == TY_ENUM; }
+
+// An `enum class` type: no implicit conversions to or from integers.
+int ty_is_eclass(Type *t) {
+    Type *u = ty_unq(t);
+    return u && u->kind == TY_ENUM && u->en && u->en->is_class;
+}
+int ty_is_bool(Type *t) { return ty_kind(t) == TY_BOOL; }
+
+int ty_is_integer(Type *t) {
+    int k = ty_kind(t);
+    return (k >= TY_BOOL && k <= TY_UINT128) || k == TY_ENUM;
+}
+
+int ty_is_float(Type *t) {
+    int k = ty_kind(t);
+    return k >= TY_FLOAT && k <= TY_LDOUBLE;
+}
+
+int ty_is_arith(Type *t) {
+    return ty_is_integer(t) || ty_is_float(t);
+}
+
+int ty_is_scalar(Type *t) {
+    return ty_is_arith(t) || ty_is_ptr(t);
+}
+
+int ty_is_aggregate(Type *t) {
+    int k = ty_kind(t);
+    return k == TY_RECORD || k == TY_ARRAY;
+}
+
+int ty_is_char_kind(Type *t) {
+    int k = ty_kind(t);
+    return k == TY_CHAR || k == TY_SCHAR || k == TY_UCHAR;
+}
+
+Type *ty_enum_base(TyCtx *c, Type *t) {
+    Type *u = ty_unq(t);
+    if (u && u->kind == TY_ENUM) return u->en && u->en->base ? u->en->base : ty_basic(c, TY_UINT);
+    return u;
+}
+
+int ty_is_signed(TyCtx *c, Type *t) {
+    Type *u = ty_enum_base(c, t);
+    if (!u) return 0;
+    switch (u->kind) {
+    case TY_CHAR: return c->tg.char_signed;
+    case TY_SCHAR: case TY_SHORT: case TY_INT: case TY_LONG: case TY_LLONG: case TY_INT128:
+        return 1;
+    case TY_FLOAT: case TY_DOUBLE: case TY_LDOUBLE:
+        return 1;
+    }
+    return 0;
+}
+
+// Pointee (pointers) or element (arrays).
+Type *ty_elem(Type *t) {
+    Type *u = ty_unq(t);
+    return u ? u->base : null;
+}
+
+Type *ty_func_of(Type *t) {
+    Type *u = ty_unq(t);
+    if (u && u->kind == TY_PTR) u = ty_unq(u->base);
+    return u && u->kind == TY_FUNC ? u : null;
+}
+
+// ---- Size and alignment ----
+
+void record_layout(TyCtx *c, Record *r);
+
+long long ty_size(TyCtx *c, Type *t) {
+    Type *u = ty_unq(t);
+    if (!u) return 0;
+    switch (u->kind) {
+    case TY_VOID: return 1;   // GNU: sizeof(void) == 1
+    case TY_BOOL: case TY_CHAR: case TY_SCHAR: case TY_UCHAR: return 1;
+    case TY_SHORT: case TY_USHORT: return 2;
+    case TY_INT: case TY_UINT: return 4;
+    case TY_LONG: case TY_ULONG: return c->tg.long_size;
+    case TY_LLONG: case TY_ULLONG: return 8;
+    case TY_INT128: case TY_UINT128: return 16;
+    case TY_FLOAT: return 4;
+    case TY_DOUBLE: return 8;
+    case TY_LDOUBLE: return c->tg.ldbl_size;
+    case TY_PTR: return c->tg.ptr_size;
+    case TY_FUNC: return 1;
+    case TY_ENUM: return ty_size(c, ty_enum_base(c, u));
+    case TY_ARRAY: return u->count < 0 ? 0 : u->count * ty_size(c, u->base);
+    case TY_RECORD:
+        if (!u->rec->laid_out) record_layout(c, u->rec);
+        return u->rec->size;
+    }
+    return 0;
+}
+
+long long ty_align(TyCtx *c, Type *t) {
+    Type *u = ty_unq(t);
+    if (!u) return 1;
+    switch (u->kind) {
+    case TY_LDOUBLE: return c->tg.ldbl_align;
+    case TY_INT128: case TY_UINT128: return 16;
+    case TY_LLONG: case TY_ULLONG: case TY_DOUBLE: return c->tg.align64;
+    case TY_ARRAY: return ty_align(c, u->base);
+    case TY_ENUM: return ty_align(c, ty_enum_base(c, u));
+    case TY_RECORD:
+        if (!u->rec->laid_out) record_layout(c, u->rec);
+        return u->rec->align;
+    case TY_VOID: case TY_FUNC: return 1;
+    }
+    long long s = ty_size(c, u);
+    return s < 1 ? 1 : s;
+}
+
+// A variably modified array type: its size is only known at run time.
+int ty_is_vm(Type *t) {
+    Type *u = ty_unq(t);
+    while (u && u->kind == TY_ARRAY) {
+        if (u->vla) return 1;
+        u = ty_unq(u->base);
+    }
+    return 0;
+}
+
+int ty_complete(TyCtx *c, Type *t) {
+    Type *u = ty_unq(t);
+    if (!u) return 0;
+    if (u->kind == TY_VOID || u->kind == TY_FUNC) return 0;
+    if (u->kind == TY_ARRAY) return (u->count >= 0 || u->vla) && ty_complete(c, u->base);
+    if (u->kind == TY_RECORD) return u->rec->complete;
+    return 1;
+}
+
+static long long round_up(long long n, long long a) {
+    if (a <= 1) return n;
+    return (n + a - 1) / a * a;
+}
+
+// C layout of a Z record (GCC/SysV rules; Microsoft bitfield rules on
+// Windows targets). C header records keep the offsets libclang computed.
+void record_layout(TyCtx *c, Record *r) {
+    if (r->laid_out) return;
+    r->laid_out = 1;
+    if (!r->complete) {
+        r->size = 0;
+        r->align = 1;
+        return;
+    }
+    if (r->origin == 2) return;
+    long long align = 1;
+    long long bits = 0;        // next free bit
+    long long size_bits = 0;   // unions: largest member
+    long long ms_unit = 0;     // ms bitfields: current storage unit size in bytes (0 = none)
+    long long ms_unit_start = 0;
+    for (int i = 0; i < r->nfields; i++) {
+        Field *f = &r->fields[i];
+        long long fsize = ty_size(c, f->ty);
+        long long falign = r->packed ? 1 : ty_align(c, f->ty);
+        if (f->bit_width < 0) f->bit_width = 0;
+        int is_bit = f->bit_width > 0 || f->line < 0;   // line < 0 marks a zero-width bitfield
+        if (r->is_union) {
+            f->off = 0;
+            f->bit_off = 0;
+            long long w = is_bit ? (long long)f->bit_width : fsize * 8;
+            if (w > size_bits) size_bits = w;
+            if (!is_bit || f->name) {
+                long long a2 = is_bit && r->packed ? 1 : falign;
+                if (a2 > align) align = a2;
+            }
+            continue;
+        }
+        if (!is_bit) {
+            ms_unit = 0;
+            bits = round_up(bits, falign * 8);
+            f->off = bits / 8;
+            f->bit_off = 0;
+            bits += fsize * 8;
+            if (falign > align) align = falign;
+            continue;
+        }
+        long long unit_bits = fsize * 8;
+        if (c->tg.ms_bitfields) {
+            if (f->bit_width == 0) {
+                ms_unit = 0;
+                continue;
+            }
+            if (ms_unit != fsize || bits + f->bit_width > ms_unit_start + unit_bits) {
+                bits = round_up(bits, falign * 8);
+                ms_unit = fsize;
+                ms_unit_start = bits;
+                if (falign > align) align = falign;
+            }
+            f->off = bits / 8;
+            f->bit_off = (int)(bits % 8);
+            bits += f->bit_width;
+            if (bits < ms_unit_start + unit_bits && i + 1 == r->nfields) bits = ms_unit_start + unit_bits;
+            continue;
+        }
+        if (f->bit_width == 0) {
+            // A zero-width bitfield aligns the next field to its type.
+            bits = round_up(bits, ty_align(c, f->ty) * 8);
+            continue;
+        }
+        if (!r->packed) {
+            long long a8 = falign * 8;
+            if ((bits / a8) != ((bits + f->bit_width - 1) / a8)) bits = round_up(bits, a8);
+        }
+        f->off = bits / 8;
+        f->bit_off = (int)(bits % 8);
+        bits += f->bit_width;
+        if (f->name && falign > align && !r->packed) align = falign;
+    }
+    if (r->req_align > align) align = r->req_align;
+    long long total = r->is_union ? size_bits : bits;
+    r->align = align;
+    r->size = round_up((total + 7) / 8, align);
+}
+
+// ---- Conversions ----
+
+int ty_rank(TyCtx *c, Type *t) {
+    Type *u = ty_enum_base(c, t);
+    switch (u ? u->kind : 0) {
+    case TY_BOOL: return 1;
+    case TY_CHAR: case TY_SCHAR: case TY_UCHAR: return 2;
+    case TY_SHORT: case TY_USHORT: return 3;
+    case TY_INT: case TY_UINT: return 4;
+    case TY_LONG: case TY_ULONG: return 5;
+    case TY_LLONG: case TY_ULLONG: return 6;
+    case TY_INT128: case TY_UINT128: return 7;
+    }
+    return 0;
+}
+
+// Integer promotion (C11 6.3.1.1).
+Type *ty_promote(TyCtx *c, Type *t) {
+    Type *u = ty_unq(t);
+    if (!u) return t;
+    if (u->kind == TY_ENUM) u = ty_enum_base(c, u);
+    if (!ty_is_integer(u)) return ty_unqualified(c, t);
+    if (ty_rank(c, u) < 4) {
+        if (ty_size(c, u) < 4 || ty_is_signed(c, u)) return ty_basic(c, TY_INT);
+        return ty_basic(c, TY_UINT);
+    }
+    return ty_basic(c, u->kind);
+}
+
+static int unsigned_of(int kind) {
+    switch (kind) {
+    case TY_INT: return TY_UINT;
+    case TY_LONG: return TY_ULONG;
+    case TY_LLONG: return TY_ULLONG;
+    case TY_INT128: return TY_UINT128;
+    }
+    return kind;
+}
+
+// Usual arithmetic conversions (C11 6.3.1.8).
+Type *ty_common(TyCtx *c, Type *a, Type *b) {
+    int ka = ty_kind(a);
+    int kb = ty_kind(b);
+    if (ka == TY_LDOUBLE || kb == TY_LDOUBLE) return ty_basic(c, TY_LDOUBLE);
+    if (ka == TY_DOUBLE || kb == TY_DOUBLE) return ty_basic(c, TY_DOUBLE);
+    if (ka == TY_FLOAT || kb == TY_FLOAT) return ty_basic(c, TY_FLOAT);
+    Type *pa = ty_promote(c, a);
+    Type *pb = ty_promote(c, b);
+    if (pa->kind == pb->kind) return pa;
+    int sa = ty_is_signed(c, pa);
+    int sb = ty_is_signed(c, pb);
+    int ra = ty_rank(c, pa);
+    int rb = ty_rank(c, pb);
+    if (sa == sb) return ra >= rb ? pa : pb;
+    Type *us = sa ? pb : pa;
+    Type *sg = sa ? pa : pb;
+    if (ty_rank(c, us) >= ty_rank(c, sg)) return us;
+    if (ty_size(c, sg) > ty_size(c, us)) return sg;
+    return ty_basic(c, unsigned_of(sg->kind));
+}
+
+// ---- Compatibility ----
+
+int ty_same(Type *a, Type *b, int quals);
+
+int record_same(Record *a, Record *b) {
+    if (a == b) return 1;
+    if (!a || !b) return 0;
+    // Sums, tuples and slices are interned per element type, but two element
+    // types can be the same without being one object, so compare them
+    // structurally.
+    if (a->sum || b->sum) return a->sum == b->sum && ty_same(a->sum_val, b->sum_val, 1);
+    if (a->slice || b->slice) return a->slice && b->slice && ty_same(a->sum_val, b->sum_val, 1);
+    if (a->fnval || b->fnval) return a->fnval && b->fnval && ty_same(a->sum_val, b->sum_val, 1);
+    if (a->tuple || b->tuple) {
+        if (!a->tuple || !b->tuple || a->nfields != b->nfields) return 0;
+        for (int i = 0; i < a->nfields; i++) {
+            if (!ty_same(a->fields[i].ty, b->fields[i].ty, 1)) return 0;
+        }
+        return 1;
+    }
+    if (a->origin == 2 && b->origin == 2) return a->ctag && b->ctag && a->is_union == b->is_union &&
+                                                 c::strcmp(a->ctag, b->ctag) == 0;
+    if (a->origin == 2 || b->origin == 2) return 0;
+    if (!a->mname || !b->mname || c::strcmp(a->mname, b->mname) != 0) return 0;
+    return ns_equal(a->ns, b->ns);
+}
+
+// Type identity ignoring typedef sugar; `quals` also compares qualifiers
+// (at every pointer level, as C compatibility requires).
+int ty_same(Type *a, Type *b, int quals) {
+    Type *x = ty_unq(a);
+    Type *y = ty_unq(b);
+    if (x == y) return 1;
+    if (!x || !y) return 0;
+    if (quals && ty_quals(a) != ty_quals(b)) return 0;
+    if (x->kind != y->kind) {
+        return 0;
+    }
+    switch (x->kind) {
+    case TY_PTR: return ty_same(x->base, y->base, 1);
+    case TY_ARRAY:
+        if (x->count >= 0 && y->count >= 0 && x->count != y->count) return 0;
+        return ty_same(x->base, y->base, 1);
+    case TY_RECORD: return record_same(x->rec, y->rec);
+    case TY_ENUM:
+        if (x->en == y->en) return 1;
+        if (x->en && y->en && (x->en->is_class || y->en->is_class)) {
+            if (!x->en->is_class || !y->en->is_class || !x->en->tag || !y->en->tag) return 0;
+            if (c::strcmp(x->en->tag, y->en->tag) != 0) return 0;
+            char *a = x->en->ns ? ns_to_str(x->en->ns) : null;
+            char *b = y->en->ns ? ns_to_str(y->en->ns) : null;
+            int same = c::strcmp(a ? a : "", b ? b : "") == 0;
+            if (a) z::free(a);
+            if (b) z::free(b);
+            return same;
+        }
+        return x->en && y->en && x->en->tag && y->en->tag && c::strcmp(x->en->tag, y->en->tag) == 0;
+    case TY_FUNC:
+        if (!ty_same(x->base, y->base, 1)) return 0;
+        if (x->noproto || y->noproto) return 1;
+        if (x->nparams != y->nparams || x->variadic != y->variadic || x->pack != y->pack) return 0;
+        for (int i = 0; i < x->nparams; i++) {
+            if (!ty_same(x->params[i], y->params[i], 0)) return 0;
+        }
+        return 1;
+    }
+    return 1;
+}
+
+// ---- Spelling (diagnostics) ----
+
+static void spell_record(Record *r, StrBuf *out) {
+    if (r->slice) {
+        Type *el = r->sum_val;
+        if (el && el->kind == TY_CHAR && el->quals == Q_CONST) {
+            out->push("str");
+            return;
+        }
+        ty_spell(r->sum_val, out);
+        out->push("[:]");
+        return;
+    }
+    if (r->fnval) {
+        Type *sig = r->sum_val;
+        out->push("fn<");
+        if (!ty_is_void(sig->base)) ty_spell(sig->base, out);
+        else out->push("void");
+        out->push("(");
+        for (int i = 0; i < sig->nparams; i++) {
+            if (i) out->push(", ");
+            ty_spell(sig->params[i], out);
+        }
+        out->push(")>");
+        return;
+    }
+    if (r->tuple) {
+        out->push("(");
+        for (int i = 0; i < r->nfields; i++) {
+            if (i) out->push(", ");
+            ty_spell(r->fields[i].ty, out);
+        }
+        out->push(")");
+        return;
+    }
+    if (r->sum && r->sum_val) {
+        out->push(r->sum == 1 ? "result<" : "option<");
+        ty_spell(r->sum_val, out);
+        out->push(">");
+        return;
+    }
+    if (r->origin == 2) {
+        out->push(r->is_union ? "union " : "struct ");
+        out->push(r->ctag ? r->ctag : "<anonymous>");
+        return;
+    }
+    if (r->origin == 1 && r->ns && r->ns->num_parts) {
+        for (size_t i = 0; i < r->ns->num_parts; i++) {
+            out->push(r->ns->parts[i]);
+            out->push("::");
+        }
+    }
+    if (r->gname) {
+        out->push(r->gname);
+        out->push("<");
+        for (int i = 0; i < r->ngargs; i++) {
+            if (i) out->push(", ");
+            ty_spell(r->gargs[i], out);
+        }
+        out->push(">");
+        return;
+    }
+    out->push(r->tag ? r->tag : (r->mname ? r->mname : "<anonymous>"));
+}
+
+static void spell_quals(int q, StrBuf *out) {
+    if (q & Q_CONST) out->push("const ");
+    if (q & Q_VOLATILE) out->push("volatile ");
+}
+
+static void spell_base(Type *t, StrBuf *out);
+static void spell_decl(Type *t, StrBuf *inner, StrBuf *out);
+
+void ty_spell(Type *t, StrBuf *out) {
+    StrBuf inner; inner.init();
+    spell_decl(t, &inner, out);
+    inner.drop();
+}
+
+static const char *basic_name(int kind) {
+    switch (kind) {
+    case TY_VOID: return "void";
+    case TY_BOOL: return "bool";
+    case TY_CHAR: return "char";
+    case TY_SCHAR: return "signed char";
+    case TY_UCHAR: return "unsigned char";
+    case TY_SHORT: return "short";
+    case TY_USHORT: return "unsigned short";
+    case TY_INT: return "int";
+    case TY_UINT: return "unsigned int";
+    case TY_LONG: return "long";
+    case TY_ULONG: return "unsigned long";
+    case TY_LLONG: return "long long";
+    case TY_ULLONG: return "unsigned long long";
+    case TY_INT128: return "__int128";
+    case TY_UINT128: return "unsigned __int128";
+    case TY_FLOAT: return "float";
+    case TY_DOUBLE: return "double";
+    case TY_LDOUBLE: return "long double";
+    }
+    return "?";
+}
+
+// Base specifier (no declarator parts).
+static void spell_base(Type *t, StrBuf *out) {
+    if (!t) {
+        out->push("?");
+        return;
+    }
+    spell_quals(t->quals, out);
+    if (t->kind == TY_TYPEDEF) {
+        if (t->c_typedef && c::strcmp(t->name, "bool") != 0 && !is_implicit_native(t->name)) out->push("c::");
+        out->push(t->name);
+        return;
+    }
+    if (t->kind == TY_RECORD) {
+        spell_record(t->rec, out);
+        return;
+    }
+    if (t->kind == TY_ENUM && t->en && t->en->is_class) {
+        out->push(t->en->tag ? t->en->tag : "<anonymous>");
+        return;
+    }
+    if (t->kind == TY_ENUM) {
+        out->push(t->en && t->en->tag ? "enum " : "enum <anonymous>");
+        if (t->en && t->en->tag) out->push(t->en->tag);
+        return;
+    }
+    out->push(basic_name(t->kind));
+}
+
+static void spell_decl(Type *t, StrBuf *inner, StrBuf *out) {
+    if (t && t->kind == TY_PTR) {
+        StrBuf next; next.init();
+        Type *b = t->base;
+        int paren = b && (b->kind == TY_ARRAY || b->kind == TY_FUNC);
+        if (paren) next.push("(");
+        next.push("*");
+        if (t->quals & Q_CONST) next.push(" const");
+        if (t->quals & Q_VOLATILE) next.push(" volatile");
+        if ((t->quals & (Q_CONST | Q_VOLATILE)) && inner->len) next.push(" ");
+        next.push(inner->as_str());
+        if (paren) next.push(")");
+        spell_decl(b, &next, out);
+        next.drop();
+        return;
+    }
+    if (t && t->kind == TY_ARRAY) {
+        StrBuf next; next.init();
+        next.push(inner->as_str());
+        if (t->count >= 0) {
+            char num[32];
+            c::snprintf(num, sizeof(num), "[%lld]", t->count);
+            next.push(num);
+        } else next.push("[]");
+        spell_decl(t->base, &next, out);
+        next.drop();
+        return;
+    }
+    if (t && t->kind == TY_FUNC) {
+        StrBuf next; next.init();
+        next.push(inner->as_str());
+        next.push("(");
+        for (int i = 0; i < t->nparams; i++) {
+            if (i) next.push(", ");
+            ty_spell(t->params[i], &next);
+        }
+        if (t->variadic) next.push(t->nparams ? ", ..." : "...");
+        if (t->pack) next.push(t->nparams ? ", ...args" : "...args");
+        next.push(")");
+        spell_decl(t->base, &next, out);
+        next.drop();
+        return;
+    }
+    spell_base(t, out);
+    if (inner->len) {
+        out->push(" ");
+        out->push(inner->as_str());
+    }
+}
+
+char *ty_str(TyCtx *c, Type *t) {
+    StrBuf b; b.init();
+    ty_spell(t, &b);
+    char *s = fa_str(c->a, b.as_str());
+    b.drop();
+    return s;
+}
+
+// ---- Implicit natives ----
+
+int is_implicit_native(const char *name) {
+    const char *names[] = {
+        "bool", "str", "size_t", "ssize_t", "ptrdiff_t", "wchar_t", "max_align_t", "off_t",
+        "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+        "intptr_t", "uintptr_t", "intmax_t", "uintmax_t",
+        "int_least8_t", "int_least16_t", "int_least32_t", "int_least64_t",
+        "uint_least8_t", "uint_least16_t", "uint_least32_t", "uint_least64_t",
+        "int_fast8_t", "int_fast16_t", "int_fast32_t", "int_fast64_t",
+        "uint_fast8_t", "uint_fast16_t", "uint_fast32_t", "uint_fast64_t"
+    };
+    if (!name) return 0;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (c::strcmp(name, names[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+// ---- result<T> / option<T> ----
+
+static void ty_code(TyCtx *c, Type *t, StrBuf *out);
+
+// result<T> is struct { int error; const char *errmsg; T val; } and
+// option<T> is struct { int has; T val; }. Instances are interned per T.
+Type *ty_sum(TyCtx *c, int which, Type *val) {
+    StrBuf key; key.init();
+    key.push(which == 1 ? "R" : "O");
+    ty_code(c, val, &key);
+    Record *r = (Record *)smap_get(&c->sums, key.as_str());
+    if (!r) {
+        r = (Record *)fa_alloc(c->a, sizeof(Record));
+        r->sum = which;
+        r->sum_val = val;
+        r->complete = 1;
+        r->zid = -1;
+        r->mname = fa_fmt(c->a, "__zc_%s", key.as_str());
+        r->tag = r->mname;
+        if (which == 1) {
+            r->nfields = 3;
+            r->fields = (Field *)fa_alloc(c->a, 3 * sizeof(Field));
+            r->fields[0].name = "error";
+            r->fields[0].ty = ty_basic(c, TY_INT);
+            r->fields[1].name = "errmsg";
+            r->fields[1].ty = ty_ptr(c, ty_qualified(c, ty_basic(c, TY_CHAR), Q_CONST));
+            r->fields[2].name = "val";
+            r->fields[2].ty = val;
+        } else {
+            r->nfields = 2;
+            r->fields = (Field *)fa_alloc(c->a, 2 * sizeof(Field));
+            r->fields[0].name = "has";
+            r->fields[0].ty = ty_basic(c, TY_INT);
+            r->fields[1].name = "val";
+            r->fields[1].ty = val;
+        }
+        // result<void> / option<void> have no value field.
+        if (ty_is_void(val)) r->nfields--;
+        smap_put(&c->sums, key.as_str(), r);
+    }
+    key.drop();
+    return ty_record(c, r);
+}
+
+// A tuple `(T0, T1, ...)` is struct { T0 0; T1 1; ... }, interned per
+// element list. Element qualifiers are dropped.
+Type *ty_tuple(TyCtx *c, Type **elems, int n) {
+    StrBuf key; key.init();
+    key.push("W");
+    for (int i = 0; i < n; i++) ty_code(c, ty_unqualified(c, elems[i]), &key);
+    key.push("E");
+    Record *r = (Record *)smap_get(&c->sums, key.as_str());
+    if (!r) {
+        r = (Record *)fa_alloc(c->a, sizeof(Record));
+        r->tuple = 1;
+        r->complete = 1;
+        r->zid = -1;
+        r->mname = fa_fmt(c->a, "__zc_%s", key.as_str());
+        r->tag = r->mname;
+        r->nfields = n;
+        r->fields = (Field *)fa_alloc(c->a, (size_t)(n ? n : 1) * sizeof(Field));
+        for (int i = 0; i < n; i++) {
+            r->fields[i].name = fa_fmt(c->a, "%d", i);
+            r->fields[i].ty = ty_unqualified(c, elems[i]);
+        }
+        smap_put(&c->sums, key.as_str(), r);
+    }
+    key.drop();
+    return ty_record(c, r);
+}
+
+static void fn_sig_code(TyCtx *c, Type *sig, StrBuf *out) {
+    out->push_char('X');
+    ty_code(c, sig->base, out);
+    out->push_char('P');
+    for (int i = 0; i < sig->nparams; i++) ty_code(c, sig->params[i], out);
+    out->push_char('E');
+}
+
+// A function value `fn<R(A...)>` is struct { R (*code)(void *env, A...);
+// void *env; }, interned per signature. `sig` is the TY_FUNC `R(A...)`.
+// It does not own `env`: a closure must outlive the values made from it.
+Type *ty_fnval(TyCtx *c, Type *sig) {
+    StrBuf key; key.init();
+    fn_sig_code(c, sig, &key);
+    Record *r = (Record *)smap_get(&c->sums, key.as_str());
+    if (!r) {
+        r = (Record *)fa_alloc(c->a, sizeof(Record));
+        r->fnval = 1;
+        r->sum_val = sig;
+        r->complete = 1;
+        r->zid = -1;
+        r->mname = fa_fmt(c->a, "__zc_%s", key.as_str());
+        r->tag = r->mname;
+        Type *vp = ty_ptr(c, ty_basic(c, TY_VOID));
+        Type **ps = (Type **)fa_alloc(c->a, (size_t)(sig->nparams + 1) * sizeof(Type *));
+        ps[0] = vp;
+        for (int i = 0; i < sig->nparams; i++) ps[i + 1] = sig->params[i];
+        r->nfields = 2;
+        r->fields = (Field *)fa_alloc(c->a, 2 * sizeof(Field));
+        r->fields[0].name = "code";
+        r->fields[0].ty = ty_ptr(c, ty_func(c, sig->base, ps, sig->nparams + 1, 0));
+        r->fields[1].name = "env";
+        r->fields[1].ty = vp;
+        smap_put(&c->sums, key.as_str(), r);
+    }
+    key.drop();
+    return ty_record(c, r);
+}
+
+// The signature `R(A...)` of a `fn` type, or null.
+Type *ty_fnval_sig(Type *t) {
+    Type *u = ty_unq(t);
+    return u && u->kind == TY_RECORD && u->rec && u->rec->fnval ? u->rec->sum_val : null;
+}
+
+int ty_is_tuple(Type *t) {
+    Type *u = ty_unq(t);
+    return u && u->kind == TY_RECORD && u->rec && u->rec->tuple;
+}
+
+// A slice `T[:]` is struct { T *ptr; size_t len; }, interned per T (with its
+// qualifiers: `const char[:]` and `char[:]` differ).
+Type *ty_slice(TyCtx *c, Type *elem) {
+    StrBuf key; key.init();
+    key.push("L");
+    ty_code(c, elem, &key);
+    Record *r = (Record *)smap_get(&c->sums, key.as_str());
+    if (!r) {
+        r = (Record *)fa_alloc(c->a, sizeof(Record));
+        r->slice = 1;
+        r->sum_val = elem;
+        r->complete = 1;
+        r->zid = -1;
+        r->mname = fa_fmt(c->a, "__zc_%s", key.as_str());
+        r->tag = r->mname;
+        r->nfields = 2;
+        r->fields = (Field *)fa_alloc(c->a, 2 * sizeof(Field));
+        r->fields[0].name = "ptr";
+        r->fields[0].ty = ty_ptr(c, elem);
+        r->fields[1].name = "len";
+        Type *sz = ty_c_named(c, "size_t");
+        r->fields[1].ty = sz ? sz : ty_basic(c, TY_ULONG);
+        smap_put(&c->sums, key.as_str(), r);
+    }
+    key.drop();
+    return ty_record(c, r);
+}
+
+// The element type of a slice type, or null.
+Type *ty_slice_elem(Type *t) {
+    Type *u = ty_unq(t);
+    return u && u->kind == TY_RECORD && u->rec && u->rec->slice ? u->rec->sum_val : null;
+}
+
+// ---- Thing bridge (mangling) ----
+
+static Thing *th_type(const char *s, Thing *inner) {
+    Thing *t = thing_new(THING_TYPE, s, null);
+    t->thing = inner;
+    return t;
+}
+
+static Thing *th_c(const char *name) {
+    StrBuf b; b.init();
+    b.push("c::");
+    b.push(name);
+    Thing *t = thing_new(THING_TYPE, b.as_str(), null);
+    b.drop();
+    return t;
+}
+
+// Mangling view of a type, as recorded in .sym files: Z typedefs resolve
+// to their targets, C typedefs and implicit natives stay named (`Y` codes),
+// enums are `int`, functions decay to `void *`. `member` selects struct
+// member context, where arrays keep their bounds.
+Thing *ty_to_thing(TyCtx *c, Type *t, int member) {
+    if (!t) return th_type("void", null);
+    Thing *out = ty_to_thing_unq(c, t, member);
+    if (t->kind != TY_TYPEDEF || t->c_typedef) {
+        if (t->quals & Q_VOLATILE) out = th_type("volatile", out);
+        if (t->quals & Q_CONST) out = th_type("const", out);
+    } else {
+        // Qualifiers written on a Z typedef use (`const Count`) apply on top.
+        if (t->quals & Q_VOLATILE) out = th_type("volatile", out);
+        if (t->quals & Q_CONST) out = th_type("const", out);
+    }
+    return out;
+}
+
+Thing *ty_to_thing_unq(TyCtx *c, Type *t, int member) {
+    switch (t->kind) {
+    case TY_TYPEDEF:
+        if (t->c_typedef) return th_c(t->name);
+        return ty_to_thing(c, t->base, member);
+    case TY_VOID: return th_type("void", null);
+    case TY_BOOL: return th_type("_Bool", null);
+    case TY_CHAR: case TY_SCHAR: return th_type("char", null);
+    case TY_UCHAR: return th_type("unsigned", th_type("char", null));
+    case TY_SHORT: return th_type("short", null);
+    case TY_USHORT: return th_type("unsigned", th_type("short", null));
+    case TY_INT: return th_type("int", null);
+    case TY_UINT: return th_type("unsigned", th_type("int", null));
+    case TY_LONG: return th_type("long", null);
+    case TY_ULONG: return th_type("unsigned", th_type("long", null));
+    case TY_LLONG: return th_type("long long", null);
+    case TY_ULLONG: return th_type("unsigned", th_type("long long", null));
+    case TY_INT128: return th_type("__int128", null);
+    case TY_UINT128: return th_type("unsigned", th_type("__int128", null));
+    case TY_FLOAT: return th_type("float", null);
+    case TY_DOUBLE: return th_type("double", null);
+    case TY_LDOUBLE: return th_type("long double", null);
+    case TY_ENUM:
+        if (t->en && t->en->is_c && t->en->tag) return th_c(fa_fmt(c->a, "enum_%s", t->en->tag));
+        if (t->en && t->en->is_class && t->en->tag) return thing_new(THING_TYPE, t->en->tag, ns_clone(t->en->ns));
+        return th_type("int", null);
+    case TY_PTR: return th_type("*", ty_to_thing(c, t->base, 0));
+    case TY_FUNC: return th_type("*", th_type("void", null));
+    case TY_ARRAY: {
+        if (!member) return th_type("*", ty_to_thing(c, t->base, 0));
+        char dims[40];
+        if (t->count >= 0) c::snprintf(dims, sizeof(dims), "[%lld]", t->count);
+        else c::snprintf(dims, sizeof(dims), "[]");
+        return th_type(dims, ty_to_thing(c, t->base, member));
+    }
+    case TY_RECORD: {
+        Record *r = t->rec;
+        if (r->sum) return th_type(r->sum == 1 ? "result" : "option", ty_to_thing(c, r->sum_val, 0));
+        if (r->slice) return th_type("slice", ty_to_thing(c, r->sum_val, 0));
+        if (r->fnval) {
+            Type *sig = r->sum_val;
+            Thing *ft = th_type("fn", ty_to_thing(c, sig->base, 0));
+            for (int i = 0; i < sig->nparams; i++) thing_add_child(ft, ty_to_thing(c, sig->params[i], 0));
+            return ft;
+        }
+        if (r->tuple) {
+            Thing *tt = th_type("tuple", null);
+            for (int i = 0; i < r->nfields; i++) thing_add_child(tt, ty_to_thing(c, r->fields[i].ty, 0));
+            return tt;
+        }
+        if (r->origin == 2) {
+            return th_c(fa_fmt(c->a, "%s_%s", r->is_union ? "union" : "struct", r->ctag ? r->ctag : "anon"));
+        }
+        if (r->is_union && !r->ns) return th_type(r->mname, null);
+        Thing *ref = thing_new(THING_TYPE, r->mname, ns_clone(r->ns));
+        return ref;
+    }
+    }
+    return th_type("void", null);
+}
+
+// Thing for a record's .sym STRUCT entry (members with types). A union
+// starts with the marker member `@union` (of type void).
+Thing *record_to_thing(TyCtx *c, Record *r) {
+    Thing *t = thing_new(THING_STRUCT, r->mname, ns_clone(r->ns));
+    if (r->is_union) {
+        Thing *mk = thing_new(THING_VAR, "@union", null);
+        mk->thing = th_type("void", null);
+        thing_add_child(t, mk);
+    }
+    for (int i = 0; i < r->nfields; i++) {
+        Field *f = &r->fields[i];
+        if (!f->name) continue;
+        Thing *m = thing_new(THING_VAR, f->name, null);
+        m->thing = ty_to_thing(c, f->ty, 1);
+        thing_add_child(t, m);
+    }
+    return t;
+}
+
+// ---- TypeInfo type codes (reflection) ----
+
+// Code of the canonical type as used by TypeInfo.name: typedefs resolve to
+// their canonical type, Z records are `T<path>`, C records `YN<len>struct_tag`.
+static void ty_code(TyCtx *c, Type *t, StrBuf *out) {
+    int q = ty_quals(t);
+    Type *u = ty_unq(t);
+    if (q & Q_CONST) out->push_char('K');
+    if (q & Q_VOLATILE) out->push_char('V');
+    if (!u) {
+        out->push_char('v');
+        return;
+    }
+    switch (u->kind) {
+    case TY_VOID: out->push_char('v'); return;
+    case TY_BOOL: out->push_char('b'); return;
+    case TY_CHAR: out->push_char('c'); return;
+    case TY_SCHAR: out->push_char('a'); return;
+    case TY_UCHAR: out->push("Uc"); return;
+    case TY_SHORT: out->push_char('s'); return;
+    case TY_USHORT: out->push("Us"); return;
+    case TY_INT: out->push_char('i'); return;
+    case TY_UINT: out->push("Ui"); return;
+    case TY_LONG: out->push_char('l'); return;
+    case TY_ULONG: out->push("Ul"); return;
+    case TY_LLONG: out->push_char('x'); return;
+    case TY_ULLONG: out->push("Ux"); return;
+    case TY_INT128: out->push_char('n'); return;
+    case TY_UINT128: out->push("Un"); return;
+    case TY_FLOAT: out->push_char('f'); return;
+    case TY_DOUBLE: out->push_char('d'); return;
+    case TY_LDOUBLE: out->push_char('g'); return;
+    case TY_PTR:
+        out->push_char('Q');
+        ty_code(c, u->base, out);
+        return;
+    case TY_ARRAY: {
+        char num[32];
+        if (u->count >= 0) {
+            c::snprintf(num, sizeof(num), "B%lld", u->count);
+            out->push(num);
+        } else out->push_char('A');
+        ty_code(c, u->base, out);
+        return;
+    }
+    case TY_FUNC:
+        out->push_char('F');
+        ty_code(c, u->base, out);
+        out->push_char('P');
+        for (int i = 0; i < u->nparams; i++) ty_code(c, u->params[i], out);
+        if (u->variadic || u->noproto) out->push_char('z');
+        out->push_char('E');
+        return;
+    case TY_ENUM:
+    case TY_RECORD: {
+        if (u->kind == TY_RECORD && u->rec->slice) {
+            out->push_char('L');
+            ty_code(c, u->rec->sum_val, out);
+            return;
+        }
+        if (u->kind == TY_RECORD && u->rec->fnval) {
+            fn_sig_code(c, u->rec->sum_val, out);
+            return;
+        }
+        if (u->kind == TY_RECORD && u->rec->tuple) {
+            out->push_char('W');
+            for (int i = 0; i < u->rec->nfields; i++) ty_code(c, u->rec->fields[i].ty, out);
+            out->push_char('E');
+            return;
+        }
+        StrBuf path; path.init();
+        int z_type = ty_record_path(c, u, &path);
+        if (z_type) {
+            out->push_char('T');
+            out->push(path.as_str());
+        } else {
+            char num[32];
+            c::snprintf(num, sizeof(num), "YN%zu", (size_t)path.len);
+            out->push(num);
+            out->push(path.as_str());
+        }
+        path.drop();
+        return;
+    }
+    }
+    out->push_char('v');
+}
+
+char *ty_type_code(TyCtx *c, Type *t) {
+    StrBuf b; b.init();
+    ty_code(c, t, &b);
+    char *s = fa_str(c->a, b.as_str());
+    b.drop();
+    return s;
+}
+
+// The C tag spelling of a record or enum. Z records spell their mangled
+// path (`N1z4main_S5Point`, returns 1); C ones `struct_tag` (returns 0).
+int ty_record_path(TyCtx *c, Type *u, StrBuf *out) {
+    if (u->kind == TY_ENUM && u->en && u->en->is_class) {
+        // `enum class` types are named like records: `N1z4main_S5Color`.
+        Mangler *m = mangler_new();
+        char *s = m.basic_mangle(u->en->tag ? u->en->tag : "anon", "S", u->en->ns);
+        out->push(s);
+        z::free(s);
+        mangler_free(m);
+        return 1;
+    }
+    if (u->kind == TY_ENUM) {
+        // Z enums are plain C enums (`enum Color`), wherever they are declared.
+        EnumT *e = u->en;
+        out->push("enum_");
+        out->push(e && e->tag ? e->tag : "anon");
+        return 0;
+    }
+    Record *r = u->rec;
+    if (r->sum || r->tuple || r->slice || r->fnval) {
+        out->push(r->mname);
+        return 0;
+    }
+    if (r->origin == 2) {
+        out->push(r->is_union ? "union_" : "struct_");
+        out->push(r->ctag ? r->ctag : "anon");
+        return 0;
+    }
+    Mangler *m = mangler_new();
+    char *s = m.basic_mangle(r->mname ? r->mname : "anon", "S", r->ns);
+    out->push(s);
+    z::free(s);
+    mangler_free(m);
+    return 1;
+}
+
+// The C-level tag of a Z record: `_Z<path>E`, the name ZIR records (and the
+// C backend's structs) use.
+char *record_link_tag(TyCtx *c, Record *r) {
+    StrBuf b; b.init();
+    Type t;
+    c::memset(&t, 0, sizeof(Type));
+    t.kind = TY_RECORD;
+    t.rec = r;
+    int z = r->origin != 2 && !r->sum && !r->tuple && !r->slice && !r->fnval;
+    if (z) b.push("_Z");
+    ty_record_path(c, &t, &b);
+    if (z) b.push_char('E');
+    char *s = fa_str(c->a, b.as_str());
+    b.drop();
+    return s;
+}
+
+// ---- Thing -> Type (imported .sym entries) ----
+
+// Resolves a .sym type Thing. `c::` names are looked up in the header
+// context; unknown names give null.
+Type *ty_from_thing(TyCtx *c, Thing *t) {
+    if (!t) return ty_basic(c, TY_VOID);
+    const char *s = t->strg ? t->strg : "";
+    if (t->type == THING_VAR) return ty_from_thing(c, t->thing);
+    if (c::strncmp(s, "c::", 3) == 0) return ty_c_named(c, s + 3);
+    if (c::strcmp(s, "*") == 0) {
+        Type *b = ty_from_thing(c, t->thing);
+        return b ? ty_ptr(c, b) : null;
+    }
+    if (c::strcmp(s, "const") == 0 || c::strcmp(s, "volatile") == 0) {
+        Type *b = ty_from_thing(c, t->thing);
+        if (!b) return null;
+        return ty_add_quals(c, b, s[0] == 'c' ? Q_CONST : Q_VOLATILE);
+    }
+    if (c::strcmp(s, "restrict") == 0) return ty_from_thing(c, t->thing);
+    if (c::strcmp(s, "unsigned") == 0) {
+        Type *b = ty_from_thing(c, t->thing);
+        if (!b) return null;
+        switch (b->kind) {
+        case TY_CHAR: case TY_SCHAR: return ty_basic(c, TY_UCHAR);
+        case TY_SHORT: return ty_basic(c, TY_USHORT);
+        case TY_INT: return ty_basic(c, TY_UINT);
+        case TY_LONG: return ty_basic(c, TY_ULONG);
+        case TY_LLONG: return ty_basic(c, TY_ULLONG);
+        case TY_INT128: return ty_basic(c, TY_UINT128);
+        }
+        return b;
+    }
+    if (c::strcmp(s, "result") == 0 || c::strcmp(s, "option") == 0) {
+        Type *b = ty_from_thing(c, t->thing);
+        if (!b) return null;
+        return ty_sum(c, s[0] == 'r' ? 1 : 2, b);
+    }
+    if (c::strcmp(s, "slice") == 0) {
+        Type *b = ty_from_thing(c, t->thing);
+        if (!b) return null;
+        return ty_slice(c, b);
+    }
+    if (c::strcmp(s, "fn") == 0) {
+        Type *ret = ty_from_thing(c, t->thing);
+        if (!ret) return null;
+        int k = (int)t->num_things;
+        Type **ps = (Type **)fa_alloc(c->a, (size_t)(k ? k : 1) * sizeof(Type *));
+        for (int i = 0; i < k; i++) {
+            ps[i] = ty_from_thing(c, t->things[i]);
+            if (!ps[i]) return null;
+        }
+        return ty_fnval(c, ty_func(c, ret, ps, k, 0));
+    }
+    if (c::strcmp(s, "tuple") == 0) {
+        int k = (int)t->num_things;
+        Type **elems = (Type **)fa_alloc(c->a, (size_t)(k ? k : 1) * sizeof(Type *));
+        for (int i = 0; i < k; i++) {
+            elems[i] = ty_from_thing(c, t->things[i]);
+            if (!elems[i]) return null;
+        }
+        return ty_tuple(c, elems, k);
+    }
+    size_t n = c::strlen(s);
+    if (n >= 2 && s[0] == '[' && s[n - 1] == ']') {
+        Type *b = ty_from_thing(c, t->thing);
+        if (!b) return null;
+        return ty_array(c, b, n > 2 ? c::atoll(s + 1) : -1);
+    }
+    if (c::strcmp(s, "int") == 0) return ty_basic(c, TY_INT);
+    if (c::strcmp(s, "char") == 0) return ty_basic(c, TY_CHAR);
+    if (c::strcmp(s, "void") == 0) return ty_basic(c, TY_VOID);
+    if (c::strcmp(s, "float") == 0) return ty_basic(c, TY_FLOAT);
+    if (c::strcmp(s, "double") == 0) return ty_basic(c, TY_DOUBLE);
+    if (c::strcmp(s, "long") == 0) return ty_basic(c, TY_LONG);
+    if (c::strcmp(s, "long long") == 0) return ty_basic(c, TY_LLONG);
+    if (c::strcmp(s, "long double") == 0) return ty_basic(c, TY_LDOUBLE);
+    if (c::strcmp(s, "short") == 0) return ty_basic(c, TY_SHORT);
+    if (c::strcmp(s, "__int128") == 0) return ty_basic(c, TY_INT128);
+    if (c::strcmp(s, "bool") == 0 || c::strcmp(s, "_Bool") == 0) return ty_basic(c, TY_BOOL);
+    if (c::strcmp(s, "...") == 0) return null;
+    if (t->ns) {
+        char *nss = ns_to_str(t->ns);
+        char *key = fa_fmt(c->a, "%s::%s", nss, s);
+        z::free(nss);
+        Record *r = (Record *)smap_get(&c->zrecords, key);
+        if (r) return ty_record(c, r);
+        Type *td = (Type *)smap_get(&c->ztypedefs, key);
+        if (td) return td;
+        // An unknown record: keep it opaque but nameable.
+        r = (Record *)fa_alloc(c->a, sizeof(Record));
+        r->mname = fa_str(c->a, s);
+        r->tag = r->mname;
+        r->ns = ns_clone(t->ns);
+        r->origin = 1;
+        r->zid = -1;
+        smap_put(&c->zrecords, key, r);
+        return ty_record(c, r);
+    }
+    // Unqualified user type (legacy spelling of Z unions).
+    Record *r = (Record *)smap_get(&c->zrecords, s);
+    if (r) return ty_record(c, r);
+    return null;
+}
+
+// ---- CXType -> Type (C headers) ----
+
+static char *cx_str(TyCtx *c, c::CXString s) {
+    const char *text = c::clang_getCString(s);
+    char *out = fa_str(c->a, text ? text : "");
+    c::clang_disposeString(s);
+    return out;
+}
+
+struct CxFieldList {
+    FArena *a;
+    c::CXCursor *items;
+    int n;
+    int cap;
+};
+
+static c::enum_CXVisitorResult c::zc_ty_fields(c::CXCursor cursor, void *data) {
+    CxFieldList *l = (CxFieldList *)data;
+    if (l->n == l->cap) {
+        int cap = l->cap ? l->cap * 2 : 8;
+        c::CXCursor *items = (c::CXCursor *)fa_alloc(l->a, (size_t)cap * sizeof(c::CXCursor));
+        if (l->n) c::memcpy(items, l->items, (size_t)l->n * sizeof(c::CXCursor));
+        l->items = items;
+        l->cap = cap;
+    }
+    l->items[l->n++] = cursor;
+    return c::CXVisit_Continue;
+}
+
+static c::enum_CXChildVisitResult c::zc_ty_enum_items(c::CXCursor cursor, c::CXCursor parent, void *data) {
+    CxFieldList *l = (CxFieldList *)data;
+    if (c::clang_getCursorKind(cursor) != c::CXCursor_EnumConstantDecl) return c::CXChildVisit_Continue;
+    c::zc_ty_fields(cursor, data);
+    return c::CXChildVisit_Continue;
+}
+
+static Record *cx_record(TyCtx *c, c::CXType ct) {
+    c::CXCursor decl = c::clang_getTypeDeclaration(ct);
+    char *usr = cx_str(c, c::clang_getCursorUSR(decl));
+    if (!*usr) usr = fa_fmt(c->a, "@anon%u", c::clang_hashCursor(decl));
+    Record *r = (Record *)smap_get(&c->crecords, usr);
+    if (r) return r;
+    r = (Record *)fa_alloc(c->a, sizeof(Record));
+    smap_put(&c->crecords, usr, r);
+    r->origin = 2;
+    r->zid = -1;
+    r->cdecl = decl;
+    r->is_union = c::clang_getCursorKind(decl) == c::CXCursor_UnionDecl;
+    if (!c::clang_Cursor_isAnonymous(decl)) {
+        r->ctag = cx_str(c, c::clang_getCursorSpelling(decl));
+        if (!*r->ctag || c::strstr(r->ctag, "(unnamed") || c::strstr(r->ctag, "(anonymous")) r->ctag = null;
+    }
+    r->tag = r->ctag;
+    r->mname = r->ctag;
+    long long size = c::clang_Type_getSizeOf(ct);
+    if (size < 0) {
+        r->complete = 0;
+        return r;
+    }
+    r->complete = 1;
+    r->laid_out = 1;
+    r->size = size;
+    r->align = c::clang_Type_getAlignOf(ct);
+    CxFieldList list;
+    c::memset(&list, 0, sizeof(CxFieldList));
+    list.a = c->a;
+    c::clang_Type_visitFields(ct, &c::zc_ty_fields, &list);
+    r->fields = (Field *)fa_alloc(c->a, (size_t)(list.n + 1) * sizeof(Field));
+    for (int i = 0; i < list.n; i++) {
+        c::CXCursor f = list.items[i];
+        Field *out = &r->fields[r->nfields++];
+        char *name = cx_str(c, c::clang_getCursorSpelling(f));
+        out->name = *name ? name : null;
+        out->ty = ty_from_cx(c, c::clang_getCursorType(f));
+        long long bit = c::clang_Cursor_getOffsetOfField(f);
+        if (bit < 0) bit = 0;
+        out->off = bit / 8;
+        if (c::clang_Cursor_isBitField(f)) {
+            out->bit_off = (int)(bit % 8);
+            out->bit_width = c::clang_getFieldDeclBitWidth(f);
+            if (out->bit_width == 0) out->line = -1;
+        }
+    }
+    return r;
+}
+
+static EnumT *cx_enum(TyCtx *c, c::CXType ct) {
+    c::CXCursor decl = c::clang_getTypeDeclaration(ct);
+    char *usr = cx_str(c, c::clang_getCursorUSR(decl));
+    if (!*usr) usr = fa_fmt(c->a, "@anon%u", c::clang_hashCursor(decl));
+    EnumT *e = (EnumT *)smap_get(&c->cenums, usr);
+    if (e) return e;
+    e = (EnumT *)fa_alloc(c->a, sizeof(EnumT));
+    smap_put(&c->cenums, usr, e);
+    e->is_c = 1;
+    e->complete = 1;
+    if (!c::clang_Cursor_isAnonymous(decl)) {
+        e->tag = cx_str(c, c::clang_getCursorSpelling(decl));
+        if (!*e->tag || c::strstr(e->tag, "(unnamed") || c::strstr(e->tag, "(anonymous")) e->tag = null;
+    }
+    e->base = ty_from_cx(c, c::clang_getEnumDeclIntegerType(decl));
+    CxFieldList list;
+    c::memset(&list, 0, sizeof(CxFieldList));
+    list.a = c->a;
+    c::clang_visitChildren(decl, &c::zc_ty_enum_items, &list);
+    e->items = (EnumConst *)fa_alloc(c->a, (size_t)(list.n + 1) * sizeof(EnumConst));
+    for (int i = 0; i < list.n; i++) {
+        e->items[i].name = cx_str(c, c::clang_getCursorSpelling(list.items[i]));
+        e->items[i].value = c::clang_getEnumConstantDeclValue(list.items[i]);
+    }
+    e->nitems = list.n;
+    return e;
+}
+
+static int cx_quals(c::CXType t) {
+    int q = 0;
+    if (c::clang_isConstQualifiedType(t)) q |= Q_CONST;
+    if (c::clang_isVolatileQualifiedType(t)) q |= Q_VOLATILE;
+    return q;
+}
+
+Type *ty_from_cx(TyCtx *c, c::CXType t) {
+    int q = cx_quals(t);
+    Type *out = ty_from_cx_unq(c, t);
+    if (!out) return null;
+    return q ? ty_add_quals(c, out, q) : out;
+}
+
+Type *ty_from_cx_unq(TyCtx *c, c::CXType t) {
+    int k = (int)t.kind;
+    switch (k) {
+    case c::CXType_Elaborated:
+        return ty_from_cx(c, c::clang_Type_getNamedType(t));
+    case c::CXType_Typedef: {
+        char *name = cx_str(c, c::clang_getTypedefName(t));
+        Type *found = (Type *)smap_get(&c->ctypedefs, name);
+        if (found) return found;
+        c::CXCursor decl = c::clang_getTypeDeclaration(t);
+        Type *target = ty_from_cx(c, c::clang_getTypedefDeclUnderlyingType(decl));
+        if (!target) return null;
+        Type *td = ty_typedef(c, name, target, 1);
+        smap_put(&c->ctypedefs, name, td);
+        return td;
+    }
+    case c::CXType_Void: return ty_basic(c, TY_VOID);
+    case c::CXType_Bool: return ty_basic(c, TY_BOOL);
+    case c::CXType_Char_S: case c::CXType_Char_U: return ty_basic(c, TY_CHAR);
+    case c::CXType_SChar: return ty_basic(c, TY_SCHAR);
+    case c::CXType_UChar: return ty_basic(c, TY_UCHAR);
+    case c::CXType_Short: return ty_basic(c, TY_SHORT);
+    case c::CXType_UShort: return ty_basic(c, TY_USHORT);
+    case c::CXType_Int: return ty_basic(c, TY_INT);
+    case c::CXType_UInt: return ty_basic(c, TY_UINT);
+    case c::CXType_Long: return ty_basic(c, TY_LONG);
+    case c::CXType_ULong: return ty_basic(c, TY_ULONG);
+    case c::CXType_LongLong: return ty_basic(c, TY_LLONG);
+    case c::CXType_ULongLong: return ty_basic(c, TY_ULLONG);
+    case c::CXType_Int128: return ty_basic(c, TY_INT128);
+    case c::CXType_UInt128: return ty_basic(c, TY_UINT128);
+    case c::CXType_Float: return ty_basic(c, TY_FLOAT);
+    case c::CXType_Double: return ty_basic(c, TY_DOUBLE);
+    case c::CXType_LongDouble: return ty_basic(c, TY_LDOUBLE);
+    case c::CXType_WChar:
+        return ty_basic(c, c->tg.wchar_size == 2 ? TY_USHORT : (c->tg.wchar_signed ? TY_INT : TY_UINT));
+    case c::CXType_Char16: return ty_basic(c, TY_USHORT);
+    case c::CXType_Char32: return ty_basic(c, TY_UINT);
+    case c::CXType_Pointer: {
+        Type *b = ty_from_cx(c, c::clang_getPointeeType(t));
+        return b ? ty_ptr(c, b) : null;
+    }
+    case c::CXType_ConstantArray: {
+        Type *b = ty_from_cx(c, c::clang_getArrayElementType(t));
+        return b ? ty_array(c, b, c::clang_getArraySize(t)) : null;
+    }
+    case c::CXType_IncompleteArray: {
+        Type *b = ty_from_cx(c, c::clang_getArrayElementType(t));
+        return b ? ty_array(c, b, -1) : null;
+    }
+    case c::CXType_FunctionProto: case c::CXType_FunctionNoProto: {
+        Type *ret = ty_from_cx(c, c::clang_getResultType(t));
+        if (!ret) return null;
+        int n = k == c::CXType_FunctionProto ? c::clang_getNumArgTypes(t) : 0;
+        if (n < 0) n = 0;
+        Type **params = (Type **)fa_alloc(c->a, (size_t)(n + 1) * sizeof(Type *));
+        for (int i = 0; i < n; i++) {
+            params[i] = ty_from_cx(c, c::clang_getArgType(t, (unsigned int)i));
+            if (!params[i]) return null;
+            Type *pu = ty_unq(params[i]);
+            if (pu->kind == TY_ARRAY) params[i] = ty_ptr(c, pu->base);
+            else if (pu->kind == TY_FUNC) params[i] = ty_ptr(c, params[i]);
+        }
+        Type *f = ty_func(c, ret, params, n, k == c::CXType_FunctionProto && c::clang_isFunctionTypeVariadic(t) != 0);
+        f->noproto = k == c::CXType_FunctionNoProto;
+        return f;
+    }
+    case c::CXType_Record: return ty_record(c, cx_record(c, t));
+    case c::CXType_Enum: return ty_enum(c, cx_enum(c, t));
+    case c::CXType_Attributed: return ty_from_cx(c, c::clang_Type_getModifiedType(t));
+    }
+    // Atomic, vector, complex and other types are not supported.
+    Type *canon = null;
+    c::CXType ct = c::clang_getCanonicalType(t);
+    if (ct.kind != t.kind) canon = ty_from_cx(c, ct);
+    return canon;
+}
+
+// A C type spelled `c::name` (or an implicit native such as `size_t`):
+// typedefs, and tags as `struct_tag`, `union_tag`, `enum_tag`.
+Type *ty_c_named(TyCtx *c, const char *name) {
+    Type *found = (Type *)smap_get(&c->ctypedefs, name);
+    if (found) return found;
+    if (c::strcmp(name, "bool") == 0) {
+        Type *td = ty_typedef(c, "bool", ty_basic(c, TY_BOOL), 1);
+        smap_put(&c->ctypedefs, "bool", td);
+        return td;
+    }
+    if (c::strcmp(name, "str") == 0) {
+        // the built-in string slice: `const char[:]`, mangled as that slice
+        Type *cc = ty_add_quals(c, ty_basic(c, TY_CHAR), Q_CONST);
+        Type *td = ty_typedef(c, "str", ty_slice(c, cc), 0);
+        smap_put(&c->ctypedefs, "str", td);
+        return td;
+    }
+    c::CXCursor decl;
+    if (cheader_lookup(c->ch, name, &decl) && c::clang_getCursorKind(decl) == c::CXCursor_TypedefDecl) {
+        return ty_from_cx(c, c::clang_getCursorType(decl));
+    }
+    const char *tag = null;
+    if (c::strncmp(name, "struct_", 7) == 0) tag = name + 7;
+    else if (c::strncmp(name, "union_", 6) == 0) tag = name + 6;
+    else if (c::strncmp(name, "enum_", 5) == 0) tag = name + 5;
+    if (tag && cheader_lookup_tag(c->ch, tag, &decl)) {
+        int k = (int)c::clang_getCursorKind(decl);
+        int want = name[0] == 's' ? c::CXCursor_StructDecl : name[0] == 'u' ? c::CXCursor_UnionDecl : c::CXCursor_EnumDecl;
+        if (k == want) return ty_from_cx(c, c::clang_getCursorType(decl));
+    }
+    return null;
+}

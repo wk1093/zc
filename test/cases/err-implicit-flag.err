@@ -1,0 +1,3 @@
+error: defining implicit conversions is not enabled for this project
+  = help: add `implicit_casts = true` to the `[build]` section of project.zproj
+  = note: code in any project can use the implicit conversions a library defines

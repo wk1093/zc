@@ -1,0 +1,100 @@
+// @lp64
+// @cflags: -O2
+import z::io;
+cdep "stdlib.h";
+
+// Loops the native optimizer vectorizes at -O2: every result must match
+// the scalar semantics, including remainders, overlap fallbacks and
+// wrapping integer arithmetic.
+
+static void add_i32(int *c, int *a, int *b, int n) { for (int i = 0; i < n; i++) c[i] = a[i] + b[i]; }
+static void saxpy(float *y, float *x, float k, int n) { for (int i = 0; i < n; i++) y[i] = y[i] + k * x[i]; }
+static void scale_f64(double *y, double *x, double k, int n) { for (int i = 0; i < n; i++) y[i] = x[i] * k - 1.5; }
+static void mix_u8(unsigned char *d, unsigned char *s, int n) { for (int i = 0; i < n; i++) d[i] = (unsigned char)((s[i] ^ 0x5A) + d[i]); }
+static void mul_i16(short *d, short *a, short *b, int n) { for (int i = 0; i < n; i++) d[i] = (short)(a[i] * b[i] - 3); }
+static void mul_i32(int *d, int *a, int *b, int n) { for (int i = 0; i < n; i++) d[i] = a[i] * b[i]; }
+static void fill(long *d, long v, unsigned int n) { for (unsigned int i = 0; i < n; i++) d[i] = v; }
+static void shift(int *a, int n) { for (int i = 0; i < n; i++) a[i + 1] = a[i] + 1; }
+static long sum_i32(int *a, int n) { long s = 0; for (int i = 0; i < n; i++) s += a[i]; return s; }
+static int sum_wrap(int *a, int n) { int s = 7; for (int i = 0; i < n; i++) s += a[i]; return s; }
+static long sum_u8(unsigned char *a, long from, long n) { long s = 0; for (long i = from; i < n; i++) s += a[i]; return s; }
+static long sum_i16(short *a, int n) { long s = 0; for (int i = 0; i < n; i++) s += a[i]; return s; }
+
+int c::main() {
+    int n = 103;
+    int *a = (int *)c::malloc(128 * sizeof(int));
+    int *b = (int *)c::malloc(128 * sizeof(int));
+    int *cc = (int *)c::malloc(128 * sizeof(int));
+    for (int i = 0; i < 128; i++) { a[i] = i * 37 - 1000; b[i] = 2147483000 + i * 11; cc[i] = 0; }
+    add_i32(cc, a, b, n);
+    long chk = 0;
+    for (int i = 0; i < 128; i++) chk = chk * 31 + cc[i];
+    io::printf("add_i32 %ld\n", chk);
+
+    float *x = (float *)c::malloc(64 * sizeof(float));
+    float *y = (float *)c::malloc(64 * sizeof(float));
+    for (int i = 0; i < 64; i++) { x[i] = (float)(i % 7) * 0.25f; y[i] = (float)i; }
+    saxpy(y, x, 3.0f, 61);
+    double fs = 0;
+    for (int i = 0; i < 64; i++) fs += (double)y[i] * (i + 1);
+    io::printf("saxpy %.3f\n", fs);
+
+    double *dx = (double *)c::malloc(32 * sizeof(double));
+    double *dy = (double *)c::malloc(32 * sizeof(double));
+    for (int i = 0; i < 32; i++) { dx[i] = i * 0.5; dy[i] = 0; }
+    scale_f64(dy, dx, 4.0, 31);
+    double ds = 0;
+    for (int i = 0; i < 32; i++) ds += dy[i] * (i + 1);
+    io::printf("scale_f64 %.3f\n", ds);
+
+    unsigned char *s8 = (unsigned char *)c::malloc(80);
+    unsigned char *d8 = (unsigned char *)c::malloc(80);
+    for (int i = 0; i < 80; i++) { s8[i] = (unsigned char)(i * 13); d8[i] = (unsigned char)(200 + i); }
+    mix_u8(d8, s8, 77);
+    long u8s = 0;
+    for (int i = 0; i < 80; i++) u8s = u8s * 7 + d8[i];
+    io::printf("mix_u8 %ld\n", u8s);
+
+    short *ha = (short *)c::malloc(40 * sizeof(short));
+    short *hb = (short *)c::malloc(40 * sizeof(short));
+    short *hd = (short *)c::malloc(40 * sizeof(short));
+    for (int i = 0; i < 40; i++) { ha[i] = (short)(i * 1000 - 9000); hb[i] = (short)(i - 20); hd[i] = 0; }
+    mul_i16(hd, ha, hb, 37);
+    long hs = 0;
+    for (int i = 0; i < 40; i++) hs = hs * 3 + hd[i];
+    io::printf("mul_i16 %ld\n", hs);
+
+    for (int i = 0; i < 128; i++) { a[i] = i * 70001 - 4000000; b[i] = i * 977 + 123457; }
+    mul_i32(cc, a, b, 101);
+    long ms = 0;
+    for (int i = 0; i < 128; i++) ms = ms * 3 + cc[i];
+    io::printf("mul_i32 %ld\n", ms);
+
+    long *ld = (long *)c::malloc(16 * sizeof(long));
+    for (int i = 0; i < 16; i++) ld[i] = -1;
+    fill(ld, 1234567890123, 13);
+    fill(ld, 5, 0);
+    long ls = 0;
+    for (int i = 0; i < 16; i++) ls += ld[i] * (i + 1);
+    io::printf("fill %ld\n", ls);
+
+    // overlapping store: must keep the loop-carried dependence
+    int *sh = (int *)c::malloc(40 * sizeof(int));
+    for (int i = 0; i < 40; i++) sh[i] = 0;
+    shift(sh, 30);
+    io::printf("shift %d %d %d\n", sh[1], sh[30], sh[31]);
+    // overlapping arrays passed to a vectorized loop
+    for (int i = 0; i < 128; i++) a[i] = i;
+    add_i32(a + 1, a, a, 100);
+    io::printf("alias %d %d %d\n", a[1], a[5], a[100]);
+
+    for (int i = 0; i < 128; i++) b[i] = i * 3 - 50;
+    io::printf("sum_i32 %ld %ld %ld %ld\n", sum_i32(b, 0), sum_i32(b, 1), sum_i32(b, 5), sum_i32(b, 127));
+    for (int i = 0; i < 128; i++) b[i] = 2000000000 - i;
+    io::printf("sum_wrap %d %d\n", sum_wrap(b, 3), sum_wrap(b, 128));
+    for (int i = 0; i < 80; i++) s8[i] = (unsigned char)(250 - i);
+    io::printf("sum_u8 %ld %ld %ld\n", sum_u8(s8, 0, 80), sum_u8(s8, 3, 70), sum_u8(s8, 50, 10));
+    for (int i = 0; i < 40; i++) ha[i] = (short)(i * 997 - 20000);
+    io::printf("sum_i16 %ld\n", sum_i16(ha, 39));
+    return 0;
+}

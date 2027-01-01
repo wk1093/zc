@@ -1,0 +1,298 @@
+ns zc::native::ipa;
+
+// Interprocedural facts for the -O3 internal calling conventions of the
+// native backends. Everything here reads ZIR only.
+//
+//   * address_taken: functions referenced other than as the callee of a
+//     direct call with their own signature need their C entry;
+//   * param_readonly: by-value aggregate parameters that the function only
+//     reads (its fast entry may receive a pointer to the caller's object
+//     instead of a copy);
+//   * no_writes: functions that store to no memory but their own allocas;
+//   * ptr_private: allocas and parameters whose address never escapes, so
+//     no callee can write them behind the caller's back.
+
+cdep "stdlib.h";
+cdep "string.h";
+cdep "stdio.h";
+
+import z;
+import zc::zir as ::;
+
+using namespace z;
+using namespace zc;
+
+// The symbol of a direct call to a defined internal function with the
+// call's signature (its fast entry can be used), else -1.
+int ipa_local_callee(ZMod *m, ZInst *x) {
+    if (x->op != ZI_CALL || x->a.k != ZV_GLOBAL) return -1;
+    ZSym *s = &m->syms[x->a.n];
+    if (!s->is_func || !s->defined || !s->fn || s->sig != x->sig ||
+        (s->linkage != ZL_INTERNAL && s->linkage != ZL_PRIVATE)) return -1;
+    return (int)x->a.n;
+}
+
+static void mark_taken(ZMod *m, unsigned char *taken, ZV v) {
+    if (v.k == ZV_GLOBAL && v.n >= 0 && v.n < m->nsyms) taken[v.n] = 1;
+}
+
+// Per symbol: whether something other than a direct local call refers to it.
+unsigned char *ipa_address_taken(ZMod *m) {
+    unsigned char *taken = (unsigned char *)c::calloc((size_t)m->nsyms + 1, 1);
+    for (int i = 0; i < m->nsyms; i++) {
+        ZSym *s = &m->syms[i];
+        for (int r = 0; r < s->nrel; r++) {
+            if (s->relocs[r].sym >= 0 && s->relocs[r].sym < m->nsyms) taken[s->relocs[r].sym] = 1;
+        }
+        if (!s->fn) continue;
+        ZFunc *f = s->fn;
+        for (size_t k = 0; k < f->n; k++) {
+            ZInst *x = &f->insts[k];
+            if (x->op < 0) continue;
+            if (ipa_local_callee(m, x) < 0) mark_taken(m, taken, x->a);
+            mark_taken(m, taken, x->b);
+            mark_taken(m, taken, x->c);
+            for (int j = 0; j < x->nargs; j++) mark_taken(m, taken, x->args[j]);
+        }
+    }
+    return taken;
+}
+
+// Whether argument `i` of call `x` is passed by value (the callee gets a copy).
+static int byval_arg(ZMod *m, ZInst *x, int i) {
+    ZSig *s = &m->sigs[x->sig];
+    int ty = i < s->nparams ? s->params[i] : (x->argty ? x->argty[i] : -1);
+    return ty >= 0 && zt_is_agg(m, ty);
+}
+
+static int is_root(ZV v, int kind, int n, unsigned char *mark) {
+    return (v.k == kind && v.n == n) || (v.k == ZV_TMP && mark[v.n]);
+}
+
+// Whether every use of the pointer (`kind` ZV_ALLOCA or ZV_PARAM, index `n`)
+// and of addresses derived from it is a load, a by-value argument, an
+// aggregate return or, with `writes`, a store/copy/fill of the memory.
+static int ptr_contained(ZMod *m, ZFunc *f, int kind, int n, int writes) {
+    unsigned char *mark = (unsigned char *)c::calloc((size_t)f->ntemps + 1, 1);
+    int ok = 1;
+    for (size_t k = 0; k < f->n && ok; k++) {
+        ZInst *x = &f->insts[k];
+        if (x->op < 0) continue;
+        int ra = is_root(x->a, kind, n, mark);
+        int rb = is_root(x->b, kind, n, mark);
+        int rc = is_root(x->c, kind, n, mark);
+        int rargs = 0;
+        for (int j = 0; j < x->nargs; j++) {
+            if (is_root(x->args[j], kind, n, mark)) rargs = 1;
+        }
+        if (!ra && !rb && !rc && !rargs) continue;
+        switch (x->op) {
+        case ZI_LOAD:
+            break;
+        case ZI_STORE:
+            ok = !rb && writes;
+            break;
+        case ZI_MEMCPY:
+            ok = !ra || writes;
+            break;
+        case ZI_MEMSET:
+            ok = !rb && writes;
+            break;
+        case ZI_PTRADD:
+            ok = !rb;
+            if (ok && x->dst >= 0) mark[x->dst] = 1;
+            break;
+        case ZI_RETAGG:
+            break;
+        case ZI_CALL:
+            ok = !ra && !rc;
+            for (int j = 0; j < x->nargs && ok; j++) {
+                if (is_root(x->args[j], kind, n, mark) && !byval_arg(m, x, j)) ok = 0;
+            }
+            break;
+        default:
+            ok = 0;
+        }
+    }
+    c::free(mark);
+    return ok;
+}
+
+// Bit i: parameter i is a by-value aggregate the function never writes and
+// whose address never escapes.
+unsigned int ipa_param_readonly(ZMod *m, int symi) {
+    ZSym *s = &m->syms[symi];
+    ZSig *sig = &m->sigs[s->sig];
+    unsigned int mask = 0;
+    if (!s->fn) return 0;
+    for (int i = 0; i < sig->nparams && i < 32; i++) {
+        if (!zt_is_agg(m, sig->params[i])) continue;
+        if (ptr_contained(m, s->fn, ZV_PARAM, i, 0)) mask |= 1u << i;
+    }
+    return mask;
+}
+
+// Whether no callee can reach the alloca/parameter's memory.
+int ipa_ptr_private(ZMod *m, ZFunc *f, int kind, int n) {
+    return ptr_contained(m, f, kind, n, 1);
+}
+
+// Per symbol: the function (and everything it calls) writes no memory other
+// than its own allocas. Recursion is allowed (greatest fixpoint).
+unsigned char *ipa_no_writes(ZMod *m) {
+    unsigned char *nw = (unsigned char *)c::calloc((size_t)m->nsyms + 1, 1);
+    for (int i = 0; i < m->nsyms; i++) {
+        ZFunc *f = m->syms[i].fn;
+        if (!f || !m->syms[i].defined) continue;
+        int ok = 1;
+        for (size_t k = 0; k < f->n && ok; k++) {
+            ZInst *x = &f->insts[k];
+            switch (x->op) {
+            case ZI_STORE:
+            case ZI_MEMCPY:
+            case ZI_MEMSET:
+                ok = x->a.k == ZV_ALLOCA;
+                break;
+            case ZI_CALL:
+                ok = ipa_local_callee(m, x) >= 0 && (x->c.k == ZV_NONE || x->c.k == ZV_ALLOCA);
+                break;
+            case ZI_ATOMIC:
+            case ZI_VASTART:
+            case ZI_VAEND:
+            case ZI_VACOPY:
+            case ZI_VAARG:
+                ok = 0;
+                break;
+            default:
+                break;
+            }
+        }
+        nw[i] = (unsigned char)ok;
+    }
+    for (int changed = 1; changed;) {
+        changed = 0;
+        for (int i = 0; i < m->nsyms; i++) {
+            if (!nw[i]) continue;
+            ZFunc *f = m->syms[i].fn;
+            for (size_t k = 0; k < f->n; k++) {
+                ZInst *x = &f->insts[k];
+                if (x->op != ZI_CALL) continue;
+                int j = ipa_local_callee(m, x);
+                if (j < 0 || !nw[j]) {
+                    nw[i] = 0;
+                    changed = 1;
+                    break;
+                }
+            }
+        }
+    }
+    return nw;
+}
+
+// ---- Cross-module facts (-O3 native builds) ----
+// A module's exported functions with a fast entry `<name>.fast` are listed in
+// <obj>.ipra, one per line: "<name> <clobber mask> <read-only params> <no writes>"
+// (hexadecimal, hexadecimal, 0/1). Modules importing it load those files
+// before their own code generation and call the fast entries directly.
+
+struct IpaExt {
+    char *name;
+    unsigned long long mask;
+    unsigned int ro;
+    int no_writes;
+};
+
+static IpaExt *ext_tab = null;
+static int ext_cap = 0;
+static int ext_count = 0;
+
+static unsigned long long ext_hash(const char *s) {
+    unsigned long long h = 1469598103934665603ULL;
+    for (; *s; s++) h = (h ^ (unsigned char)*s) * 1099511628211ULL;
+    return h;
+}
+
+void ipa_ext_clear() {
+    for (int i = 0; i < ext_cap; i++) c::free(ext_tab[i].name);
+    c::free(ext_tab);
+    ext_tab = null;
+    ext_cap = 0;
+    ext_count = 0;
+}
+
+static void ext_put(const char *name, unsigned long long mask, unsigned int ro, int no_writes) {
+    if (2 * (ext_count + 1) > ext_cap) {
+        IpaExt *old = ext_tab;
+        int old_cap = ext_cap;
+        ext_cap = ext_cap ? 2 * ext_cap : 256;
+        ext_tab = (IpaExt *)c::calloc((size_t)ext_cap, sizeof(IpaExt));
+        ext_count = 0;
+        for (int i = 0; i < old_cap; i++) {
+            if (!old[i].name) continue;
+            ext_put(old[i].name, old[i].mask, old[i].ro, old[i].no_writes);
+            c::free(old[i].name);
+        }
+        c::free(old);
+    }
+    int at = (int)(ext_hash(name) & (unsigned long long)(ext_cap - 1));
+    while (ext_tab[at].name && c::strcmp(ext_tab[at].name, name) != 0) at = (at + 1) & (ext_cap - 1);
+    if (!ext_tab[at].name) {
+        ext_tab[at].name = c::strdup(name);
+        ext_count++;
+    }
+    ext_tab[at].mask = mask;
+    ext_tab[at].ro = ro;
+    ext_tab[at].no_writes = no_writes;
+}
+
+// Adds the functions listed in an .ipra file; a missing file adds nothing.
+void ipa_ext_load(const char *path) {
+    c::FILE *f = c::fopen(path, "r");
+    if (!f) return;
+    char line[4096];
+    while (c::fgets(line, (int)sizeof(line), f)) {
+        char *sp = c::strchr(line, ' ');
+        if (!sp) continue;
+        *sp = 0;
+        char *end = null;
+        unsigned long long mask = c::strtoull(sp + 1, &end, 16);
+        unsigned int ro = (unsigned int)c::strtoul(end, &end, 16);
+        int no_writes = (int)c::strtol(end, &end, 10);
+        ext_put(line, mask, ro, no_writes);
+    }
+    c::fclose(f);
+}
+
+// The imported facts for a function, or null.
+IpaExt *ipa_ext_find(const char *name) {
+    if (!ext_cap) return null;
+    int at = (int)(ext_hash(name) & (unsigned long long)(ext_cap - 1));
+    while (ext_tab[at].name) {
+        if (c::strcmp(ext_tab[at].name, name) == 0) return &ext_tab[at];
+        at = (at + 1) & (ext_cap - 1);
+    }
+    return null;
+}
+
+static char *exp_text = null;
+static size_t exp_len = 0;
+static size_t exp_cap = 0;
+
+// Starts the .ipra text of the module about to be compiled.
+void ipa_export_reset() {
+    exp_len = 0;
+    if (exp_text) exp_text[0] = 0;
+}
+
+void ipa_export_add(const char *name, unsigned long long mask, unsigned int ro, int no_writes) {
+    size_t need = exp_len + c::strlen(name) + 64;
+    if (need > exp_cap) {
+        exp_cap = need * 2;
+        exp_text = (char *)c::realloc(exp_text, exp_cap);
+    }
+    exp_len += (size_t)c::snprintf(exp_text + exp_len, exp_cap - exp_len, "%s %llx %x %d\n", name, mask, ro,
+                                   no_writes ? 1 : 0);
+}
+
+// The .ipra text of the last module compiled at -O3 ("" when it exports none).
+const char *ipa_export_text() { return exp_text ? exp_text : ""; }

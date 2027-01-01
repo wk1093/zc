@@ -1,0 +1,1564 @@
+ns zc::definition;
+
+// Go-to-definition for the language server. Works on source text with the
+// syntax lexer: locals are found by scanning the enclosing function, top-level
+// names in the document and in imported modules, and `alias::name` paths by
+// mapping the import alias to the module's source files.
+
+import z;
+import z::string;
+import z::vec;
+import zc::syntax as ::;
+import zc::build as ::;
+cdep "stdio.h";
+
+// A located declaration: absolute path plus a 1-based line and byte column.
+struct DefLocation {
+    char *path;
+    size_t line;
+    size_t column;
+    size_t length;
+};
+
+// A source file of a module, with its text and namespace.
+struct DefFile {
+    char *path;
+    char *ns;
+    char *text;
+};
+
+struct DefImport {
+    char *alias;
+    char *ns;
+};
+
+struct DefWorkspace {
+    vec::Vec<DefFile> files;
+    const char **open_paths;
+    const char **open_texts;
+    size_t num_open;
+    const char *project_ns;
+};
+
+// Whether file namespace `file_ns` is module `ns`, which may be written
+// relative to the project namespace (`import helper;`).
+static int def_ns_matches(const DefWorkspace *ws, const char *file_ns, const char *ns, int nested) {
+    for (int pass = 0; pass < 2; pass++) {
+        const char *rest = file_ns;
+        if (pass == 1) {
+            if (!ws->project_ns) break;
+            size_t plen = string::len(ws->project_ns);
+            if (string::ncmp(file_ns, ws->project_ns, plen) != 0 || file_ns[plen] != ':') break;
+            rest = file_ns + plen + 2;
+        }
+        size_t length = string::len(ns);
+        if (string::cmp(rest, ns) == 0) return 1;
+        if (nested && string::ncmp(rest, ns, length) == 0 && rest[length] == ':') return 1;
+    }
+    return 0;
+}
+
+void def_location_free(DefLocation *location) {
+    if (location->path) z::free(location->path);
+    location->path = null;
+}
+
+static int def_is(const char *source, const SyntaxToken *token, const char *text) {
+    return syntax_token_matches(source, token, text);
+}
+
+static int def_name_is(const char *source, const SyntaxToken *token, const char *name) {
+    return token->kind == 3 && token->length == string::len(name) && string::ncmp(source + token->start, name, token->length) == 0;
+}
+
+static vec::Vec<SyntaxToken> def_tokens(const char *source) {
+    vec::Vec<SyntaxToken> tokens = vec::Vec<SyntaxToken>::new();
+    SyntaxLexer lexer;
+    syntax_lexer_init(&lexer, source);
+    SyntaxToken token;
+    while (1) {
+        syntax_lexer_next(&lexer, &token);
+        if (!token.kind) break;
+        if (token.kind == 1 || token.kind == 2) continue;
+        tokens.push(token);
+    }
+    return tokens;
+}
+
+static int def_not_declarator_keyword(const char *source, const SyntaxToken *token) {
+    const char *words[] = {"return", "case", "goto", "sizeof", "alignof", "else", "do", "if", "while",
+                           "for", "switch", "defer", "import", "using", "ns", "cdep", "namespace", "export"};
+    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+        if (def_is(source, token, words[i])) return 0;
+    }
+    return 1;
+}
+
+// `prev name next` looks like the declarator of a variable, parameter, field
+// or typedef.
+static int def_declarator(const char *source, const SyntaxToken *prev, const SyntaxToken *next) {
+    int type_before = (prev->kind == 3 && def_not_declarator_keyword(source, prev)) ||
+                      def_is(source, prev, "*") || def_is(source, prev, ">") || def_is(source, prev, "]");
+    if (!type_before) return 0;
+    return def_is(source, next, ";") || def_is(source, next, "=") || def_is(source, next, ",") ||
+           def_is(source, next, ")") || def_is(source, next, "[") || def_is(source, next, ":");
+}
+
+// A later declarator of a multi-declaration (`b` in `int a = 1, *b;`): the
+// statement holding token `i` (or a `for (` init clause) starts with a declarator.
+static int def_later_declarator(const char *source, const vec::Vec<SyntaxToken> *tokens, size_t i) {
+    const SyntaxToken *next = &tokens->data[i + 1];
+    if (!def_is(source, next, ";") && !def_is(source, next, "=") && !def_is(source, next, ",") &&
+        !def_is(source, next, "[")) return 0;
+    int depth = 0;
+    size_t start = 0;
+    for (size_t j = i; j-- > 0;) {
+        const SyntaxToken *p = &tokens->data[j];
+        if (def_is(source, p, ")") || def_is(source, p, "]") || def_is(source, p, "}")) {
+            if (depth == 0 && def_is(source, p, "}")) {
+                // Skip a braced initializer (`= {...}`); any other `}` ends a block.
+                int d = 0;
+                size_t m = j;
+                for (; m-- > 0;) {
+                    if (def_is(source, &tokens->data[m], "}")) d++;
+                    else if (def_is(source, &tokens->data[m], "{") && d-- == 0) break;
+                }
+                if (m != (size_t)-1 && m > 0 && def_is(source, &tokens->data[m - 1], "=")) {
+                    j = m;
+                    continue;
+                }
+                start = j + 1;
+                break;
+            }
+            depth++;
+        } else if (def_is(source, p, "(") || def_is(source, p, "[") || def_is(source, p, "{")) {
+            if (depth == 0) {
+                if (def_is(source, p, "{")) { start = j + 1; break; }
+                if (def_is(source, p, "(") && j > 0 && def_is(source, &tokens->data[j - 1], "for")) {
+                    start = j + 1;
+                    break;
+                }
+                return 0;
+            }
+            depth--;
+        } else if (depth == 0 && def_is(source, p, ";")) {
+            start = j + 1;
+            break;
+        }
+    }
+    for (size_t k = start + 1; k < i; k++) {
+        const SyntaxToken *t = &tokens->data[k];
+        if (t->kind == 3 && def_declarator(source, &tokens->data[k - 1], &tokens->data[k + 1])) return 1;
+        if (def_is(source, t, "=") || def_is(source, t, "(")) return 0;
+    }
+    return 0;
+}
+
+// A local declarator: also the variable of `for (T x in xs)` and the names of a
+// tuple pattern `auto (a, b)`.
+static int def_local_declarator(const char *source, const vec::Vec<SyntaxToken> *tokens, size_t i) {
+    const SyntaxToken *prev = &tokens->data[i - 1];
+    const SyntaxToken *next = &tokens->data[i + 1];
+    if (def_declarator(source, prev, next)) return 1;
+    int type_before = (prev->kind == 3 && def_not_declarator_keyword(source, prev)) || def_is(source, prev, "*") ||
+                      def_is(source, prev, ">") || def_is(source, prev, "]");
+    if (type_before && def_name_is(source, next, "in")) return 1;
+    if (def_is(source, prev, ",") && def_later_declarator(source, tokens, i)) return 1;
+    if (!def_is(source, next, ",") && !def_is(source, next, ")")) return 0;
+    for (size_t j = i; j-- > 0;) {
+        const SyntaxToken *p = &tokens->data[j];
+        if (def_is(source, p, "(")) return j > 0 && def_is(source, &tokens->data[j - 1], "auto");
+        if ((i - j) % 2 == 1 ? !def_is(source, p, ",") : p->kind != 3) return 0;
+    }
+    return 0;
+}
+
+static void def_set(DefLocation *out, const char *path, const SyntaxToken *token) {
+    def_location_free(out);
+    out->path = string::dup(path);
+    out->line = token->line;
+    out->column = token->column;
+    out->length = token->length;
+}
+
+// Index of the token whose span contains (or immediately precedes) `offset`.
+static size_t def_token_at(const vec::Vec<SyntaxToken> *tokens, size_t offset) {
+    for (size_t i = 0; i < tokens->length; i++) {
+        const SyntaxToken *t = &tokens->data[i];
+        if (offset < t->start) return (size_t)-1;
+        if (offset <= t->start + t->length) return i;
+    }
+    return (size_t)-1;
+}
+
+// The innermost local (parameter or block-scoped variable) named `name`
+// declared before token `cursor`.
+static int def_find_local(const char *path, const char *source, const vec::Vec<SyntaxToken> *tokens, size_t cursor,
+                          const char *name, DefLocation *out) {
+    vec::Vec<size_t> found = vec::Vec<size_t>::new();
+    vec::Vec<size_t> depths = vec::Vec<size_t>::new();
+    size_t depth = 0;
+    for (size_t i = 0; i < cursor && i < tokens->length; i++) {
+        const SyntaxToken *t = &tokens->data[i];
+        if (t->directive_id) continue;
+        if (def_is(source, t, "{")) depth++;
+        else if (def_is(source, t, "}")) {
+            if (depth) depth--;
+            while (depths.length && depths.data[depths.length - 1] > depth) {
+                depths.length--;
+                found.length--;
+            }
+        } else if (def_is(source, t, ";") && depth == 0) {
+            // Parameters of a prototype go out of scope.
+            found.length = 0;
+            depths.length = 0;
+        } else if (i > 0 && i + 1 < tokens->length && def_name_is(source, t, name) &&
+                   !def_is(source, &tokens->data[i - 1], "::") &&
+                   def_local_declarator(source, tokens, i)) {
+            // A declarator at depth 0 inside parentheses is a parameter of the
+            // function whose body follows.
+            size_t scope = depth;
+            if (depth == 0) {
+                int parens = 0;
+                for (size_t j = i; j-- > 0;) {
+                    const SyntaxToken *p = &tokens->data[j];
+                    if (def_is(source, p, ")")) parens--;
+                    else if (def_is(source, p, "(")) parens++;
+                    else if (def_is(source, p, ";") || def_is(source, p, "}") || def_is(source, p, "{")) break;
+                }
+                if (parens <= 0) continue;
+                scope = 1;
+            }
+            found.push(i);
+            depths.push(scope);
+        }
+    }
+    int ok = 0;
+    if (found.length) {
+        def_set(out, path, &tokens->data[found.data[found.length - 1]]);
+        ok = 1;
+    }
+    found.free();
+    depths.free();
+    return ok;
+}
+
+// Finds a top-level declaration of `name` (function, struct/enum/union,
+// typedef, global, macro or enumerator). With `owner`, finds the method
+// `owner::name`; with `member`, finds any `X::name` method or struct field.
+// Definitions win over declarations.
+static int def_find_global(const char *path, const char *source, const char *name, const char *owner, int member,
+                           DefLocation *out) {
+    vec::Vec<SyntaxToken> tokens = def_tokens(source);
+    size_t best = (size_t)-1;
+    int best_rank = 0;
+    size_t depth = 0;
+    // Brace depth of the enum body we are in (0: none) and the depth of the
+    // innermost struct/union body.
+    size_t enum_depth = 0;
+    vec::Vec<size_t> records = vec::Vec<size_t>::new();
+    int pending_enum = 0, pending_record = 0;
+    for (size_t i = 0; i < tokens.length; i++) {
+        const SyntaxToken *t = &tokens.data[i];
+        const SyntaxToken *prev = i ? &tokens.data[i - 1] : null;
+        const SyntaxToken *next = i + 1 < tokens.length ? &tokens.data[i + 1] : null;
+        if (t->directive_id) {
+            if (!owner && !member && (def_is(source, t, "define") || def_is(source, t, "Xdefine")) && prev &&
+                def_is(source, prev, "#") && next && next->directive_id == t->directive_id &&
+                def_name_is(source, next, name) && best_rank < 3) {
+                best = i + 1;
+                best_rank = 3;
+            } else if (!owner && !member && best_rank < 1 && def_name_is(source, t, name) && prev && next &&
+                       prev->kind == 3 && def_not_declarator_keyword(source, prev) && def_is(source, next, "(")) {
+                // A function generated by a macro body.
+                best = i;
+                best_rank = 1;
+            }
+            continue;
+        }
+        if (def_is(source, t, "enum")) pending_enum = 1;
+        else if (def_is(source, t, "struct") || def_is(source, t, "union")) pending_record = 1;
+        else if (def_is(source, t, ";") || def_is(source, t, ")")) { pending_enum = 0; pending_record = 0; }
+        if (def_is(source, t, "{")) {
+            depth++;
+            if (pending_enum) enum_depth = depth;
+            if (pending_record) records.push(depth);
+            pending_enum = 0;
+            pending_record = 0;
+            continue;
+        }
+        if (def_is(source, t, "}")) {
+            if (enum_depth == depth) enum_depth = 0;
+            if (records.length && records.data[records.length - 1] == depth) records.length--;
+            if (depth) depth--;
+            continue;
+        }
+        if (!def_name_is(source, t, name) || !next) continue;
+        if (prev && (def_is(source, prev, ".") || def_is(source, prev, "->"))) continue;
+        int rank = 0;
+        int qualified = prev && def_is(source, prev, "::");
+        if (owner || member) {
+            if (qualified && depth == 0 && i >= 2 && def_is(source, next, "(") &&
+                (member || def_name_is(source, &tokens.data[i - 2], owner))) {
+                rank = 3;
+            } else if (member && !qualified && records.length && records.data[records.length - 1] == depth &&
+                       def_declarator(source, prev, next)) {
+                rank = 2;
+            }
+        } else if (qualified) {
+            continue;
+        } else if (enum_depth && depth == enum_depth && prev &&
+                   (def_is(source, prev, "{") || def_is(source, prev, ","))) {
+            rank = 3;
+        } else if (depth == 0 && prev && (def_is(source, prev, "struct") || def_is(source, prev, "enum") ||
+                                          def_is(source, prev, "union"))) {
+            rank = def_is(source, next, "{") ? 3 : 1;
+        } else if (depth == 0 && def_is(source, next, "(") && prev &&
+                   ((prev->kind == 3 && def_not_declarator_keyword(source, prev)) ||
+                    def_is(source, prev, "*") || def_is(source, prev, ">"))) {
+            // Skip to the closing parenthesis: `{` means a definition.
+            int parens = 0;
+            size_t j = i + 1;
+            for (; j < tokens.length; j++) {
+                if (def_is(source, &tokens.data[j], "(")) parens++;
+                else if (def_is(source, &tokens.data[j], ")") && --parens == 0) break;
+            }
+            rank = j + 1 < tokens.length && def_is(source, &tokens.data[j + 1], "{") ? 3 : 1;
+        } else if (depth == 0 && prev && def_is(source, prev, "}") &&
+                   (def_is(source, next, ";") || def_is(source, next, ","))) {
+            rank = 3; // typedef struct { ... } name;
+        } else if (depth == 0 && prev && def_declarator(source, prev, next)) {
+            int is_extern = 0;
+            for (size_t j = i; j-- > 0;) {
+                const SyntaxToken *p = &tokens.data[j];
+                if (def_is(source, p, ";") || def_is(source, p, "}") || p->directive_id) break;
+                if (def_is(source, p, "extern")) is_extern = 1;
+            }
+            rank = is_extern ? 1 : 2;
+        }
+        if (rank > best_rank) {
+            best_rank = rank;
+            best = i;
+            if (rank == 3) break;
+        }
+    }
+    int ok = 0;
+    if (best != (size_t)-1) {
+        def_set(out, path, &tokens.data[best]);
+        ok = 1;
+    }
+    records.free();
+    tokens.free();
+    return ok;
+}
+
+static const char *def_open_text(const DefWorkspace *ws, const char *path) {
+    for (size_t i = 0; i < ws->num_open; i++) {
+        if (string::cmp(ws->open_paths[i], path) == 0) return ws->open_texts[i];
+    }
+    return null;
+}
+
+static void def_add_root(DefWorkspace *ws, const char *src_dir, const ProjectConfig *cfg) {
+    const char *dirs[1];
+    dirs[0] = src_dir;
+    vec::Vec<SourceFile> sources = discover_sources(dirs, 1);
+    for (size_t i = 0; i < sources.length; i++) {
+        SourceFile *sf = &sources.data[i];
+        char *generated = null;
+        if (string::cmp(sf->kind, "zgen") == 0) {
+            char *stem = relative_stem(sf->path, sf->src_root);
+            if (stem) {
+                char *prefix = string::concat(cfg->out_dir, "/_gen/");
+                char *base = string::concat(prefix, stem);
+                generated = string::concat(base, ".z");
+                z::free(base);
+                z::free(prefix);
+                z::free(stem);
+            }
+        }
+        const char *path = generated ? generated : sf->path;
+        int seen = 0;
+        for (size_t j = 0; j < ws->files.length; j++) {
+            if (string::cmp(ws->files.data[j].path, path) == 0) { seen = 1; break; }
+        }
+        if (!seen && (generated || string::cmp(sf->kind, "z") == 0)) {
+            const char *open = def_open_text(ws, path);
+            char *text = open ? string::dup(open) : read_text_file(path);
+            if (text) {
+                DefFile file;
+                file.path = string::dup(path);
+                file.text = text;
+                file.ns = source_module_namespace(text, sf->path, sf->src_root, cfg->name);
+                if (!file.ns) file.ns = string::dup(cfg->name);
+                ws->files.push(file);
+            }
+        }
+        if (generated) z::free(generated);
+        source_file_free(sf);
+    }
+    sources.free();
+}
+
+static void def_add_installed_docs(DefWorkspace *ws, const char *dir) {
+    char *root = string::concat(dir, "/doc");
+    const char *dirs[1] = {root};
+    vec::Vec<SourceFile> sources = discover_sources(dirs, 1);
+    for (size_t i = 0; i < sources.length; i++) {
+        SourceFile *sf = &sources.data[i];
+        int seen = 0;
+        for (size_t j = 0; !seen && j < ws->files.length; j++) seen = string::cmp(ws->files.data[j].path, sf->path) == 0;
+        if (!seen && string::cmp(sf->kind, "z") == 0) {
+            char *text = read_text_file(sf->path);
+            if (text) {
+                SyntaxModuleScanner scanner;
+                syntax_module_init(&scanner, text);
+                SyntaxExternal *external = syntax_module_next(&scanner);
+                char *ns = external && external->kind == 1 ? syntax_path_dup(text, &external->name) : null;
+                syntax_external_free(external);
+                syntax_module_drop(&scanner);
+                if (ns) {
+                    DefFile file = {string::dup(sf->path), ns, text};
+                    ws->files.push(file);
+                } else {
+                    z::free(text);
+                }
+            }
+        }
+        source_file_free(sf);
+    }
+    sources.free();
+    z::free(root);
+}
+
+// Adds the sources of the project that produced a library directory, found
+// through a project.zproj next to (or one level above) the directory.
+static void def_add_library(DefWorkspace *ws, const char *dir) {
+    const char *candidates[2];
+    candidates[0] = "/../project.zproj";
+    candidates[1] = "/project.zproj";
+    for (size_t i = 0; i < 2; i++) {
+        char *zproj = string::concat(dir, candidates[i]);
+        char *text = zproj ? read_text_file(zproj) : null;
+        if (text) {
+            z::free(text);
+            // canonical, so locations do not read `lib/build/../src/x.z`
+            char *canonical = absolute_path_dup(zproj);
+            result<zc::build::ProjectConfig *> loaded = load_project(canonical ? canonical : zproj);
+            if (canonical) z::free(canonical);
+            if (!loaded.error) {
+                for (size_t j = 0; j < loaded.val->num_src_dirs; j++) {
+                    def_add_root(ws, loaded.val->src_dirs[j], loaded.val);
+                }
+                project_config_free(loaded.val);
+            }
+            z::free(zproj);
+            return;
+        }
+        if (zproj) z::free(zproj);
+    }
+}
+
+static void def_workspace_free(DefWorkspace *ws) {
+    for (size_t i = 0; i < ws->files.length; i++) {
+        z::free(ws->files.data[i].path);
+        z::free(ws->files.data[i].ns);
+        z::free(ws->files.data[i].text);
+    }
+    ws->files.free();
+}
+
+static void def_workspace_init(DefWorkspace *ws, const ProjectConfig *cfg, const char **open_paths,
+                               const char **open_texts, size_t num_open) {
+    ws->files = vec::Vec<DefFile>::new();
+    ws->open_paths = open_paths;
+    ws->open_texts = open_texts;
+    ws->num_open = num_open;
+    ws->project_ns = cfg ? cfg->name : null;
+    if (cfg) {
+        for (size_t i = 0; i < cfg->num_src_dirs; i++) def_add_root(ws, cfg->src_dirs[i], cfg);
+        for (size_t i = 0; i < cfg->num_lib_dirs; i++) def_add_library(ws, cfg->lib_dirs[i]);
+        for (size_t i = 0; i < cfg->num_dylib_dirs; i++) def_add_library(ws, cfg->dylib_dirs[i]);
+        // [deps] packages: their build dir sits next to their project.zproj
+        vec::Vec<char *> packages = vec::Vec<char *>::new();
+        project_package_dirs(cfg, &packages);
+        for (size_t i = 0; i < packages.length; i++) {
+            def_add_library(ws, packages.data[i]);
+            z::free(packages.data[i]);
+        }
+        packages.free();
+        for (size_t i = 0; i < cfg->num_lib_dirs; i++) def_add_installed_docs(ws, cfg->lib_dirs[i]);
+        for (size_t i = 0; i < cfg->num_dylib_dirs; i++) def_add_installed_docs(ws, cfg->dylib_dirs[i]);
+    }
+}
+
+static vec::Vec<DefImport> def_imports(const char *source) {
+    vec::Vec<DefImport> imports = vec::Vec<DefImport>::new();
+    SyntaxModuleScanner scanner;
+    syntax_module_init(&scanner, source);
+    SyntaxExternal *external;
+    while ((external = syntax_module_next(&scanner)) != null) {
+        if (external->kind == 2) {
+            DefImport item;
+            item.ns = syntax_path_dup(source, &external->name);
+            item.alias = external->alias.length ? syntax_path_dup(source, &external->alias) : null;
+            if (item.ns && !item.alias) {
+                const char *last = item.ns;
+                for (const char *p = item.ns; *p; p++) {
+                    if (p[0] == ':' && p[1] == ':') last = p + 2;
+                }
+                item.alias = string::dup(last);
+            }
+            if (item.ns && item.alias) imports.push(item);
+            else {
+                if (item.ns) z::free(item.ns);
+                if (item.alias) z::free(item.alias);
+            }
+        }
+        syntax_external_free(external);
+    }
+    syntax_module_drop(&scanner);
+    return imports;
+}
+
+static void def_imports_free(vec::Vec<DefImport> *imports) {
+    for (size_t i = 0; i < imports->length; i++) {
+        z::free(imports->data[i].alias);
+        z::free(imports->data[i].ns);
+    }
+    imports->free();
+}
+
+// Searches the files of module `ns` (and, with `nested`, its submodules).
+static int def_search_module(const DefWorkspace *ws, const char *ns, int nested, const char *name, const char *owner,
+                             int member, DefLocation *out) {
+    for (size_t i = 0; i < ws->files.length; i++) {
+        const DefFile *f = &ws->files.data[i];
+        if (def_ns_matches(ws, f->ns, ns, nested) && def_find_global(f->path, f->text, name, owner, member, out)) return 1;
+    }
+    return 0;
+}
+
+static int def_module_file(const DefWorkspace *ws, const char *ns, DefLocation *out) {
+    for (size_t i = 0; i < ws->files.length; i++) {
+        if (def_ns_matches(ws, ws->files.data[i].ns, ns, 0)) {
+            def_location_free(out);
+            out->path = string::dup(ws->files.data[i].path);
+            out->line = 1;
+            out->column = 1;
+            out->length = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Expands the leading alias of `qualifier` ("vec" or "vec::Vec") using the
+// document's imports.
+static char *def_expand_alias(const vec::Vec<DefImport> *imports, const char *qualifier) {
+    const char *rest = qualifier;
+    while (*rest && !(rest[0] == ':' && rest[1] == ':')) rest++;
+    size_t head = (size_t)(rest - qualifier);
+    for (size_t i = 0; i < imports->length; i++) {
+        const char *alias = imports->data[i].alias;
+        if (string::len(alias) == head && string::ncmp(alias, qualifier, head) == 0) {
+            return string::concat(imports->data[i].ns, rest);
+        }
+    }
+    return string::dup(qualifier);
+}
+
+// Resolves `qualifier::name` (qualifier already alias-expanded).
+static int def_resolve_qualified(const DefWorkspace *ws, const char *qualifier, const char *name, DefLocation *out) {
+    if (def_search_module(ws, qualifier, 0, name, null, 0, out)) return 1;
+    // `module::Type::method`: the last part names the owner type.
+    const char *split = null;
+    for (const char *p = qualifier; *p; p++) {
+        if (p[0] == ':' && p[1] == ':') split = p;
+    }
+    if (split) {
+        char *module = string::ndup(qualifier, (size_t)(split - qualifier));
+        int found = def_search_module(ws, module, 0, name, split + 2, 0, out);
+        z::free(module);
+        if (found) return 1;
+    } else {
+        for (size_t i = 0; i < ws->files.length; i++) {
+            const DefFile *f = &ws->files.data[i];
+            if (def_find_global(f->path, f->text, name, qualifier, 0, out)) return 1;
+        }
+    }
+    return def_search_module(ws, qualifier, 1, name, null, 0, out);
+}
+
+static int def_ident_char(char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
+}
+
+// Finds the definition of the symbol at byte `offset` of `source` (the text
+// of `path`). Returns 1 and fills `out` when found.
+int find_definition(const char *path, const char *source, size_t offset, const ProjectConfig *cfg,
+                    const char **open_paths, const char **open_texts, size_t num_open, DefLocation *out) {
+    out->path = null;
+    size_t length = string::len(source);
+    if (offset > length) return 0;
+    size_t start = offset, end = offset;
+    while (start > 0 && def_ident_char(source[start - 1])) start--;
+    while (end < length && def_ident_char(source[end])) end++;
+    if (start == end) return 0;
+    char *name = string::ndup(source + start, end - start);
+    // Qualifier `a::b` before the name, and any parts after it.
+    size_t qstart = start;
+    while (qstart >= 2 && source[qstart - 1] == ':' && source[qstart - 2] == ':') {
+        size_t s = qstart - 2;
+        while (s > 0 && def_ident_char(source[s - 1])) s--;
+        if (s == qstart - 2) break;
+        qstart = s;
+    }
+    int has_suffix = end + 2 < length && source[end] == ':' && source[end + 1] == ':' && def_ident_char(source[end + 2]);
+    char *qualifier = qstart < start ? string::ndup(source + qstart, start - 2 - qstart) : null;
+    size_t before = start;
+    while (before > 0 && (source[before - 1] == ' ' || source[before - 1] == '\t')) before--;
+    int member = !qualifier && before > 0 &&
+                 (source[before - 1] == '.' || (before > 1 && source[before - 1] == '>' && source[before - 2] == '-'));
+
+    vec::Vec<DefImport> imports = def_imports(source);
+    DefWorkspace ws;
+    def_workspace_init(&ws, cfg, open_paths, open_texts, num_open);
+
+    int found = 0;
+    if (qualifier && string::cmp(qualifier, "c") == 0) {
+        found = 0;
+    } else if (has_suffix) {
+        // On a module part of a path: jump to the module itself.
+        char *full = qualifier ? string::concat(qualifier, "::") : string::dup("");
+        char *joined = string::concat(full, name);
+        char *ns = def_expand_alias(&imports, joined);
+        found = def_module_file(&ws, ns, out);
+        z::free(ns);
+        z::free(joined);
+        z::free(full);
+    } else if (qualifier) {
+        char *ns = def_expand_alias(&imports, qualifier);
+        found = def_resolve_qualified(&ws, ns, name, out);
+        if (!found && string::cmp(ns, qualifier) != 0) found = def_resolve_qualified(&ws, qualifier, name, out);
+        z::free(ns);
+    } else if (member) {
+        found = def_find_global(path, source, name, null, 1, out);
+        for (size_t i = 0; !found && i < imports.length; i++) {
+            found = def_search_module(&ws, imports.data[i].ns, 0, name, null, 1, out);
+        }
+        for (size_t i = 0; !found && i < ws.files.length; i++) {
+            found = def_find_global(ws.files.data[i].path, ws.files.data[i].text, name, null, 1, out);
+        }
+    } else {
+        vec::Vec<SyntaxToken> tokens = def_tokens(source);
+        size_t cursor = def_token_at(&tokens, start);
+        if (cursor != (size_t)-1) found = def_find_local(path, source, &tokens, cursor + 1, name, out);
+        tokens.free();
+        if (!found) found = def_find_global(path, source, name, null, 0, out);
+        // Same module, `import x as ::` modules, then any import.
+        const char *own_ns = null;
+        for (size_t i = 0; i < ws.files.length; i++) {
+            if (string::cmp(ws.files.data[i].path, path) == 0) own_ns = ws.files.data[i].ns;
+        }
+        if (!found && own_ns) found = def_search_module(&ws, own_ns, 0, name, null, 0, out);
+        for (size_t i = 0; !found && i < imports.length; i++) {
+            if (string::cmp(imports.data[i].alias, "::") == 0) {
+                found = def_search_module(&ws, imports.data[i].ns, 0, name, null, 0, out);
+            }
+        }
+        for (size_t i = 0; !found && i < imports.length; i++) {
+            found = def_search_module(&ws, imports.data[i].ns, 0, name, null, 0, out);
+        }
+        // Finally the import itself, when the cursor is on a module name.
+        for (size_t i = 0; !found && i < imports.length; i++) {
+            if (string::cmp(imports.data[i].alias, name) == 0) found = def_module_file(&ws, imports.data[i].ns, out);
+        }
+    }
+
+    def_workspace_free(&ws);
+    def_imports_free(&imports);
+    if (qualifier) z::free(qualifier);
+    z::free(name);
+    return found;
+}
+
+// ---- Hover ----
+
+struct DefBuf {
+    char *data;
+    size_t len;
+    size_t cap;
+};
+
+static void dbuf_push_n(DefBuf *b, const char *s, size_t n) {
+    if (b->len + n + 1 > b->cap) {
+        size_t cap = b->cap ? b->cap * 2 : 128;
+        while (cap < b->len + n + 1) cap *= 2;
+        char *grown = (char *)z::realloc(b->data, cap);
+        if (!grown) return;
+        b->data = grown;
+        b->cap = cap;
+    }
+    z::memcpy(b->data + b->len, s, n);
+    b->len += n;
+    b->data[b->len] = 0;
+}
+
+static void dbuf_push(DefBuf *b, const char *s) {
+    dbuf_push_n(b, s, string::len(s));
+}
+
+static const char *def_line_start(const char *text, size_t line) {
+    const char *p = text;
+    for (size_t l = 1; l < line && p; l++) {
+        p = string::chr(p, '\n');
+        if (p) p++;
+    }
+    return p;
+}
+
+static int def_space(char ch) {
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+}
+
+// `[begin, end)` with runs of whitespace collapsed to one space.
+static char *def_collapse(const char *begin, const char *end) {
+    while (begin < end && def_space(*begin)) begin++;
+    while (end > begin && def_space(end[-1])) end--;
+    DefBuf b = {};
+    int space = 0;
+    for (const char *p = begin; p < end; p++) {
+        if (def_space(*p)) {
+            space = 1;
+            continue;
+        }
+        if (space) dbuf_push_n(&b, " ", 1);
+        space = 0;
+        dbuf_push_n(&b, p, 1);
+    }
+    return b.data ? b.data : string::dup("");
+}
+
+// `[begin, end)` with the indentation of its first line removed from every line.
+static char *def_dedent(const char *line_begin, const char *end) {
+    size_t indent = 0;
+    while (line_begin + indent < end && (line_begin[indent] == ' ' || line_begin[indent] == '\t')) indent++;
+    DefBuf b = {};
+    const char *p = line_begin;
+    while (p < end) {
+        for (size_t i = 0; i < indent && p < end && (*p == ' ' || *p == '\t'); i++) p++;
+        const char *nl = p;
+        while (nl < end && *nl != '\n') nl++;
+        const char *trim = nl;
+        while (trim > p && def_space(trim[-1])) trim--;
+        dbuf_push_n(&b, p, (size_t)(trim - p));
+        if (nl < end) dbuf_push_n(&b, "\n", 1);
+        p = nl < end ? nl + 1 : nl;
+    }
+    while (b.len && def_space(b.data[b.len - 1])) b.data[--b.len] = 0;
+    return b.data ? b.data : string::dup("");
+}
+
+// The declaration a definition token belongs to: just the parameter inside a
+// parameter list, a struct/union/enum with its body, otherwise the statement
+// or signature up to its `{` or `;`. `*param` tells which case it was.
+static char *def_snippet(const char *text, size_t line, size_t column, int *param) {
+    *param = 0;
+    const char *ls = def_line_start(text, line);
+    if (!ls) return null;
+    const char *at = ls + (column ? column - 1 : 0);
+    int depth = 0;
+    const char *open = null;
+    for (const char *p = at; p > text;) {
+        p--;
+        if (*p == ')' || *p == ']') depth++;
+        else if (*p == '(' || *p == '[') {
+            if (depth == 0) {
+                open = *p == '(' ? p : null;
+                break;
+            }
+            depth--;
+        } else if (depth == 0 && (*p == ';' || *p == '{' || *p == '}')) break;
+    }
+    if (open) {
+        const char *begin = open + 1;
+        depth = 0;
+        for (const char *p = at; p > open;) {
+            p--;
+            if (*p == ')') depth++;
+            else if (*p == '(') depth--;
+            else if (depth == 0 && *p == ',') {
+                begin = p + 1;
+                break;
+            }
+        }
+        const char *end = at;
+        depth = 0;
+        for (; *end; end++) {
+            if (*end == '(') depth++;
+            else if (*end == ')') {
+                if (depth == 0) break;
+                depth--;
+            } else if (depth == 0 && (*end == ',' || *end == ';')) break;
+        }
+        *param = 1;
+        return def_collapse(begin, end);
+    }
+    const char *begin = ls;
+    int record = 0;
+    depth = 0;
+    const char *end = begin;
+    for (; *end; end++) {
+        char ch = *end;
+        if (ch == '(') depth++;
+        else if (ch == ')') depth--;
+        else if (ch == ';' && depth <= 0) {
+            end++;
+            break;
+        } else if (ch == '\n' && depth <= 0) {
+            break;
+        } else if (ch == '{' && depth <= 0) {
+            for (const char *p = begin; p < end; p++) {
+                if ((p == begin || !def_ident_char(p[-1])) &&
+                    (string::ncmp(p, "struct", 6) == 0 || string::ncmp(p, "union", 5) == 0 || string::ncmp(p, "enum", 4) == 0) &&
+                    !def_ident_char(p[string::ncmp(p, "struct", 6) == 0 ? 6 : string::ncmp(p, "union", 5) == 0 ? 5 : 4])) {
+                    record = 1;
+                }
+            }
+            if (!record) break;
+            int braces = 0;
+            size_t lines = 0;
+            for (; *end; end++) {
+                if (*end == '{') braces++;
+                else if (*end == '}' && --braces == 0) {
+                    end++;
+                    if (*end == ';') end++;
+                    break;
+                } else if (*end == '\n' && ++lines > 40) break;
+            }
+            break;
+        }
+        if (end - begin > 2000) break;
+    }
+    if (record) return def_dedent(begin, end);
+    char *out = def_dedent(begin, end);
+    size_t n = string::len(out);
+    while (n && (def_space(out[n - 1]) || out[n - 1] == '{')) out[--n] = 0;
+    return out;
+}
+
+static void def_doc_line(DefBuf *b, const char *p, const char *end, int doxygen) {
+    while (end > p && def_space(end[-1])) end--;
+    const char *label = null;
+    int named = 0;
+    int brief = 0;
+    if (doxygen && p < end && (*p == '@' || *p == '\\')) {
+        const char *command = p + 1;
+        const char *arg = command;
+        while (arg < end && def_ident_char(*arg)) arg++;
+        char *tag = string::ndup(command, (size_t)(arg - command));
+        if (string::cmp(tag, "brief") == 0 || string::cmp(tag, "details") == 0) brief = 1;
+        else if (string::cmp(tag, "param") == 0) { label = "Parameter"; named = 1; }
+        else if (string::cmp(tag, "retval") == 0) { label = "Returns"; named = 1; }
+        else if (string::cmp(tag, "return") == 0 || string::cmp(tag, "returns") == 0) label = "Returns";
+        else if (string::cmp(tag, "note") == 0) label = "Note";
+        else if (string::cmp(tag, "warning") == 0) label = "Warning";
+        else if (string::cmp(tag, "deprecated") == 0) label = "Deprecated";
+        else if (string::cmp(tag, "see") == 0) label = "See also";
+        z::free(tag);
+        if (label || brief) p = arg;
+    }
+    if (b->len) dbuf_push(b, label || brief ? "\n\n" : "\n");
+    if (label || brief) while (p < end && def_space(*p)) p++;
+    if (label) {
+        dbuf_push(b, "**");
+        dbuf_push(b, label);
+        const char *direction = p;
+        if (named && p < end && *p == '[') {
+            while (p < end && *p != ']') p++;
+            if (p < end) p++;
+        }
+        size_t direction_len = (size_t)(p - direction);
+        while (p < end && def_space(*p)) p++;
+        if (named && p < end) {
+            const char *name = p;
+            while (p < end && !def_space(*p)) p++;
+            dbuf_push(b, " `");
+            dbuf_push_n(b, name, (size_t)(p - name));
+            dbuf_push(b, "`");
+            if (direction_len) {
+                dbuf_push(b, " ");
+                dbuf_push_n(b, direction, direction_len);
+            }
+        }
+        dbuf_push(b, ":** ");
+        while (p < end && def_space(*p)) p++;
+    }
+    if (p < end) dbuf_push_n(b, p, (size_t)(end - p));
+}
+
+// A leading Doxygen block must end immediately above the declaration.
+static char *def_doc_block(const char *text, const char *line) {
+    if (line == text) return null;
+    const char *end = line - 1;
+    while (end > text && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r')) end--;
+    if (end - text < 4 || end[-1] != '/' || end[-2] != '*') return null;
+    SyntaxLexer lexer;
+    syntax_lexer_init(&lexer, text);
+    SyntaxToken token;
+    while (1) {
+        syntax_lexer_next(&lexer, &token);
+        if (!token.kind || text + token.start >= end) return null;
+        if (text + token.start + token.length != end || !syntax_token_is_comment(&token)) continue;
+        const char *start = text + token.start;
+        if (start[0] != '/' || start[1] != '*' || (start[2] != '*' && start[2] != '!') || start[3] == '<') return null;
+        for (const char *p = start; p > text && p[-1] != '\n'; p--) {
+            if (!def_space(p[-1])) return null;
+        }
+        DefBuf b = {};
+        for (const char *p = start + 3; p < end - 2;) {
+            const char *nl = p;
+            while (nl < end - 2 && *nl != '\n') nl++;
+            while (p < nl && (*p == ' ' || *p == '\t')) p++;
+            if (p < nl && *p == '*') p++;
+            if (p < nl && *p == ' ') p++;
+            def_doc_line(&b, p, nl, 1);
+            p = nl + 1;
+        }
+        while (b.len && def_space(b.data[b.len - 1])) b.data[--b.len] = 0;
+        return b.data;
+    }
+}
+
+// Leading Doxygen or ordinary line comments immediately above a declaration.
+static char *def_doc_comment(const char *text, size_t line) {
+    size_t first = line;
+    while (first > 1) {
+        const char *p = def_line_start(text, first - 1);
+        while (p && (*p == ' ' || *p == '\t')) p++;
+        if (!p || p[0] != '/' || p[1] != '/' ||
+            ((p[2] == '/' || p[2] == '!') && p[3] == '<')) break;
+        first--;
+    }
+    if (first == line) {
+        const char *start = def_line_start(text, line);
+        return start ? def_doc_block(text, start) : null;
+    }
+    DefBuf b = {};
+    for (size_t l = first; l < line; l++) {
+        const char *p = def_line_start(text, l);
+        while (*p == ' ' || *p == '\t') p++;
+        p += 2;
+        int doxygen = *p == '/' || *p == '!';
+        if (doxygen) p++;
+        if (*p == ' ') p++;
+        const char *nl = p;
+        while (*nl && *nl != '\n') nl++;
+        def_doc_line(&b, p, nl, doxygen);
+    }
+    return b.data;
+}
+
+static char *def_file_text(const char **open_paths, const char **open_texts, size_t num_open, const char *path) {
+    for (size_t i = 0; i < num_open; i++) {
+        if (string::cmp(open_paths[i], path) == 0) return string::dup(open_texts[i]);
+    }
+    return read_text_file(path);
+}
+
+// Markdown describing the symbol at `offset`: its declaration, the comment
+// above it and, for other files, where it is. Null when nothing is found.
+char *find_hover(const char *path, const char *source, size_t offset, const ProjectConfig *cfg,
+                 const char **open_paths, const char **open_texts, size_t num_open) {
+    DefLocation found;
+    if (!find_definition(path, source, offset, cfg, open_paths, open_texts, num_open, &found)) return null;
+    char *text = string::cmp(found.path, path) == 0 ? string::dup(source)
+                                                  : def_file_text(open_paths, open_texts, num_open, found.path);
+    char *markdown = null;
+    if (text && found.length == 0) {
+        // a module name: def_module_file points at the top of one of its files
+        size_t begin = offset;
+        size_t end = offset;
+        while (begin > 0 && def_ident_char(source[begin - 1])) begin--;
+        while (source[end] && def_ident_char(source[end])) end++;
+        const char *base = found.path;
+        for (const char *p = found.path; *p; p++) if (*p == '/') base = p + 1;
+        DefBuf b = {};
+        dbuf_push(&b, "```zc\nmodule ");
+        dbuf_push_n(&b, source + begin, end - begin);
+        dbuf_push(&b, "\n```\n\n*");
+        dbuf_push(&b, base);
+        dbuf_push(&b, "*");
+        markdown = b.data;
+        z::free(text);
+        text = null;
+    }
+    if (text) {
+        int param = 0;
+        char *snippet = def_snippet(text, found.line, found.column, &param);
+        char *doc = param ? null : def_doc_comment(text, found.line);
+        DefBuf b = {};
+        dbuf_push(&b, "```zc\n");
+        dbuf_push(&b, snippet ? snippet : "");
+        dbuf_push(&b, "\n```");
+        if (doc) {
+            dbuf_push(&b, "\n\n");
+            dbuf_push(&b, doc);
+        }
+        if (string::cmp(found.path, path) != 0) {
+            const char *base = found.path;
+            for (const char *p = found.path; *p; p++) if (*p == '/') base = p + 1;
+            char where[64];
+            c::snprintf(where, sizeof(where), ":%zu*", found.line);
+            dbuf_push(&b, "\n\n*");
+            dbuf_push(&b, base);
+            dbuf_push(&b, where);
+        }
+        markdown = b.data;
+        if (snippet) z::free(snippet);
+        if (doc) z::free(doc);
+        z::free(text);
+    }
+    def_location_free(&found);
+    return markdown;
+}
+
+// ---- Completion ----
+
+// LSP CompletionItemKind values.
+#Xdefine DEF_K_METHOD 2
+#Xdefine DEF_K_FUNCTION 3
+#Xdefine DEF_K_FIELD 5
+#Xdefine DEF_K_VARIABLE 6
+#Xdefine DEF_K_MODULE 9
+#Xdefine DEF_K_ENUM 13
+#Xdefine DEF_K_KEYWORD 14
+#Xdefine DEF_K_ENUM_MEMBER 20
+#Xdefine DEF_K_CONSTANT 21
+#Xdefine DEF_K_STRUCT 22
+
+struct DefItem {
+    char *label;
+    int kind;
+    char *detail;
+};
+
+struct DefItems {
+    DefItem *items;
+    size_t count;
+    size_t cap;
+};
+
+void def_items_free(DefItems *list) {
+    for (size_t i = 0; i < list->count; i++) {
+        z::free(list->items[i].label);
+        if (list->items[i].detail) z::free(list->items[i].detail);
+    }
+    if (list->items) z::free(list->items);
+    list->items = null;
+    list->count = 0;
+    list->cap = 0;
+}
+
+static void def_item_add(DefItems *list, const char *label, size_t n, int kind, char *detail) {
+    for (size_t i = 0; i < list->count; i++) {
+        if (string::len(list->items[i].label) == n && string::ncmp(list->items[i].label, label, n) == 0) {
+            if (detail) z::free(detail);
+            return;
+        }
+    }
+    if (list->count == list->cap) {
+        size_t cap = list->cap ? list->cap * 2 : 32;
+        DefItem *grown = (DefItem *)z::realloc(list->items, cap * sizeof(DefItem));
+        if (!grown) {
+            if (detail) z::free(detail);
+            return;
+        }
+        list->items = grown;
+        list->cap = cap;
+    }
+    DefItem *item = &list->items[list->count++];
+    item->label = string::ndup(label, n);
+    item->kind = kind;
+    item->detail = detail;
+}
+
+static void def_item_token(DefItems *list, const char *source, const SyntaxToken *t, int kind, int with_detail) {
+    char *detail = null;
+    if (with_detail) {
+        int param = 0;
+        char *snippet = def_snippet(source, t->line, t->column, &param);
+        if (snippet) {
+            // One line is enough for the completion list.
+            char *nl = string::chr(snippet, '\n');
+            if (nl) *nl = 0;
+            detail = def_collapse(snippet, snippet + string::len(snippet));
+            z::free(snippet);
+        }
+    }
+    def_item_add(list, source + t->start, t->length, kind, detail);
+}
+
+static void def_doc_declaration(DefBuf *out, const char *source, const vec::Vec<SyntaxToken> *tokens,
+                                size_t name, const char *open, const char *close, int method) {
+    size_t first = name;
+    while (first) {
+        const SyntaxToken *prev = &tokens->data[first - 1];
+        if (prev->directive_id || def_is(source, prev, ";") || def_is(source, prev, "{") || def_is(source, prev, "}")) break;
+        if (def_is(source, prev, "=") || (!method && def_is(source, prev, "static"))) return;
+        first--;
+    }
+    if (first == name) return;
+    const SyntaxToken *begin = &tokens->data[first];
+    char *doc = def_doc_comment(source, begin->line);
+    if (!doc) return;
+    defer z::free(doc);
+    int depth = 1;
+    for (size_t i = name + 2; i < tokens->length; i++) {
+        const SyntaxToken *t = &tokens->data[i];
+        if (def_is(source, t, open)) depth++;
+        if (!def_is(source, t, close) || --depth != 0) continue;
+        for (const char *p = doc; *p;) {
+            const char *end = p;
+            while (*end && *end != '\n') end++;
+            dbuf_push(out, "// ");
+            dbuf_push_n(out, p, (size_t)(end - p));
+            dbuf_push(out, "\n");
+            p = *end ? end + 1 : end;
+        }
+        char *decl = def_dedent(source + begin->start, source + t->start + t->length);
+        dbuf_push(out, decl);
+        dbuf_push(out, ";\n\n");
+        z::free(decl);
+        return;
+    }
+}
+
+// Top-level names of a file (`owner` null) or the fields, methods and
+// enumerators of type `owner`. Generic and cextern blocks are transparent.
+static void def_scan(const char *source, const char *owner, int instance, DefItems *list, DefBuf *docs) {
+    vec::Vec<SyntaxToken> tokens = def_tokens(source);
+    // For each open brace: 1 transparent, 2 record body, 3 enum body, 4 other.
+    vec::Vec<int> braces = vec::Vec<int>::new();
+    vec::Vec<int> owned = vec::Vec<int>::new();
+    size_t depth = 0;   // non-transparent braces
+    int pending = 0;    // 1 transparent, 2 record, 3 enum
+    int pending_owned = 0;
+    int pending_class = 0;
+    int parens = 0;
+    int brackets = 0;
+    for (size_t i = 0; i < tokens.length; i++) {
+        const SyntaxToken *t = &tokens.data[i];
+        const SyntaxToken *prev = i ? &tokens.data[i - 1] : null;
+        const SyntaxToken *next = i + 1 < tokens.length ? &tokens.data[i + 1] : null;
+        if (t->directive_id) {
+            if (list && !owner && depth == 0 && prev && def_is(source, prev, "#") &&
+                (def_is(source, t, "define") || def_is(source, t, "Xdefine")) && next &&
+                next->directive_id == t->directive_id && next->kind == 3) {
+                def_item_token(list, source, next, DEF_K_CONSTANT, 0);
+            }
+            continue;
+        }
+        if (def_is(source, t, "(")) parens++;
+        else if (def_is(source, t, ")") && parens > 0) parens--;
+        if (def_is(source, t, "[")) brackets++;
+        else if (def_is(source, t, "]") && brackets > 0) brackets--;
+        if (def_is(source, t, "generic") || def_is(source, t, "cextern")) pending = 1;
+        else if (def_is(source, t, "struct") || def_is(source, t, "union")) {
+            pending = 2;
+            pending_owned = 0;
+            pending_class = 0;
+        } else if (def_is(source, t, "enum")) {
+            pending = 3;
+            pending_owned = 0;
+            pending_class = 0;
+        } else if (def_is(source, t, ";") || def_is(source, t, "=")) pending = 0;
+        if (def_is(source, t, "{")) {
+            int kind = pending ? pending : 4;
+            braces.push(kind);
+            owned.push(pending_owned);
+            if (kind != 1) depth++;
+            pending = 0;
+            continue;
+        }
+        if (def_is(source, t, "}")) {
+            if (braces.length) {
+                if (braces.data[braces.length - 1] != 1 && depth) depth--;
+                braces.length--;
+                owned.length--;
+            }
+            continue;
+        }
+        if (t->kind != 3 || !next || (parens && !(next && def_is(source, next, "(")))) continue;
+        int inner = braces.length ? braces.data[braces.length - 1] : 0;
+        int in_owned = owned.length ? owned.data[owned.length - 1] : 0;
+        if (prev && (def_is(source, prev, ".") || def_is(source, prev, "->"))) continue;
+        int qualified = prev && def_is(source, prev, "::");
+        if ((pending == 2 || pending == 3) && prev &&
+            (def_is(source, prev, "struct") || def_is(source, prev, "union") || def_is(source, prev, "enum") ||
+             def_is(source, prev, "class"))) {
+            if (def_is(source, prev, "class")) pending_class = 1;
+            pending_owned = owner && def_name_is(source, t, owner);
+            if (!owner && depth == 0) {
+                if (list) def_item_token(list, source, t, pending == 3 ? DEF_K_ENUM : DEF_K_STRUCT, 0);
+                if (docs && def_is(source, next, "{")) def_doc_declaration(docs, source, &tokens, i, "{", "}", 0);
+            }
+            continue;
+        }
+        if (docs) {
+            if (depth == 0 && !parens && prev && def_is(source, next, "(")) {
+                int method = qualified && i >= 3 && !def_is(source, &tokens.data[i - 2], "c");
+                int function = !qualified && ((prev->kind == 3 && def_not_declarator_keyword(source, prev)) ||
+                                               def_is(source, prev, "*") || def_is(source, prev, ">"));
+                if (method || function) def_doc_declaration(docs, source, &tokens, i, "(", ")", method);
+            }
+            continue;
+        }
+        if (owner) {
+            if (depth == 0 && qualified && i >= 2 && def_name_is(source, &tokens.data[i - 2], owner) &&
+                def_is(source, next, "(")) {
+                int is_static = 0;
+                for (size_t j = i - 2; j-- > 0;) {
+                    const SyntaxToken *part = &tokens.data[j];
+                    if (part->directive_id || def_is(source, part, ";") || def_is(source, part, "{") ||
+                        def_is(source, part, "}")) break;
+                    if (def_is(source, part, "static")) {
+                        is_static = 1;
+                        break;
+                    }
+                }
+                if (!instance || !is_static) def_item_token(list, source, t, DEF_K_METHOD, 1);
+            } else if (in_owned && inner == 2 && !parens && !brackets && !qualified &&
+                       (def_declarator(source, prev, next) ||
+                        (def_is(source, prev, ",") && (def_is(source, next, ",") || def_is(source, next, ";") ||
+                         def_is(source, next, "[") || def_is(source, next, ":"))))) {
+                def_item_token(list, source, t, DEF_K_FIELD, 1);
+            } else if (in_owned && inner == 3 && prev && (def_is(source, prev, "{") || def_is(source, prev, ","))) {
+                def_item_token(list, source, t, DEF_K_ENUM_MEMBER, 0);
+            }
+            continue;
+        }
+        if (qualified) continue;
+        if (depth == 1 && inner == 3 && !pending_class && prev &&
+            (def_is(source, prev, "{") || def_is(source, prev, ","))) {
+            def_item_token(list, source, t, DEF_K_ENUM_MEMBER, 0);
+        } else if (depth != 0) {
+            continue;
+        } else if (def_is(source, next, "(") && prev &&
+                   ((prev->kind == 3 && def_not_declarator_keyword(source, prev)) ||
+                    def_is(source, prev, "*") || def_is(source, prev, ">"))) {
+            def_item_token(list, source, t, DEF_K_FUNCTION, 1);
+        } else if (prev && def_is(source, prev, "}") && (def_is(source, next, ";") || def_is(source, next, ","))) {
+            def_item_token(list, source, t, DEF_K_STRUCT, 0);
+        } else if (prev && def_declarator(source, prev, next)) {
+            def_item_token(list, source, t, DEF_K_VARIABLE, 1);
+        }
+    }
+    braces.free();
+    owned.free();
+    tokens.free();
+}
+
+static void def_collect(const char *source, const char *owner, int instance, DefItems *list) {
+    def_scan(source, owner, instance, list, null);
+}
+
+vec::Vec<InstallDoc> collect_install_docs(const ProjectConfig *cfg) {
+    vec::Vec<InstallDoc> docs = vec::Vec<InstallDoc>::new();
+    if (string::cmp(cfg->target, "exe") == 0) return docs;
+    DefWorkspace ws = {};
+    ws.files = vec::Vec<DefFile>::new();
+    for (size_t i = 0; i < cfg->num_src_dirs; i++) def_add_root(&ws, cfg->src_dirs[i], cfg);
+    for (size_t i = 0; i < ws.files.length; i++) {
+        const DefFile *file = &ws.files.data[i];
+        DefBuf declarations = {};
+        def_scan(file->text, null, 0, null, &declarations);
+        if (!declarations.len) continue;
+        size_t pos = 0;
+        while (pos < docs.length && string::cmp(docs.data[pos].module, file->ns) != 0) pos++;
+        if (pos == docs.length) {
+            DefBuf text = {};
+            dbuf_push(&text, "// Installed API documentation; not a compilation input.\nns ");
+            dbuf_push(&text, file->ns);
+            dbuf_push(&text, ";\n\n");
+            dbuf_push(&text, declarations.data);
+            InstallDoc doc = {string::dup(file->ns), text.data};
+            docs.push(doc);
+        } else {
+            char *merged = string::concat(docs.data[pos].text, declarations.data);
+            z::free(docs.data[pos].text);
+            docs.data[pos].text = merged;
+        }
+        z::free(declarations.data);
+    }
+    def_workspace_free(&ws);
+    return docs;
+}
+
+// Parameters and block-scoped variables visible at token `cursor`.
+static void def_collect_locals(const char *source, const vec::Vec<SyntaxToken> *tokens, size_t cursor,
+                               DefItems *list) {
+    vec::Vec<size_t> found = vec::Vec<size_t>::new();
+    vec::Vec<size_t> depths = vec::Vec<size_t>::new();
+    size_t depth = 0;
+    for (size_t i = 0; i < cursor && i < tokens->length; i++) {
+        const SyntaxToken *t = &tokens->data[i];
+        if (t->directive_id) continue;
+        if (def_is(source, t, "{")) depth++;
+        else if (def_is(source, t, "}")) {
+            if (depth) depth--;
+            while (depths.length && depths.data[depths.length - 1] > depth) {
+                depths.length--;
+                found.length--;
+            }
+        } else if (def_is(source, t, ";") && depth == 0) {
+            found.length = 0;
+            depths.length = 0;
+        } else if (t->kind == 3 && i > 0 && i + 1 < tokens->length &&
+                   !def_is(source, &tokens->data[i - 1], "::") &&
+                   def_local_declarator(source, tokens, i)) {
+            size_t scope = depth;
+            if (depth == 0) {
+                int parens = 0;
+                for (size_t j = i; j-- > 0;) {
+                    const SyntaxToken *p = &tokens->data[j];
+                    if (def_is(source, p, ")")) parens--;
+                    else if (def_is(source, p, "(")) parens++;
+                    else if (def_is(source, p, ";") || def_is(source, p, "}") || def_is(source, p, "{")) break;
+                }
+                if (parens <= 0) continue;
+                scope = 1;
+            }
+            found.push(i);
+            depths.push(scope);
+        }
+    }
+    for (size_t k = found.length; k-- > 0;) def_item_token(list, source, &tokens->data[found.data[k]], DEF_K_VARIABLE, 1);
+    found.free();
+    depths.free();
+}
+
+// The type named by a declaration whose declarator is at `line:column`:
+// `Point *p` -> Point, `vec::Vec<int> v` -> Vec, `struct S s` -> S.
+static char *def_declared_type(const char *text, size_t line, size_t column, char **module) {
+    vec::Vec<SyntaxToken> tokens = def_tokens(text);
+    char *type = null;
+    for (size_t i = 0; i < tokens.length; i++) {
+        if (tokens.data[i].line != line || tokens.data[i].column != column) continue;
+        size_t j = i;
+        while (j > 0) {
+            const SyntaxToken *p = &tokens.data[j - 1];
+            if (def_is(text, p, "*") || def_is(text, p, "&") || def_is(text, p, "const") ||
+                def_is(text, p, "volatile") || def_is(text, p, "restrict")) {
+                j--;
+            } else if (def_is(text, p, ">")) {
+                int angle = 0;
+                while (j > 0) {
+                    j--;
+                    if (def_is(text, &tokens.data[j], ">")) angle++;
+                    else if (def_is(text, &tokens.data[j], "<") && --angle == 0) break;
+                }
+            } else break;
+        }
+        if (j > 0 && tokens.data[j - 1].kind == 3) {
+            const SyntaxToken *t = &tokens.data[j - 1];
+            if (!def_is(text, t, "auto")) {
+                type = string::ndup(text + t->start, t->length);
+                size_t first = j - 1;
+                while (first >= 2 && def_is(text, &tokens.data[first - 1], "::") &&
+                       tokens.data[first - 2].kind == 3) first -= 2;
+                if (first < j - 1) {
+                    const SyntaxToken *begin = &tokens.data[first];
+                    const SyntaxToken *end = &tokens.data[j - 3];
+                    char *qualifier = string::ndup(text + begin->start, end->start + end->length - begin->start);
+                    vec::Vec<DefImport> imports = def_imports(text);
+                    *module = def_expand_alias(&imports, qualifier);
+                    def_imports_free(&imports);
+                    z::free(qualifier);
+                }
+            }
+        }
+        break;
+    }
+    tokens.free();
+    return type;
+}
+
+// The owner type of the method whose body contains token `cursor`
+// (`Point::norm(...) {` -> Point), for `self`.
+static char *def_method_owner(const char *source, const vec::Vec<SyntaxToken> *tokens, size_t cursor) {
+    char *owner = null;
+    for (size_t i = 2; i + 1 < cursor && i + 1 < tokens->length; i++) {
+        const SyntaxToken *t = &tokens->data[i];
+        if (t->kind != 3 || !def_is(source, &tokens->data[i - 1], "::") || !def_is(source, &tokens->data[i + 1], "(")) continue;
+        const SyntaxToken *type = &tokens->data[i - 2];
+        if (type->kind != 3) continue;
+        size_t k = i - 2;
+        while (k >= 2 && def_is(source, &tokens->data[k - 1], "::") && tokens->data[k - 2].kind == 3) k -= 2;
+        if (k == 0) continue;
+        const SyntaxToken *before = &tokens->data[k - 1];
+        if (!((before->kind == 3 && def_not_declarator_keyword(source, before)) || def_is(source, before, "*") ||
+              def_is(source, before, ">") || def_is(source, before, ")"))) continue;
+        if (owner) z::free(owner);
+        owner = string::ndup(source + type->start, type->length);
+    }
+    return owner;
+}
+
+static void def_collect_owner(const DefWorkspace *ws, const char *path, const char *source, const char *owner,
+                              const char *module, int instance, DefItems *list) {
+    if (!module) def_collect(source, owner, instance, list);
+    for (size_t i = 0; i < ws->files.length; i++) {
+        const DefFile *file = &ws->files.data[i];
+        if (module ? def_ns_matches(ws, file->ns, module, 0) : string::cmp(file->path, path) != 0) {
+            def_collect(file->text, owner, instance, list);
+        }
+    }
+}
+
+// Completion candidates at byte `offset`: module members after `alias::`,
+// fields and methods after `.`/`->`, otherwise locals, top-level names,
+// imports and keywords. Release with def_items_free.
+DefItems find_completions(const char *path, const char *source, size_t offset, const ProjectConfig *cfg,
+                          const char **open_paths, const char **open_texts, size_t num_open) {
+    DefItems list = {};
+    size_t length = string::len(source);
+    if (offset > length) offset = length;
+    size_t start = offset;
+    while (start > 0 && def_ident_char(source[start - 1])) start--;
+    vec::Vec<DefImport> imports = def_imports(source);
+    DefWorkspace ws;
+    def_workspace_init(&ws, cfg, open_paths, open_texts, num_open);
+    vec::Vec<SyntaxToken> tokens = def_tokens(source);
+    size_t cursor = 0;
+    while (cursor < tokens.length && tokens.data[cursor].start < start) cursor++;
+
+    size_t before = start;
+    while (before > 0 && (source[before - 1] == ' ' || source[before - 1] == '\t')) before--;
+    if (before >= 2 && source[before - 1] == ':' && source[before - 2] == ':') {
+        size_t qend = before - 2;
+        size_t qstart = qend;
+        while (1) {
+            while (qstart > 0 && def_ident_char(source[qstart - 1])) qstart--;
+            if (qstart >= 2 && source[qstart - 1] == ':' && source[qstart - 2] == ':' && qstart - 2 > 0 &&
+                def_ident_char(source[qstart - 3])) {
+                qstart -= 2;
+                continue;
+            }
+            break;
+        }
+        char *qualifier = string::ndup(source + qstart, qend - qstart);
+        if (*qualifier && string::cmp(qualifier, "c") != 0) {
+            char *ns = def_expand_alias(&imports, qualifier);
+            int module = 0;
+            for (size_t i = 0; i < ws.files.length; i++) {
+                const DefFile *f = &ws.files.data[i];
+                if (def_ns_matches(&ws, f->ns, ns, 0)) {
+                    def_collect(f->text, null, 0, &list);
+                    module = 1;
+                }
+            }
+            // Submodules: `z::` offers `io`, `str`, ...
+            size_t nlen = string::len(ns);
+            for (size_t i = 0; i < ws.files.length; i++) {
+                const char *fns = ws.files.data[i].ns;
+                for (int pass = 0; pass < 2; pass++) {
+                    const char *rest = fns;
+                    if (pass == 1) {
+                        if (!ws.project_ns) break;
+                        size_t plen = string::len(ws.project_ns);
+                        if (string::ncmp(fns, ws.project_ns, plen) != 0 || fns[plen] != ':') break;
+                        rest = fns + plen + 2;
+                    }
+                    if (string::ncmp(rest, ns, nlen) == 0 && rest[nlen] == ':' && rest[nlen + 1] == ':') {
+                        const char *sub = rest + nlen + 2;
+                        size_t n = 0;
+                        while (sub[n] && sub[n] != ':') n++;
+                        def_item_add(&list, sub, n, DEF_K_MODULE, null);
+                        module = 1;
+                    }
+                }
+            }
+            if (!module) {
+                const char *last = qualifier;
+                for (const char *p = qualifier; *p; p++) if (p[0] == ':' && p[1] == ':') last = p + 2;
+                def_collect_owner(&ws, path, source, last, null, 0, &list);
+            }
+            z::free(ns);
+        }
+        z::free(qualifier);
+    } else if (before > 0 && (source[before - 1] == '.' || (before > 1 && source[before - 1] == '>' && source[before - 2] == '-'))) {
+        size_t rend = source[before - 1] == '.' ? before - 1 : before - 2;
+        while (rend > 0 && (source[rend - 1] == ' ' || source[rend - 1] == '\t')) rend--;
+        // `a[i].` completes like `a.`.
+        if (rend > 0 && source[rend - 1] == ']') {
+            int depth = 0;
+            while (rend > 0) {
+                rend--;
+                if (source[rend] == ']') depth++;
+                else if (source[rend] == '[' && --depth == 0) break;
+            }
+        }
+        size_t rstart = rend;
+        while (rstart > 0 && def_ident_char(source[rstart - 1])) rstart--;
+        char *owner = null;
+        char *module = null;
+        if (rstart < rend) {
+            if (rend - rstart == 4 && string::ncmp(source + rstart, "self", 4) == 0) {
+                owner = def_method_owner(source, &tokens, cursor);
+            } else {
+                DefLocation found;
+                if (find_definition(path, source, rstart, cfg, open_paths, open_texts, num_open, &found)) {
+                    char *text = string::cmp(found.path, path) == 0 ? string::dup(source)
+                                 : def_file_text(open_paths, open_texts, num_open, found.path);
+                    if (text) {
+                        owner = def_declared_type(text, found.line, found.column, &module);
+                        z::free(text);
+                    }
+                    def_location_free(&found);
+                }
+            }
+        }
+        if (owner) {
+            def_collect_owner(&ws, path, source, owner, module, 1, &list);
+            z::free(owner);
+        }
+        if (module) z::free(module);
+    } else {
+        def_collect_locals(source, &tokens, cursor, &list);
+        def_collect(source, null, 0, &list);
+        const char *own_ns = null;
+        for (size_t i = 0; i < ws.files.length; i++) {
+            if (string::cmp(ws.files.data[i].path, path) == 0) own_ns = ws.files.data[i].ns;
+        }
+        for (size_t i = 0; own_ns && i < ws.files.length; i++) {
+            const DefFile *f = &ws.files.data[i];
+            if (string::cmp(f->path, path) != 0 && string::cmp(f->ns, own_ns) == 0) def_collect(f->text, null, 0, &list);
+        }
+        for (size_t i = 0; i < imports.length; i++) {
+            const char *alias = imports.data[i].alias;
+            if (string::cmp(alias, "::") == 0) {
+                for (size_t j = 0; j < ws.files.length; j++) {
+                    const DefFile *f = &ws.files.data[j];
+                    if (def_ns_matches(&ws, f->ns, imports.data[i].ns, 0)) def_collect(f->text, null, 0, &list);
+                }
+            } else {
+                def_item_add(&list, alias, string::len(alias), DEF_K_MODULE, string::dup(imports.data[i].ns));
+            }
+        }
+        const char *words[] = {"if", "else", "for", "while", "do", "switch", "case", "default", "break",
+                               "continue", "return", "goto", "sizeof", "struct", "union", "enum", "typedef",
+                               "const", "static", "extern", "inline", "void", "char", "short", "int", "long",
+                               "float", "double", "signed", "unsigned", "bool", "str", "auto", "null", "true", "false",
+                               "import", "using", "cdep", "cextern", "defer", "implicit", "generic", "interface", "result",
+                               "option", "ok", "err", "self", "test", "expect", "size_t"};
+        for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+            def_item_add(&list, words[i], string::len(words[i]), DEF_K_KEYWORD, null);
+        }
+    }
+    tokens.free();
+    def_workspace_free(&ws);
+    def_imports_free(&imports);
+    return list;
+}

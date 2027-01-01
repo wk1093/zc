@@ -1,0 +1,13 @@
+[bindgen]
+module = z::cctype
+headers = ctype.h
+
+include_dirs =
+
+defines =
+
+allow =
+
+deny = isalnum_l,isalpha_l,iscntrl_l,isdigit_l,islower_l,isgraph_l,isprint_l,ispunct_l,isspace_l,isupper_l,isxdigit_l,isblank_l,__tolower_l,tolower_l,__toupper_l,toupper_l,newlocale,duplocale,freelocale,uselocale,localeconv
+
+prepend_comment = true

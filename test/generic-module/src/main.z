@@ -1,0 +1,24 @@
+import z::io;
+import coll;
+
+cdep "stdio.h";
+
+long add(long acc, int v) { return acc + v; }
+
+int c::main() {
+    coll::Stack<int> s = coll::range(5);
+    coll::Stack<char *> w = {};
+    w.push("a");
+    w.push("b");
+    c::printf("%d %d\n", s.size(), coll::total_size(&s, &s));
+    c::printf("%ld\n", s.fold<long>(100, add));
+    c::printf("%s %d\n", w.pop(), s.pop());
+    c::printf("%d %f\n", coll::clamp(15, 0, 10), coll::clamp<double>(-1, 0.5, 2));
+    coll::Stack<double> d = coll::Stack<double>::of(1.5, 2.5);
+    int n = d.size();
+    c::printf("%d %g %d\n", n, d.pop(), coll::Pair::new(3, 4).sum());
+    d.free();
+    s.free();
+    w.free();
+    return 0;
+}

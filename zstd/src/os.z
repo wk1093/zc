@@ -1,0 +1,212 @@
+/// @file
+/// @brief Facts about the operating system and machine the program runs on.
+///
+/// Platform names, CPU count, page size, host name and the conventions that differ between
+/// systems (executable and shared library names, path list separators), so programs don't
+/// need `#ifdef` for them.
+///
+/// ```c
+/// io::println("{} on {} with {} CPUs", os::name(), os::arch(), os::cpu_count());
+/// char *lib = os::dylib_name("m");   // "libm.so", "libm.dylib" or "m.dll"
+/// ```
+ns z::os;
+
+import z;
+import cstring;
+cdep "stdlib.h";
+#ifdef _WIN32
+cdep "windows.h";
+cdep "process.h";
+#else
+cdep "unistd.h";
+cdep "errno.h";
+cdep "string.h";
+#endif
+
+/// @brief The operating system: `"linux"`, `"macos"`, `"windows"`, `"freebsd"`, `"openbsd"`,
+/// `"netbsd"`, `"android"`, `"emscripten"` or `"unknown"`.
+const char *name() {
+#if defined(_WIN32)
+    return "windows";
+#elif defined(__ANDROID__)
+    return "android";
+#elif defined(__linux__)
+    return "linux";
+#elif defined(__APPLE__)
+    return "macos";
+#elif defined(__FreeBSD__)
+    return "freebsd";
+#elif defined(__OpenBSD__)
+    return "openbsd";
+#elif defined(__NetBSD__)
+    return "netbsd";
+#elif defined(__EMSCRIPTEN__)
+    return "emscripten";
+#else
+    return "unknown";
+#endif
+}
+
+/// @brief The operating system family: `"windows"` or `"unix"`.
+const char *family() {
+#ifdef _WIN32
+    return "windows";
+#else
+    return "unix";
+#endif
+}
+
+/// @brief The CPU architecture: `"x86_64"`, `"x86"`, `"aarch64"`, `"arm"`, `"riscv64"`,
+/// `"riscv32"`, `"powerpc64"`, `"wasm32"` or `"unknown"`.
+const char *arch() {
+#if defined(__x86_64__) || defined(_M_X64)
+    return "x86_64";
+#elif defined(__i386__) || defined(_M_IX86)
+    return "x86";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    return "aarch64";
+#elif defined(__arm__) || defined(_M_ARM)
+    return "arm";
+#elif defined(__riscv) && __riscv_xlen == 64
+    return "riscv64";
+#elif defined(__riscv)
+    return "riscv32";
+#elif defined(__powerpc64__)
+    return "powerpc64";
+#elif defined(__wasm32__)
+    return "wasm32";
+#else
+    return "unknown";
+#endif
+}
+
+/// @brief `1` on Windows, `0` elsewhere.
+int is_windows() {
+#ifdef _WIN32
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+/// @brief The number of CPUs available to the process (at least 1).
+int cpu_count() {
+#ifdef _WIN32
+    c::SYSTEM_INFO info;
+    c::GetSystemInfo(&info);
+    int n = (int)info.dwNumberOfProcessors;
+#else
+    int n = (int)c::sysconf(c::_SC_NPROCESSORS_ONLN);
+#endif
+    return n > 0 ? n : 1;
+}
+
+/// @brief The size of a virtual memory page in bytes.
+size_t page_size() {
+#ifdef _WIN32
+    c::SYSTEM_INFO info;
+    c::GetSystemInfo(&info);
+    return (size_t)info.dwPageSize;
+#else
+    long n = c::sysconf(c::_SC_PAGESIZE);
+    return n > 0 ? (size_t)n : 4096;
+#endif
+}
+
+/// @brief The id of the current process.
+long pid() {
+#ifdef _WIN32
+    return (long)c::GetCurrentProcessId();
+#else
+    return (long)c::getpid();
+#endif
+}
+
+/// @brief The machine's host name (release with `z::free`).
+result<char *> hostname() {
+    char buf[256];
+#ifdef _WIN32
+    c::DWORD n = sizeof(buf);
+    if (!c::GetComputerNameA(buf, &n)) return err("cannot read the computer name");
+#else
+    if (c::gethostname(buf, sizeof(buf)) != 0) return err(c::strerror(errno));
+    buf[sizeof(buf) - 1] = 0;
+#endif
+    size_t len = cstring::strlen(buf);
+    char *out = (char *)z::malloc(len + 1);
+    cstring::memcpy(out, buf, len + 1);
+    return ok(out);
+}
+
+/// @brief The separator between directories in a path: `'\\'` on Windows, `'/'` elsewhere.
+char path_separator() {
+#ifdef _WIN32
+    return '\\';
+#else
+    return '/';
+#endif
+}
+
+/// @brief The separator between entries of a path list such as `PATH`: `';'` on Windows,
+/// `':'` elsewhere.
+char path_list_separator() {
+#ifdef _WIN32
+    return ';';
+#else
+    return ':';
+#endif
+}
+
+/// @brief The line ending text files conventionally use: `"\r\n"` on Windows, `"\n"` elsewhere.
+const char *line_ending() {
+#ifdef _WIN32
+    return "\r\n";
+#else
+    return "\n";
+#endif
+}
+
+/// @brief The file name suffix of executables: `".exe"` on Windows, `""` elsewhere.
+const char *exe_suffix() {
+#ifdef _WIN32
+    return ".exe";
+#else
+    return "";
+#endif
+}
+
+/// @brief The file name suffix of shared libraries: `".dll"`, `".dylib"` or `".so"`.
+const char *dylib_suffix() {
+#if defined(_WIN32)
+    return ".dll";
+#elif defined(__APPLE__)
+    return ".dylib";
+#else
+    return ".so";
+#endif
+}
+
+/// @brief The file name prefix of shared libraries: `""` on Windows, `"lib"` elsewhere.
+const char *dylib_prefix() {
+#ifdef _WIN32
+    return "";
+#else
+    return "lib";
+#endif
+}
+
+/// @brief The platform's file name for the shared library `base`, such as `"libm.so"` for
+/// `"m"` (release with `z::free`).
+/// @param base Library name without prefix or suffix.
+char *dylib_name(const char *base) {
+    const char *pre = dylib_prefix();
+    const char *suf = dylib_suffix();
+    size_t a = cstring::strlen(pre);
+    size_t b = cstring::strlen(base);
+    size_t s = cstring::strlen(suf);
+    char *out = (char *)z::malloc(a + b + s + 1);
+    cstring::memcpy(out, pre, a);
+    cstring::memcpy(out + a, base, b);
+    cstring::memcpy(out + a + b, suf, s + 1);
+    return out;
+}

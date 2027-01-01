@@ -1,0 +1,1070 @@
+ns zc::mangle;
+
+import z;
+import z::io;
+import z::string;
+
+using namespace z;
+
+// Thing types
+#Xdefine THING_FUNCTION 0
+#Xdefine THING_STRUCT   1
+#Xdefine THING_MACRO    2
+#Xdefine THING_TYPE     3
+#Xdefine THING_VAR      4
+#Xdefine THING_TYPEDEF  5
+
+// Mangler mode
+#define MANGLE_FUNCTION 0
+#define MANGLE_STRUCT   1
+
+// Forward declarations (Thing is self-referential)
+struct Namespace;
+struct Thing;
+
+struct Namespace {
+    char  **parts;
+    size_t  num_parts;
+};
+
+struct Thing {
+    int        type;
+    char      *strg;
+    Namespace *ns;
+    Thing     *thing;
+    Thing    **things;
+    size_t     num_things;
+};
+
+// ---- StrBuf: growable string builder ----
+
+struct StrBuf {
+    char  *data;
+    size_t len;
+    size_t cap;
+};
+
+void StrBuf::init() {
+    self->cap  = 64;
+    self->len  = 0;
+    self->data = (char *)z::malloc(self->cap);
+    if (self->data) self->data[0] = '\0';
+}
+
+void StrBuf::reset() {
+    self->len = 0;
+    if (self->data) self->data[0] = '\0';
+}
+
+void StrBuf::drop() {
+    if (self->data) { z::free(self->data); self->data = null; }
+    self->len = 0;
+    self->cap = 0;
+}
+
+void StrBuf::push(const char *s) {
+    if (!s || !*s) return;
+    size_t slen = string::len(s);
+    if (self->len + slen + 1 > self->cap) {
+        size_t new_cap = (self->len + slen + 1) * 2;
+        char *nd = (char *)z::realloc(self->data, new_cap);
+        if (!nd) return;
+        self->data = nd;
+        self->cap  = new_cap;
+    }
+    string::mem_copy(self->data + self->len, s, slen + 1);
+    self->len += slen;
+}
+
+void StrBuf::push_n(const char *s, size_t n) {
+    if (!n) return;
+    if (self->len + n + 1 > self->cap) {
+        size_t new_cap = (self->len + n + 1) * 2;
+        char *nd = (char *)z::realloc(self->data, new_cap);
+        if (!nd) return;
+        self->data = nd;
+        self->cap  = new_cap;
+    }
+    string::mem_copy(self->data + self->len, s, n);
+    self->len += n;
+    self->data[self->len] = '\0';
+}
+
+void StrBuf::push_char(char c) {
+    if (self->len + 2 > self->cap) {
+        size_t new_cap = self->cap * 2 + 4;
+        char *nd = (char *)z::realloc(self->data, new_cap);
+        if (!nd) return;
+        self->data = nd;
+        self->cap  = new_cap;
+    }
+    self->data[self->len++] = c;
+    self->data[self->len]   = '\0';
+}
+
+void StrBuf::push_size(size_t n) {
+    char tmp[32];
+    io::format(tmp, sizeof(tmp), "%zu", n);
+    self.push(tmp);
+}
+
+// Take ownership of the buffer contents; caller must free.
+char *StrBuf::take() {
+    char *out  = self->data;
+    self->data = null;
+    self->len  = 0;
+    self->cap  = 0;
+    return out;
+}
+
+const char *StrBuf::as_str() {
+    return self->data ? self->data : "";
+}
+
+// ---- Namespace ----
+
+Namespace *ns_new(const char *s) {
+    Namespace *ns = (Namespace *)z::calloc(1, sizeof(Namespace));
+    if (!ns) return null;
+    if (!s || !*s) return ns;
+
+    size_t count = 1;
+    const char *p = s;
+    while (*p) {
+        if (p[0] == ':' && p[1] == ':') { count++; p += 2; }
+        else p++;
+    }
+
+    ns->parts = (char **)z::malloc(count * sizeof(char *));
+    if (!ns->parts) { z::free(ns); return null; }
+
+    size_t idx = 0;
+    const char *start = s;
+    p = s;
+    while (1) {
+        if (*p == '\0' || (p[0] == ':' && p[1] == ':')) {
+            size_t len = (size_t)(p - start);
+            ns->parts[idx] = (char *)z::malloc(len + 1);
+            if (ns->parts[idx]) {
+                string::mem_copy(ns->parts[idx], start, len);
+                ns->parts[idx][len] = '\0';
+            }
+            idx++;
+            if (*p == '\0') break;
+            p += 2; start = p;
+        } else {
+            p++;
+        }
+    }
+    ns->num_parts = idx;
+    return ns;
+}
+
+Namespace *ns_from_parts(const char **parts, size_t count) {
+    Namespace *ns = (Namespace *)z::calloc(1, sizeof(Namespace));
+    if (!ns) return null;
+    if (!count) return ns;
+    ns->parts = (char **)z::malloc(count * sizeof(char *));
+    if (!ns->parts) { z::free(ns); return null; }
+    for (size_t i = 0; i < count; i++) {
+        ns->parts[i] = string::dup(parts[i] ? parts[i] : "");
+    }
+    ns->num_parts = count;
+    return ns;
+}
+
+void ns_free(Namespace *ns) {
+    if (!ns) return;
+    for (size_t i = 0; i < ns->num_parts; i++) {
+        if (ns->parts[i]) z::free(ns->parts[i]);
+    }
+    if (ns->parts) z::free(ns->parts);
+    z::free(ns);
+}
+
+Namespace *ns_clone(const Namespace *ns) {
+    if (!ns) return null;
+    return ns_from_parts((const char **)ns->parts, ns->num_parts);
+}
+
+// Build a new namespace by appending one part to an existing one.
+Namespace *ns_append(const Namespace *base, const char *extra) {
+    size_t count = (base ? base->num_parts : 0) + 1;
+    char **parts = (char **)z::malloc(count * sizeof(char *));
+    if (!parts) return null;
+    for (size_t i = 0; base && i < base->num_parts; i++) {
+        parts[i] = string::dup(base->parts[i]);
+    }
+    parts[count - 1] = string::dup(extra);
+    Namespace *result = (Namespace *)z::calloc(1, sizeof(Namespace));
+    if (!result) { z::free(parts); return null; }
+    result->parts = parts;
+    result->num_parts = count;
+    return result;
+}
+
+char *ns_to_str(const Namespace *ns) {
+    if (!ns || !ns->num_parts) return string::dup("");
+    StrBuf buf; buf.init();
+    for (size_t i = 0; i < ns->num_parts; i++) {
+        if (i) buf.push("::");
+        buf.push(ns->parts[i]);
+    }
+    return buf.take();
+}
+
+int ns_equal(const Namespace *a, const Namespace *b) {
+    if (!a && !b) return 1;
+    if (!a || !b) return 0;
+    if (a->num_parts != b->num_parts) return 0;
+    for (size_t i = 0; i < a->num_parts; i++) {
+        if (string::cmp(a->parts[i], b->parts[i]) != 0) return 0;
+    }
+    return 1;
+}
+
+// ---- Thing ----
+
+Thing *thing_new(int type, const char *strg, Namespace *ns) {
+    Thing *t = (Thing *)z::calloc(1, sizeof(Thing));
+    if (!t) return null;
+    t->type = type;
+    t->strg = string::dup(strg ? strg : "");
+    t->ns   = ns;
+    return t;
+}
+
+void thing_free(Thing *t) {
+    if (!t) return;
+    if (t->strg) z::free(t->strg);
+    thing_free(t->thing);
+    for (size_t i = 0; i < t->num_things; i++) {
+        thing_free(t->things[i]);
+    }
+    if (t->things) z::free(t->things);
+    z::free(t);
+}
+
+void thing_add_child(Thing *parent, Thing *child) {
+    size_t n = parent->num_things + 1;
+    Thing **arr = (Thing **)z::realloc(parent->things, n * sizeof(Thing *));
+    if (!arr) return;
+    parent->things = arr;
+    parent->things[parent->num_things++] = child;
+}
+
+Thing *thing_clone(const Thing *t) {
+    if (!t) return null;
+    Thing *out = (Thing *)z::calloc(1, sizeof(Thing));
+    if (!out) return null;
+    out->type  = t->type;
+    out->strg  = string::dup(t->strg ? t->strg : "");
+    out->ns    = ns_clone(t->ns);
+    out->thing = thing_clone(t->thing);
+    if (t->num_things) {
+        out->things = (Thing **)z::malloc(t->num_things * sizeof(Thing *));
+        if (out->things) {
+            for (size_t i = 0; i < t->num_things; i++) {
+                out->things[i] = thing_clone(t->things[i]);
+            }
+        }
+        out->num_things = t->num_things;
+    }
+    return out;
+}
+
+char *thing_get_zname(const Thing *t) {
+    if (!t) return string::dup("");
+    if (!t->ns || !t->ns->num_parts) {
+        return string::dup(t->strg ? t->strg : "");
+    }
+    StrBuf buf; buf.init();
+    for (size_t i = 0; i < t->ns->num_parts; i++) {
+        buf.push(t->ns->parts[i]);
+        buf.push("::");
+    }
+    buf.push(t->strg ? t->strg : "");
+    return buf.take();
+}
+
+// ---- Mangler ----
+
+struct Mangler {
+    int   mangle_mode;
+    char *last_ns_encoded;
+};
+
+Mangler *mangler_new() {
+    Mangler *m = (Mangler *)z::calloc(1, sizeof(Mangler));
+    m->mangle_mode    = MANGLE_FUNCTION;
+    m->last_ns_encoded = null;
+    return m;
+}
+
+void mangler_free(Mangler *m) {
+    if (!m) return;
+    if (m->last_ns_encoded) z::free(m->last_ns_encoded);
+    z::free(m);
+}
+
+void Mangler::drop() {
+    if (self->last_ns_encoded) { z::free(self->last_ns_encoded); self->last_ns_encoded = null; }
+}
+
+// Encode N{ns}_ prefix + {prefix}{len}{name}.  Returns heap string.
+char *Mangler::basic_mangle(const char *name, const char *prefix, const Namespace *ns) {
+    StrBuf buf; buf.init();
+    if (ns && ns->num_parts) {
+        StrBuf ns_buf; ns_buf.init();
+        for (size_t i = 0; i < ns->num_parts; i++) {
+            ns_buf.push_size(string::len(ns->parts[i]));
+            ns_buf.push(ns->parts[i]);
+        }
+        if (self->last_ns_encoded && string::cmp(self->last_ns_encoded, ns_buf.as_str()) == 0) {
+            buf.push("N_");
+            ns_buf.drop();
+        } else {
+            if (self->last_ns_encoded) z::free(self->last_ns_encoded);
+            self->last_ns_encoded = ns_buf.take();
+            buf.push("N");
+            buf.push(self->last_ns_encoded);
+            buf.push("_");
+        }
+    }
+    buf.push(prefix);
+    buf.push_size(string::len(name));
+    buf.push(name);
+    return buf.take();
+}
+
+// Forward declarations for mutual recursion
+char *Mangler::mangle_internal(const Thing *t);
+
+char *Mangler::mangle_type(const Thing *t) {
+    if (!t) return string::dup("v");
+    const char *strg = t->strg;
+    StrBuf buf; buf.init();
+
+    // Native C type: c::Name or __zc_native__Name or __zc_native_<hex>__Name
+    if (string::ncmp(strg, "c::", 3) == 0) {
+        char *enc = self.basic_mangle(strg + 3, "N", null);
+        buf.push("Y"); buf.push(enc); z::free(enc);
+        return buf.take();
+    }
+    if (string::ncmp(strg, "__zc_native__", 13) == 0) {
+        char *enc = self.basic_mangle(strg + 13, "N", null);
+        buf.push("Y"); buf.push(enc); z::free(enc);
+        return buf.take();
+    }
+    if (string::ncmp(strg, "__zc_native_", 12) == 0) {
+        // skip hex digits then __
+        const char *p = strg + 12;
+        while (*p && *p != '_') p++;
+        if (p[0] == '_' && p[1] == '_') {
+            char *enc = self.basic_mangle(p + 2, "N", null);
+            buf.push("Y"); buf.push(enc); z::free(enc);
+            return buf.take();
+        }
+    }
+
+    if (string::cmp(strg, "*") == 0) {
+        buf.push("Q"); char *inner = self.mangle_internal(t->thing); buf.push(inner); z::free(inner);
+        return buf.take();
+    }
+    if (string::cmp(strg, "const") == 0) {
+        buf.push("K"); char *inner = self.mangle_internal(t->thing); buf.push(inner); z::free(inner);
+        return buf.take();
+    }
+    if (string::cmp(strg, "volatile") == 0) {
+        buf.push("V"); char *inner = self.mangle_internal(t->thing); buf.push(inner); z::free(inner);
+        return buf.take();
+    }
+    if (string::cmp(strg, "unsigned") == 0) {
+        buf.push("U"); char *inner = self.mangle_internal(t->thing); buf.push(inner); z::free(inner);
+        return buf.take();
+    }
+    if (string::cmp(strg, "restrict") == 0) {
+        buf.drop();
+        return t->thing ? self.mangle_internal(t->thing) : string::dup("");
+    }
+    if (string::cmp(strg, "...") == 0) { buf.drop(); return string::dup("z"); }
+    if (string::cmp(strg, "result") == 0) {
+        buf.push("R"); char *inner = t->thing ? self.mangle_internal(t->thing) : string::dup("v");
+        buf.push(inner); z::free(inner); return buf.take();
+    }
+    if (string::cmp(strg, "slice") == 0) {
+        buf.push("L"); char *inner = t->thing ? self.mangle_internal(t->thing) : string::dup("v");
+        buf.push(inner); z::free(inner); return buf.take();
+    }
+    if (string::cmp(strg, "fn") == 0) {
+        buf.push("X");
+        char *ret = t->thing ? self.mangle_internal(t->thing) : string::dup("v");
+        buf.push(ret); z::free(ret);
+        buf.push("P");
+        for (size_t i = 0; i < t->num_things; i++) {
+            char *inner = self.mangle_internal(t->things[i]);
+            buf.push(inner);
+            z::free(inner);
+        }
+        buf.push("E");
+        return buf.take();
+    }
+    if (string::cmp(strg, "tuple") == 0) {
+        buf.push("W");
+        for (size_t i = 0; i < t->num_things; i++) {
+            char *inner = self.mangle_internal(t->things[i]);
+            buf.push(inner);
+            z::free(inner);
+        }
+        buf.push("E");
+        return buf.take();
+    }
+    if (string::cmp(strg, "option") == 0) {
+        buf.push("O"); char *inner = t->thing ? self.mangle_internal(t->thing) : string::dup("v");
+        buf.push(inner); z::free(inner); return buf.take();
+    }
+
+    // Array types: "[n]" or "[]"
+    size_t slen = string::len(strg);
+    if (slen >= 2 && strg[0] == '[' && strg[slen - 1] == ']') {
+        char *inner = t->thing ? self.mangle_internal(t->thing) : string::dup("v");
+        if (self->mangle_mode == MANGLE_STRUCT && slen > 2) {
+            buf.push("B");
+            char dim[64];
+            size_t dlen = slen - 2; if (dlen > 62) dlen = 62;
+            string::copy_n(dim, strg + 1, dlen); dim[dlen] = '\0';
+            buf.push(dim);
+        } else if (self->mangle_mode == MANGLE_STRUCT) {
+            buf.push("A");
+        } else {
+            buf.push("Q"); // array decays to pointer in function context
+        }
+        buf.push(inner); z::free(inner);
+        return buf.take();
+    }
+
+    // Built-in types
+    if (string::cmp(strg, "int") == 0)         { buf.drop(); return string::dup("i"); }
+    if (string::cmp(strg, "float") == 0)       { buf.drop(); return string::dup("f"); }
+    if (string::cmp(strg, "double") == 0)      { buf.drop(); return string::dup("d"); }
+    if (string::cmp(strg, "char") == 0)        { buf.drop(); return string::dup("c"); }
+    if (string::cmp(strg, "void") == 0)        { buf.drop(); return string::dup("v"); }
+    if (string::cmp(strg, "long") == 0)        { buf.drop(); return string::dup("l"); }
+    if (string::cmp(strg, "long long") == 0)   { buf.drop(); return string::dup("x"); }
+    if (string::cmp(strg, "long double") == 0) { buf.drop(); return string::dup("g"); }
+    if (string::cmp(strg, "short") == 0)       { buf.drop(); return string::dup("s"); }
+    if (string::cmp(strg, "bool") == 0)        { buf.drop(); return string::dup("b"); }
+    if (string::cmp(strg, "_Bool") == 0)       { buf.drop(); return string::dup("b"); }
+    if (string::cmp(strg, "va_list") == 0)     { buf.drop(); return string::dup("j"); }
+
+    // Namespace-qualified struct type reference
+    if (t->ns) {
+        char *ref = self.basic_mangle(strg, "S", t->ns);
+        buf.push("T"); buf.push(ref); z::free(ref);
+        return buf.take();
+    }
+
+    // Plain user-defined (unqualified) type
+    buf.drop();
+    return self.basic_mangle(strg, "T", null);
+}
+
+char *Mangler::mangle_function(const Thing *t) {
+    StrBuf buf; buf.init();
+    char *base = self.basic_mangle(t->strg, "F", t->ns);
+    buf.push(base); z::free(base);
+    if (t->thing) { char *ret = self.mangle_internal(t->thing); buf.push(ret); z::free(ret); }
+    buf.push("P");
+    for (size_t i = 0; i < t->num_things; i++) {
+        char *arg = self.mangle_internal(t->things[i]); buf.push(arg); z::free(arg);
+    }
+    buf.push("E");
+    return buf.take();
+}
+
+char *Mangler::mangle_struct(const Thing *t) {
+    StrBuf buf; buf.init();
+    char *base = self.basic_mangle(t->strg, "S", t->ns);
+    buf.push(base); z::free(base);
+    if (self->mangle_mode == MANGLE_STRUCT) {
+        for (size_t i = 0; i < t->num_things; i++) {
+            char *m = self.mangle_internal(t->things[i]); buf.push(m); z::free(m);
+        }
+    }
+    buf.push("E");
+    return buf.take();
+}
+
+char *Mangler::mangle_var(const Thing *t) {
+    if (self->mangle_mode == MANGLE_STRUCT) {
+        // struct member: type then name
+        StrBuf buf; buf.init();
+        if (t->thing) { char *ty = self.mangle_internal(t->thing); buf.push(ty); z::free(ty); }
+        size_t nlen = t->strg ? string::len(t->strg) : 0;
+        buf.push_size(nlen);
+        if (t->strg) buf.push(t->strg);
+        return buf.take();
+    }
+    // function parameter: type only
+    return t->thing ? self.mangle_internal(t->thing) : string::dup("v");
+}
+
+char *Mangler::mangle_global(const Thing *t) {
+    StrBuf buf; buf.init();
+    char *base = self.basic_mangle(t->strg, "G", t->ns);
+    buf.push(base); z::free(base);
+    // A global array keeps its dimensions (B{n}); it does not decay to a pointer.
+    const Thing *ty_thing = t->thing;
+    while (ty_thing && ty_thing->strg) {
+        size_t n = string::len(ty_thing->strg);
+        if (n < 2 || ty_thing->strg[0] != '[' || ty_thing->strg[n - 1] != ']') break;
+        if (n > 2) {
+            buf.push("B");
+            for (size_t k = 1; k + 1 < n; k++) buf.push_char(ty_thing->strg[k]);
+        }
+        else buf.push("A");
+        ty_thing = ty_thing->thing;
+    }
+    if (ty_thing) { char *ty = self.mangle_internal(ty_thing); buf.push(ty); z::free(ty); }
+    else if (ty_thing != t->thing) buf.push("v");
+    buf.push("E");
+    return buf.take();
+}
+
+char *Mangler::mangle_typedef(const Thing *t) {
+    StrBuf buf; buf.init();
+    char *base = self.basic_mangle(t->strg, "D", t->ns);
+    buf.push(base); z::free(base);
+    if (t->thing) { char *ty = self.mangle_internal(t->thing); buf.push(ty); z::free(ty); }
+    buf.push("E");
+    return buf.take();
+}
+
+char *Mangler::mangle_internal(const Thing *t) {
+    if (!t) return string::dup("v");
+    if (t->type == THING_FUNCTION) return self.mangle_function(t);
+    if (t->type == THING_STRUCT)   return self.mangle_struct(t);
+    if (t->type == THING_TYPE)     return self.mangle_type(t);
+    if (t->type == THING_VAR)      return t->ns ? self.mangle_global(t) : self.mangle_var(t);
+    if (t->type == THING_TYPEDEF)  return self.mangle_typedef(t);
+    return string::dup("");
+}
+
+// Top-level mangle: resets state and prepends "_Z".
+char *Mangler::mangle(const Thing *t) {
+    if (self->last_ns_encoded) { z::free(self->last_ns_encoded); self->last_ns_encoded = null; }
+    self->mangle_mode = (t->type == THING_STRUCT) ? MANGLE_STRUCT : MANGLE_FUNCTION;
+    StrBuf buf; buf.init();
+    buf.push("_Z");
+    char *inner = self.mangle_internal(t);
+    buf.push(inner); z::free(inner);
+    return buf.take();
+}
+
+// ---- Demangler ----
+
+struct Demangler {
+    Namespace *last_ns;
+};
+
+Demangler *demangler_new() {
+    Demangler *d = (Demangler *)z::calloc(1, sizeof(Demangler));
+    d->last_ns = null;
+    return d;
+}
+
+void demangler_free(Demangler *d) {
+    if (!d) return;
+    ns_free(d->last_ns);
+    z::free(d);
+}
+
+void Demangler::drop() {
+    ns_free(self->last_ns);
+    self->last_ns = null;
+}
+
+// Parse a decimal integer at s[*pos], advance *pos.
+static int dm_parse_int(const char *s, int slen, int *pos) {
+    int i = *pos;
+    if (i >= slen || !string::is_digit(s[i])) return -1;
+    int val = 0;
+    while (i < slen && string::is_digit(s[i])) { val = val * 10 + (s[i] - '0'); i++; }
+    *pos = i;
+    return val;
+}
+
+// Parse {len}{name} at s[*pos], return heap string.
+static char *dm_parse_name(const char *s, int slen, int *pos) {
+    int name_len = dm_parse_int(s, slen, pos);
+    if (name_len < 0 || *pos + name_len > slen) return null;
+    char *out = (char *)z::malloc((size_t)name_len + 1);
+    if (!out) return null;
+    string::mem_copy(out, s + *pos, (size_t)name_len);
+    out[name_len] = '\0';
+    *pos += name_len;
+    return out;
+}
+
+Thing *Demangler::demangle_internal(const char *s, int slen, int *pos);
+
+// Parse N{parts}_ (or N_ substitution) at *pos.
+Namespace *Demangler::parse_ns(const char *s, int slen, int *pos) {
+    int i = *pos;
+    if (i >= slen || s[i] != 'N') return null;
+    i++;
+    if (i < slen && s[i] == '_') { *pos = i + 1; return ns_clone(self->last_ns); }
+
+    // Up to 32 namespace parts (deep nesting is unusual)
+    char *parts[32];
+    size_t count = 0;
+    while (i < slen && string::is_digit(s[i]) && count < 32) {
+        parts[count] = dm_parse_name(s, slen, &i);
+        if (!parts[count]) break;
+        count++;
+    }
+    if (i < slen && s[i] == '_') i++;
+    *pos = i;
+
+    Namespace *ns = ns_from_parts((const char **)parts, count);
+    for (size_t k = 0; k < count; k++) { if (parts[k]) z::free(parts[k]); }
+
+    if (self->last_ns) ns_free(self->last_ns);
+    self->last_ns = ns_clone(ns);
+    return ns;
+}
+
+Thing *Demangler::demangle_internal(const char *s, int slen, int *pos) {
+    int i = *pos;
+    if (i >= slen) return null;
+    char ch = s[i];
+
+    // Single-letter built-in type codes
+    if (ch == 'i') { *pos = i+1; return thing_new(THING_TYPE, "int", null); }
+    if (ch == 'f') { *pos = i+1; return thing_new(THING_TYPE, "float", null); }
+    if (ch == 'd') { *pos = i+1; return thing_new(THING_TYPE, "double", null); }
+    if (ch == 'c') { *pos = i+1; return thing_new(THING_TYPE, "char", null); }
+    if (ch == 'v') { *pos = i+1; return thing_new(THING_TYPE, "void", null); }
+    if (ch == 'l') { *pos = i+1; return thing_new(THING_TYPE, "long", null); }
+    if (ch == 'x') { *pos = i+1; return thing_new(THING_TYPE, "long long", null); }
+    if (ch == 'g') { *pos = i+1; return thing_new(THING_TYPE, "long double", null); }
+    if (ch == 's') { *pos = i+1; return thing_new(THING_TYPE, "short", null); }
+    if (ch == 'b') { *pos = i+1; return thing_new(THING_TYPE, "bool", null); }
+    if (ch == 'j') { *pos = i+1; return thing_new(THING_TYPE, "va_list", null); }
+    if (ch == 'z') { *pos = i+1; return thing_new(THING_TYPE, "...", null); }
+
+    // Structural modifiers
+    if (ch == 'Q') { *pos=i+1; Thing *t=thing_new(THING_TYPE,"*",null); t->thing=self.demangle_internal(s,slen,pos); return t; }
+    if (ch == 'K') { *pos=i+1; Thing *t=thing_new(THING_TYPE,"const",null); t->thing=self.demangle_internal(s,slen,pos); return t; }
+    if (ch == 'V') { *pos=i+1; Thing *t=thing_new(THING_TYPE,"volatile",null); t->thing=self.demangle_internal(s,slen,pos); return t; }
+    if (ch == 'U') { *pos=i+1; Thing *t=thing_new(THING_TYPE,"unsigned",null); t->thing=self.demangle_internal(s,slen,pos); return t; }
+    if (ch == 'R') { *pos=i+1; Thing *t=thing_new(THING_TYPE,"result",null); t->thing=self.demangle_internal(s,slen,pos); return t; }
+    if (ch == 'O') { *pos=i+1; Thing *t=thing_new(THING_TYPE,"option",null); t->thing=self.demangle_internal(s,slen,pos); return t; }
+    if (ch == 'L') { *pos=i+1; Thing *t=thing_new(THING_TYPE,"slice",null); t->thing=self.demangle_internal(s,slen,pos); return t; }
+    if (ch == 'X') {
+        *pos = i + 1;
+        Thing *t = thing_new(THING_TYPE, "fn", null);
+        t->thing = self.demangle_internal(s, slen, pos);
+        if (*pos < slen && s[*pos] == 'P') *pos = *pos + 1;
+        while (*pos < slen && s[*pos] != 'E') {
+            int before = *pos;
+            Thing *el = self.demangle_internal(s, slen, pos);
+            if (!el || *pos == before) break;
+            thing_add_child(t, el);
+        }
+        if (*pos < slen && s[*pos] == 'E') *pos = *pos + 1;
+        return t;
+    }
+    if (ch == 'W') {
+        *pos = i + 1;
+        Thing *t = thing_new(THING_TYPE, "tuple", null);
+        while (*pos < slen && s[*pos] != 'E') {
+            int before = *pos;
+            Thing *el = self.demangle_internal(s, slen, pos);
+            if (!el || *pos == before) break;
+            thing_add_child(t, el);
+        }
+        if (*pos < slen && s[*pos] == 'E') *pos = *pos + 1;
+        return t;
+    }
+    if (ch == 'A') { *pos=i+1; Thing *t=thing_new(THING_TYPE,"[]",null); t->thing=self.demangle_internal(s,slen,pos); return t; }
+
+    if (ch == 'B') { // sized array B{dim}{elem}
+        i++; int start = i;
+        while (i < slen && string::is_digit(s[i])) i++;
+        char dim[32]; size_t dlen = (size_t)(i - start); if (dlen > 30) dlen = 30;
+        string::copy_n(dim, s + start, dlen); dim[dlen] = '\0';
+        char strg[36]; io::format(strg, sizeof(strg), "[%s]", dim);
+        *pos = i;
+        Thing *t = thing_new(THING_TYPE, strg, null);
+        t->thing = self.demangle_internal(s, slen, pos);
+        return t;
+    }
+
+    if (ch == 'Y') { // native C type: YN{len}{name}
+        i++; *pos = i;
+        if (i >= slen || s[i] != 'N') return null;
+        i++; *pos = i;
+        char *name = dm_parse_name(s, slen, &i); *pos = i;
+        if (!name) return null;
+        StrBuf buf; buf.init(); buf.push("c::"); buf.push(name); z::free(name);
+        char *full = buf.take();
+        Thing *t = thing_new(THING_TYPE, full, null); z::free(full);
+        return t;
+    }
+
+    if (ch == 'T') { // type reference
+        i++; *pos = i;
+        // Try T-N{ns}-S{name} form
+        if (i < slen && s[i] == 'N') {
+            int saved = i;
+            Namespace *ns_inner = self.parse_ns(s, slen, &i);
+            if (ns_inner && i < slen && s[i] == 'S') {
+                i++;
+                char *name = dm_parse_name(s, slen, &i); *pos = i;
+                if (name) {
+                    Thing *t = thing_new(THING_TYPE, name, ns_inner); z::free(name);
+                    return t;
+                }
+                ns_free(ns_inner);
+            } else {
+                if (ns_inner) ns_free(ns_inner);
+                i = saved;
+            }
+        }
+        // Plain T{len}{name}
+        char *name = dm_parse_name(s, slen, &i); *pos = i;
+        if (!name) return null;
+        Thing *t = thing_new(THING_TYPE, name, null); z::free(name);
+        return t;
+    }
+
+    // Namespace-prefixed kinds: F, S, G, D
+    Namespace *ns = self.parse_ns(s, slen, &i);
+    *pos = i;
+    if (i >= slen) { ns_free(ns); return null; }
+    char kind = s[i++];
+
+    if (kind == 'F') {
+        char *name = dm_parse_name(s, slen, &i); if (!name) { ns_free(ns); return null; }
+        Thing *fn = thing_new(THING_FUNCTION, name, ns); z::free(name);
+        if (i < slen && s[i] != 'P') fn->thing = self.demangle_internal(s, slen, &i);
+        if (i < slen && s[i] == 'P') i++;
+        int arg_idx = 0;
+        while (i < slen && s[i] != 'E') {
+            int before = i;
+            *pos = i;
+            Thing *arg_type = self.demangle_internal(s, slen, &i);
+            if (!arg_type || i <= before) { if (arg_type) thing_free(arg_type); break; }
+            char argname[16]; io::format(argname, sizeof(argname), "arg%d", arg_idx++);
+            Thing *arg = thing_new(THING_VAR, argname, null); arg->thing = arg_type;
+            thing_add_child(fn, arg);
+        }
+        if (i < slen && s[i] == 'E') i++;
+        *pos = i; return fn;
+    }
+
+    if (kind == 'S') {
+        char *name = dm_parse_name(s, slen, &i); if (!name) { ns_free(ns); return null; }
+        Thing *st = thing_new(THING_STRUCT, name, ns); z::free(name);
+        int mem_idx = 0;
+        while (i < slen && s[i] != 'E') {
+            int before = i;
+            *pos = i;
+            Thing *mem_type = self.demangle_internal(s, slen, &i);
+            if (!mem_type || i <= before) { if (mem_type) thing_free(mem_type); break; }
+            char memname[24];
+            if (i < slen && string::is_digit(s[i])) {
+                char *mname = dm_parse_name(s, slen, &i);
+                if (mname) {
+                    Thing *mem = thing_new(THING_VAR, mname, null); mem->thing = mem_type;
+                    thing_add_child(st, mem); z::free(mname); mem_idx++; continue;
+                }
+            }
+            io::format(memname, sizeof(memname), "member%d", mem_idx++);
+            Thing *mem = thing_new(THING_VAR, memname, null); mem->thing = mem_type;
+            thing_add_child(st, mem);
+        }
+        if (i < slen && s[i] == 'E') i++;
+        *pos = i; return st;
+    }
+
+    if (kind == 'G') {
+        char *name = dm_parse_name(s, slen, &i); if (!name) { ns_free(ns); return null; }
+        Thing *var = thing_new(THING_VAR, name, ns); z::free(name);
+        if (i < slen && s[i] != 'E') var->thing = self.demangle_internal(s, slen, &i);
+        if (i < slen && s[i] == 'E') i++;
+        *pos = i; return var;
+    }
+
+    if (kind == 'D') {
+        char *name = dm_parse_name(s, slen, &i); if (!name) { ns_free(ns); return null; }
+        Thing *td = thing_new(THING_TYPEDEF, name, ns); z::free(name);
+        if (i < slen && s[i] != 'E') td->thing = self.demangle_internal(s, slen, &i);
+        if (i < slen && s[i] == 'E') i++;
+        *pos = i; return td;
+    }
+
+    ns_free(ns);
+    return null;
+}
+
+result<zc::mangle::Thing *> demangler_demangle(Demangler *d, const char *mangled) {
+    if (!mangled || mangled[0] != '_' || mangled[1] != 'Z') {
+        return err("not a mangled symbol");
+    }
+    ns_free(d->last_ns); d->last_ns = null;
+    const char *inner = mangled + 2;
+    int slen = (int)string::len(inner);
+    int pos  = 0;
+    Thing *t = d.demangle_internal(inner, slen, &pos);
+    if (!t) return err("demangle failed");
+    if (pos != slen) { thing_free(t); return err("trailing characters in mangled symbol"); }
+    return ok(t);
+}
+
+char *native_c_type_spelling(const char *name) {
+    if (string::ncmp(name, "struct_", 7) == 0) return string::concat("struct ", name + 7);
+    if (string::ncmp(name, "union_", 6) == 0) return string::concat("union ", name + 6);
+    if (string::ncmp(name, "enum_", 5) == 0) return string::concat("enum ", name + 5);
+    return string::dup(name);
+}
+
+static char *type_predecl(const Thing *t) {
+    if (!t) return string::dup("void");
+    if (t->strg && string::ncmp(t->strg, "c::", 3) == 0) return native_c_type_spelling(t->strg + 3);
+    if (t->strg && string::cmp(t->strg, "*") == 0) {
+        char *inner = type_predecl(t->thing);
+        char *out = string::concat(inner ? inner : "void", "*");
+        if (inner) z::free(inner);
+        return out;
+    }
+    if (t->strg && string::cmp(t->strg, "const") == 0) {
+        char *inner = type_predecl(t->thing);
+        char *tmp = string::concat("const ", inner ? inner : "");
+        if (inner) z::free(inner);
+        return tmp;
+    }
+    if (t->strg && string::cmp(t->strg, "volatile") == 0) {
+        char *inner = type_predecl(t->thing);
+        char *tmp = string::concat("volatile ", inner ? inner : "");
+        if (inner) z::free(inner);
+        return tmp;
+    }
+    if (t->strg && string::cmp(t->strg, "unsigned") == 0) {
+        char *inner = type_predecl(t->thing ? t->thing : thing_new(THING_TYPE, "int", null));
+        char *tmp = string::concat("unsigned ", inner ? inner : "int");
+        if (inner) z::free(inner);
+        return tmp;
+    }
+    if (t->strg && t->strg[0] == '[') {
+        char *inner = type_predecl(t->thing);
+        char *tmp = string::concat(inner ? inner : "int", t->strg);
+        if (inner) z::free(inner);
+        return tmp;
+    }
+    if (t->strg && (string::cmp(t->strg, "result") == 0 || string::cmp(t->strg, "option") == 0)) {
+        Mangler *m = mangler_new();
+        char *code = m.mangle_type(t);
+        mangler_free(m);
+        StrBuf buf; buf.init();
+        buf.push("_Z");
+        buf.push(code ? code : "v");
+        buf.push("E");
+        if (code) z::free(code);
+        return buf.take();
+    }
+    if (t->ns) {
+        Mangler *m = mangler_new();
+        char *base = m.basic_mangle(t->strg ? t->strg : "", "S", t->ns);
+        mangler_free(m);
+        StrBuf buf; buf.init();
+        buf.push("_Z");
+        buf.push(base ? base : "");
+        buf.push("E");
+        if (base) z::free(base);
+        return buf.take();
+    }
+    return string::dup(t->strg ? t->strg : "void");
+}
+
+// The C spelling of a type, e.g. `const char*` or a mangled struct name.
+char *thing_c_type(const Thing *t) {
+    return type_predecl(t);
+}
+
+char *thing_sumtype_predecl(const Thing *t) {
+    if (!t || t->type != THING_TYPE) return null;
+    if (string::cmp(t->strg, "result") != 0 && string::cmp(t->strg, "option") != 0) return null;
+
+    char *type_id = type_predecl(t);
+    char *inner = type_predecl(t->thing);
+    if (!type_id || !inner) {
+        if (type_id) z::free(type_id);
+        if (inner) z::free(inner);
+        return null;
+    }
+    const char *value_ty = string::cmp(inner, "void") == 0 ? "void*" : inner;
+    StrBuf buf; buf.init();
+    buf.push("#ifndef ZC_SUMTYPE");
+    buf.push(type_id);
+    buf.push("\n#define ZC_SUMTYPE");
+    buf.push(type_id);
+    buf.push("\n");
+    if (string::cmp(t->strg, "result") == 0) {
+        buf.push("typedef struct { int error; const char* errmsg; ");
+        buf.push(value_ty);
+        buf.push(" val; } ");
+        buf.push(type_id);
+        buf.push(";");
+    } else {
+        buf.push("typedef struct { int has; ");
+        buf.push(value_ty);
+        buf.push(" val; } ");
+        buf.push(type_id);
+        buf.push(";");
+    }
+    buf.push("\n#endif");
+    z::free(type_id);
+    z::free(inner);
+    return buf.take();
+}
+
+char *thing_predecl(const Thing *t) {
+    if (!t) return string::dup("");
+
+    if (t->type == THING_TYPE) {
+        return type_predecl(t);
+    }
+
+    if (t->type == THING_VAR) {
+        if (t->ns) {
+            char *ty = type_predecl(t->thing);
+            Mangler *m = mangler_new();
+            char *sym = m.mangle(t);
+            mangler_free(m);
+            StrBuf buf; buf.init();
+            buf.push("extern ");
+            buf.push(ty ? ty : "int");
+            buf.push(" ");
+            buf.push(sym ? sym : "");
+            buf.push(";");
+            if (ty) z::free(ty);
+            if (sym) z::free(sym);
+            return buf.take();
+        }
+
+        char *name = string::dup((t->strg && *t->strg) ? t->strg : "arg");
+        if (t->thing && t->thing->type == THING_TYPE && t->thing->strg && string::cmp(t->thing->strg, "...") == 0) {
+            if (name) z::free(name);
+            return string::dup("...");
+        }
+        if (t->thing && t->thing->type == THING_TYPE && t->thing->strg && t->thing->strg[0] == '[') {
+            char *base = type_predecl(t->thing->thing);
+            StrBuf buf; buf.init();
+            buf.push(base ? base : "int");
+            buf.push(" ");
+            buf.push(name ? name : "arg");
+            buf.push(t->thing->strg);
+            buf.push(";");
+            if (base) z::free(base);
+            if (name) z::free(name);
+            return buf.take();
+        }
+
+        char *ty = type_predecl(t->thing);
+        StrBuf buf; buf.init();
+        buf.push(ty ? ty : "int");
+        buf.push(" ");
+        buf.push(name ? name : "arg");
+        buf.push(";");
+        if (ty) z::free(ty);
+        if (name) z::free(name);
+        return buf.take();
+    }
+
+    if (t->type == THING_FUNCTION) {
+        char *ret = type_predecl(t->thing);
+        Mangler *m = mangler_new();
+        char *sym = m.mangle(t);
+        mangler_free(m);
+        StrBuf buf; buf.init();
+        buf.push(ret ? ret : "void");
+        buf.push(" ");
+        buf.push(sym ? sym : "");
+        buf.push("(");
+        for (size_t i = 0; i < t->num_things; i++) {
+            char *arg = thing_predecl(t->things[i]);
+            if (i) buf.push(", ");
+            if (arg) {
+                size_t alen = string::len(arg);
+                if (alen > 0 && arg[alen - 1] == ';') arg[alen - 1] = '\0';
+                buf.push(arg);
+                z::free(arg);
+            }
+        }
+        buf.push(");");
+        if (ret) z::free(ret);
+        if (sym) z::free(sym);
+        return buf.take();
+    }
+
+    if (t->type == THING_STRUCT) {
+        Mangler *m = mangler_new();
+        char *base = m.basic_mangle(t->strg ? t->strg : "", "S", t->ns);
+        mangler_free(m);
+        StrBuf ident; ident.init();
+        ident.push("_Z");
+        ident.push(base ? base : "");
+        ident.push("E");
+        if (base) z::free(base);
+
+        int is_union = t->num_things > 0 && t->things[0]->strg && string::cmp(t->things[0]->strg, "@union") == 0;
+        StrBuf buf; buf.init();
+        buf.push(is_union ? "union " : "struct ");
+        buf.push(ident.as_str());
+        buf.push(" {\n");
+        for (size_t i = is_union ? 1 : 0; i < t->num_things; i++) {
+            char *member = thing_predecl(t->things[i]);
+            buf.push(member ? member : "");
+            buf.push("\n");
+            if (member) z::free(member);
+        }
+        buf.push("};\n");
+        buf.push(is_union ? "typedef union " : "typedef struct ");
+        buf.push(ident.as_str());
+        buf.push(" ");
+        buf.push(ident.as_str());
+        buf.push(";");
+        ident.drop();
+        return buf.take();
+    }
+
+    if (t->type == THING_TYPEDEF) {
+        char *aliased = type_predecl(t->thing);
+        StrBuf alias; alias.init();
+        if (t->ns) {
+            // Must match how type_predecl spells a namespaced type reference.
+            Mangler *m = mangler_new();
+            char *base = m.basic_mangle(t->strg ? t->strg : "", "S", t->ns);
+            mangler_free(m);
+            alias.push("_Z");
+            alias.push(base ? base : "");
+            alias.push("E");
+            if (base) z::free(base);
+        } else {
+            alias.push(t->strg ? t->strg : "");
+        }
+        StrBuf buf; buf.init();
+        buf.push("typedef ");
+        buf.push(aliased ? aliased : "int");
+        buf.push(" ");
+        buf.push(alias.as_str());
+        buf.push(";");
+        if (aliased) z::free(aliased);
+        alias.drop();
+        return buf.take();
+    }
+
+    return string::dup("");
+}

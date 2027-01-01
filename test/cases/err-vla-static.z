@@ -1,0 +1,7 @@
+// @backends: llvm c native
+// @error
+int f(int n) {
+    static int a[n];
+    return a[0];
+}
+int c::main() { return f(1); }

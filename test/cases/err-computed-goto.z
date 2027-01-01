@@ -1,0 +1,9 @@
+// @error
+int f(int x) {
+    void *p = &&missing;
+    goto *p;
+}
+
+int c::main() {
+    return 0;
+}

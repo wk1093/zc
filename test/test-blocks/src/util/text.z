@@ -1,0 +1,20 @@
+import z::string;
+
+// `test` is still an ordinary identifier outside a test block.
+static int test = 2;
+int test_count() { return test; }
+
+struct Probe { int seen; };
+int Probe::expect(int v) { self->seen = v; return v; }
+
+#define TWICE(x) ((x) * 2)
+test "macros, methods and strings" {
+    expect(TWICE(test) == 4);
+    Probe p = { 0 };
+    p.expect(7);                      // a method, not an expectation
+    expect(p.seen == 7);
+    const char *s = "test \"x\" { } expect(0)";
+    expect(string::len(s) == 22);
+    /* test "commented out" { expect(0); } */
+    expect('}' == 125);
+}

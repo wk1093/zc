@@ -1,0 +1,5 @@
+// @error
+int c::main() { return 0; }
+
+test "never closed" {
+    int x = 1;

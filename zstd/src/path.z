@@ -1,0 +1,142 @@
+// Path manipulation on `/`-separated paths. Functions that build a new path
+// return a heap string (release it with z::free); `base` and `ext` return a
+// pointer into their argument.
+ns z::path;
+
+import z;
+import cstring;
+
+static char *dup_n(const char *s, size_t n) {
+    char *out = (char *)z::malloc(n + 1);
+    if (!out) return null;
+    cstring::memcpy(out, s, n);
+    out[n] = 0;
+    return out;
+}
+
+int is_abs(const char *p) {
+    return p && p[0] == '/';
+}
+
+// `join("src", "main.z")` is "src/main.z"; an absolute `b` replaces `a`.
+char *join(const char *a, const char *b) {
+    if (!a || !*a || is_abs(b)) return dup_n(b, cstring::strlen(b));
+    size_t la = cstring::strlen(a);
+    size_t lb = cstring::strlen(b);
+    int sep = a[la - 1] != '/';
+    char *out = (char *)z::malloc(la + (size_t)sep + lb + 1);
+    if (!out) return null;
+    cstring::memcpy(out, a, la);
+    if (sep) out[la] = '/';
+    cstring::memcpy(out + la + sep, b, lb + 1);
+    return out;
+}
+
+char *join(const char *a, const char *b, const char *c) {
+    char *ab = join(a, b);
+    char *out = join(ab, c);
+    z::free(ab);
+    return out;
+}
+
+// The last component: `base("a/b.z")` is "b.z", `base("a/b/")` is "".
+const char *base(const char *p) {
+    const char *slash = cstring::strrchr(p, '/');
+    return slash ? slash + 1 : p;
+}
+
+// Everything before the last component: `dir("a/b.z")` is "a", `dir("b.z")`
+// is ".", `dir("/b")` is "/".
+char *dir(const char *p) {
+    const char *slash = cstring::strrchr(p, '/');
+    if (!slash) return dup_n(".", 1);
+    if (slash == p) return dup_n("/", 1);
+    return dup_n(p, (size_t)(slash - p));
+}
+
+// The extension of the last component including the dot (".z"), or "".
+const char *ext(const char *p) {
+    const char *b = base(p);
+    const char *dot = cstring::strrchr(b, '.');
+    if (!dot || dot == b) return b + cstring::strlen(b);
+    return dot;
+}
+
+// The last component without its extension: `stem("a/b.tar.gz")` is "b.tar".
+char *stem(const char *p) {
+    const char *b = base(p);
+    return dup_n(b, (size_t)(ext(b) - b));
+}
+
+// `p` with its extension replaced (`new_ext` includes the dot, or is "").
+char *with_ext(const char *p, const char *new_ext) {
+    size_t keep = (size_t)(ext(p) - p);
+    size_t ne = cstring::strlen(new_ext);
+    char *out = (char *)z::malloc(keep + ne + 1);
+    if (!out) return null;
+    cstring::memcpy(out, p, keep);
+    cstring::memcpy(out + keep, new_ext, ne + 1);
+    return out;
+}
+
+// Lexically normalises a path: removes `.` components, empty components and
+// `name/..` pairs. `clean("a/./b/../c//")` is "a/c"; `clean("")` is ".".
+char *clean(const char *p) {
+    size_t n = cstring::strlen(p);
+    int abs = is_abs(p);
+    char *out = (char *)z::malloc(n + 2);
+    if (!out) return null;
+    size_t len = 0;
+    size_t i = 0;
+    size_t floor = 0;   // `..` cannot remove what is before this
+    if (abs) {
+        out[len++] = '/';
+        floor = 1;
+    }
+    while (i < n) {
+        while (i < n && p[i] == '/') i++;
+        size_t start = i;
+        while (i < n && p[i] != '/') i++;
+        size_t cl = i - start;
+        if (cl == 0 || (cl == 1 && p[start] == '.')) continue;
+        if (cl == 2 && p[start] == '.' && p[start + 1] == '.') {
+            if (len > floor) {
+                while (len > floor && out[len - 1] != '/') len--;
+                if (len > floor) len--;
+                continue;
+            }
+            if (abs) continue;
+            // A relative path that climbs above its start keeps the `..`.
+            if (len && out[len - 1] != '/') out[len++] = '/';
+            out[len++] = '.';
+            out[len++] = '.';
+            floor = len;
+            continue;
+        }
+        if (len && out[len - 1] != '/') out[len++] = '/';
+        cstring::memcpy(out + len, p + start, cl);
+        len += cl;
+    }
+    if (!len) out[len++] = '.';
+    out[len] = 0;
+    return out;
+}
+
+// Splits on '/' into at most `max` components (pointers into a copy stored in
+// *storage, which the caller frees). Returns the number of components.
+size_t split(const char *p, char **storage, const char **parts, size_t max) {
+    size_t n = cstring::strlen(p);
+    char *copy = dup_n(p, n);
+    *storage = copy;
+    if (!copy) return 0;
+    size_t count = 0;
+    size_t i = 0;
+    while (i < n && count < max) {
+        while (i < n && copy[i] == '/') i++;
+        if (i >= n) break;
+        parts[count++] = copy + i;
+        while (i < n && copy[i] != '/') i++;
+        if (i < n) copy[i++] = 0;
+    }
+    return count;
+}

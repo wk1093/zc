@@ -1,0 +1,4 @@
+// @backends: llvm c native
+// @error
+enum Shape { Circle(double r), Empty };
+int c::main() { return 0; }

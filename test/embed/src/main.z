@@ -1,0 +1,19 @@
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+
+// Paths are relative to this file.
+static const char *vert_shader = @embed_str("shaders/vertex.glsl");
+static const uint8_t[:] icon = @embed("blob.bin");
+static const uint8_t raw[] = @embed("blob.bin");
+str text = @embed_str("shaders/vertex.glsl");
+
+int c::main() {
+    const uint8_t[:] local = @embed("blob.bin");
+    c::printf("%s", vert_shader);
+    c::printf("%zu %zu\n", text.len, c::strlen(vert_shader));
+    c::printf("%zu %zu %zu", icon.len, sizeof(raw), sizeof(@embed("blob.bin")));
+    for (size_t i = 0; i < local.len; i++) c::printf(" %d", local[i]);
+    c::printf(" %d\n", raw[4] + icon[0]);
+    return 0;
+}

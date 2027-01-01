@@ -1,0 +1,19 @@
+// @backends: llvm c native
+// @error
+interface Show { void show(); }
+struct Pt { int x; };
+generic<T: integer> { T max(T a, T b) { return a > b ? a : b; } }
+generic<T: Show> { void sh(T *v) { v->show(); } }
+generic<T> { struct Box { T v; }; T Box::bad() { return self->nope; } }
+generic<T> { T make() { T x; return x; } }
+int c::main() {
+    max(1.5, 2.0);
+    max(1, 2L);
+    Pt p;
+    sh(&p);
+    Box b;
+    Box<int> bi;
+    bi.bad();
+    make();
+    return 0;
+}

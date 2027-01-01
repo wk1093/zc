@@ -1,0 +1,59 @@
+// @backends: llvm c native
+import z::io;
+import z::reflect;
+import z::serial;
+import z::json;
+import z::vec;
+
+enum class Role { Admin, User, Guest };
+
+struct Address {
+    char city[16] `json:"city"`;
+    int zip `json:"zip,omitempty"`;
+};
+
+struct User {
+    int id `json:"id"`;
+    char *name `json:"name"`;
+    char *password `json:"-"`;
+    double score;
+    Role role `json:"role"`;
+    Address *home `json:"home,omitempty"`;
+    int tags[3] `json:"tags"`;
+    vec::Vec<char *> nicks `json:"nicks"`;
+    (int, char *) pair `json:"pair"`;
+    unsigned int flags : 3 `json:"flags"`;
+    int nums[:] `json:"nums"`;
+};
+
+int c::main() {
+    Address a = {"Paris", 75000};
+    User u = {};
+    u.id = 7; u.name = "ada"; u.password = "secret"; u.score = 1.5; u.role = Role::Guest;
+    u.home = &a; u.tags[0] = 1; u.tags[1] = 2; u.tags[2] = 3;
+    u.nicks = vec::Vec<char *>::new(); u.nicks.push("a"); u.nicks.push("b \"q\"\n");
+    u.pair = (4, "four");
+    u.flags = 5;
+    int ns[2] = {10, 20};
+    u.nums = ns[0:2];
+    char *text = json::encode(u);
+    io::printf("%s\n", text ? text : serial::last_error());
+    char *pretty = json::encode_pretty(a);
+    io::printf("%s\n", pretty);
+    User b = {};
+    if (!json::decode(text, &b)) { io::printf("err %s\n", serial::last_error()); return 1; }
+    io::println("{} {} {} {} {} {} {} {} {} {}", b.id, b.name, b.password, b.score, b.role, b.home->city, b.tags[2], b.nicks.length, b.pair, b.flags);
+    io::println("{} {}", b.nicks.get(1), b.nums);
+    User c = {};
+    io::printf("%d %s\n", json::decode("{\"id\": \"x\"}", &c), serial::last_error());
+    io::printf("%d %s\n", json::decode("{\"home\": {\"city\": 5}}", &c), serial::last_error());
+    io::printf("%d %s\n", json::decode("{\"role\": \"Boss\"}", &c), serial::last_error());
+    io::printf("%d %s\n", json::decode("{\"id\": 1,\n \"name\": }", &c), serial::last_error());
+    io::printf("%d %s\n", json::decode("{\"ID\": 99, \"unknown\": [1,2,{}]}", &c), serial::last_error());
+    io::printf("%d\n", c.id);
+    serial::Node *n = json::parse("[1, -2, 3.25, 1e3, \"\\u00e9\\ud83d\\ude00\", true, null, 18446744073709551615]");
+    io::printf("%s\n", json::write(n, 0));
+    unsigned char small = 0;
+    io::printf("%d %s\n", json::decode("300", &small), serial::last_error());
+    return 0;
+}
