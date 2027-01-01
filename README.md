@@ -10,6 +10,8 @@ For Rust interop examples, see [Rust crates](examples/rust-crates/README.md), wh
 
 ### Documentation website
 
+The docs are published at <https://wklab.net/zc/> from `master` by CI.
+
 Build or preview the docs from the repository root with Python 3 and pip:
 
 ```sh

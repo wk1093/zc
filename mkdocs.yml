@@ -1,6 +1,10 @@
 site_name: Z Language
 site_description: Documentation for Z, a headerless, C-compatible systems programming language.
 site_dir: build/docs
+site_url: https://wklab.net/zc/
+repo_url: https://github.com/wk1093/zc
+repo_name: wk1093/zc
+edit_uri: edit/master/docs/
 
 theme:
   name: material
