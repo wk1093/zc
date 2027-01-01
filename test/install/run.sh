@@ -146,6 +146,25 @@ echo "== uninstall"
 "$ZC" uninstall nothing --prefix="$PREFIX" 2>&1 | sed "s|$PWD/||"
 (cd "$PREFIX" && find . -type f | LC_ALL=C sort)
 
+echo "== install deps"
+# [install] deps = true also installs the [deps] libraries (transitively, in
+# build order); without it only the project is installed.
+DPREFIX=$PWD/dprefix
+project dcore stlib dcore
+printf 'int base() { return 20; }\n' > dcore/src/core.z
+project dmid lib dmid
+printf '\n[deps]\ndcore = path:../dcore\n' >> dmid/project.zproj
+printf 'import dcore::core;\nint answer() { return core::base() * 2 + 2; }\n' > dmid/src/mid.z
+project dapp exe dapp
+printf '\n[deps]\ndmid = path:../dmid\n' >> dapp/project.zproj
+printf 'import z::io;\nimport dmid::mid;\nint c::main() { io::printf("%%d\\n", mid::answer()); return 0; }\n' > dapp/src/main.z
+dinstall() { "$ZC" install dapp -j 2 --backend="$BACKEND" --prefix="$DPREFIX" 2>&1 | sed "s|$PWD/||" | grep -E '^(Installed|error)' | grep -v -E 'source files|zsrc'; }
+dinstall
+printf '\n[install]\ndeps = true\n' >> dapp/project.zproj
+dinstall
+"$DPREFIX/bin/dapp"
+printf 'bogus = 1\n' >> dapp/project.zproj
+"$ZC" install dapp --prefix="$DPREFIX" 2>&1 | tail -1
 echo "== target-specific standard library"
 (
     set -e

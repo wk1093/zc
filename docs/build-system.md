@@ -34,6 +34,9 @@ triple = aarch64-linux-gnu   ; cross-compile (optional)
 json = 1.2              ; packages: see Packages and Registries
 mylib = path:../mylib
 
+[install]
+deps = true             ; zc install also installs the [deps] libraries (default: false)
+
 [hooks]
 pre_build = ./scripts/gen-version.sh
 
@@ -114,6 +117,14 @@ added to `lib_dirs` before the project is built. See [Packages and Registries](.
 `rust:DIR` and `cargo:CRATE` add Rust crates as `rust::NAME` modules. A `[rust.NAME]` section lists
 the concrete types for the crate's generic functions (`Regex::replace_all = fn(&Captures) -> String`);
 see [Rust crates](./registry.md#rust-crates).
+
+### `[install]`
+
+| Key | Meaning |
+|---|---|
+| `deps` | `true` makes `zc install` also install every library in `[deps]`, including their own dependencies, into the same prefix. It installs them in build order, before the project itself, and each is a separate install that `zc uninstall NAME` removes. Registry packages are built from source instead of using a prebuilt archive. The default is `false`, where only the project is installed. |
+
+Only the installed project's own `[install]` section is used; a dependency's is ignored.
 
 ### `[linkage]`
 

@@ -91,6 +91,20 @@ uninstall failed: nothing: not installed here (no manifest)
 ./lib/z/src/shapes/project.zproj
 ./lib/z/src/shapes/src/geo.z
 ./lib/z/sym/shapes.geo.sym
+== install deps
+Installed dprefix/bin/dapp
+Installed dprefix/lib/z/.installed/dapp.files
+Installed dprefix/lib/z/libdcore.a
+Installed dprefix/lib/z/sym/dcore.core.sym
+Installed dprefix/lib/z/.installed/dcore.files
+Installed dprefix/lib/z/libdmid.so
+Installed dprefix/lib/z/libdmid.a
+Installed dprefix/lib/z/sym/dmid.mid.sym
+Installed dprefix/lib/z/.installed/dmid.files
+Installed dprefix/bin/dapp
+Installed dprefix/lib/z/.installed/dapp.files
+42
+error loading project: unknown key in [install]: bogus
 == target-specific standard library
 missing target stdlib diagnosed
 target stdlib

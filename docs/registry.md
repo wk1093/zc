@@ -335,7 +335,9 @@ files.
 `zc install` copies a library into a system prefix (`/usr/local/lib/z` with `sym/`, found through
 the default `dylib_dirs`) for every project on the machine. It stays the low-level mechanism for
 system-wide libraries. Packages are per project, pinned by `zc.lock`, and never written outside
-the cache.
+the cache. A project can opt in to installing its
+dependencies with it through `[install] deps = true` (see
+[`[install]`](./build-system.md#install)).
 
 ## Not implemented yet
 

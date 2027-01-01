@@ -13,3 +13,7 @@ cflags   = -O1
 
 [deps]
 z=path:zstd
+
+[install]
+# Install zstd when installing zc
+deps = true
