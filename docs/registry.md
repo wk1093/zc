@@ -302,8 +302,12 @@ entries support two source modes alongside `.zpkg` archives:
   optional `subdir` when `project.zproj` is not at the repository root. Locked in `zc.lock` as
   `git+<url>#<commit>`.
 
-See [zregistry/](../zregistry/README.md) for the standalone Git registry layout and PR validation
-script.
+The official registry is [wk1093/zregistry](https://github.com/wk1093/zregistry):
+
+```ini
+[registries]
+default = https://github.com/wk1093/zregistry.git
+```
 
 ## Commands
 
