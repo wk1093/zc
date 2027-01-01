@@ -307,6 +307,32 @@ entries support two source modes alongside `.zpkg` archives:
 The official registry, [wk1093/zregistry](https://github.com/wk1093/zregistry), is a Git
 registry of this kind.
 
+### Versioned recipes
+
+A Git registry can use one in-tree recipe for versions that don't have individual index entries:
+
+```json
+{
+  "name": "glfw",
+  "versioned": { "path": "packages/glfw", "default": "3.5.1" }
+}
+```
+
+For a package with `versioned`, a literal dependency such as `glfw = 3.3.10` selects
+that exact input. `MAJOR.MINOR` is passed as written, not padded with `.0`. Listed
+`versions` still take precedence for matching inputs. Ranges such as `^3.3` can match
+listed versions, the default, or a compatible locked version; they don't discover
+upstream tags. Different projects may choose different versions, but a build still
+resolves only one version of a package.
+
+The recipe's `project.zproj` can omit `[project] version`. The selected version becomes
+the effective version and is available as `$ZC_VERSION` in hooks and C-library build
+commands. A GLFW-style recipe can set `[clib.glfw] rev = refs/tags/{version}`; a loader
+recipe can pass `$ZC_VERSION` to its generator instead. `zc.lock` pins both the recipe
+commit and any Git `[clib]` commits (`clib_commits`, in declaration order).
+`zc update glfw` refreshes those commits without changing a literal version request.
+`zc add glfw` uses the optional `default` if one is declared.
+
 ## Commands
 
 | Command | Effect |

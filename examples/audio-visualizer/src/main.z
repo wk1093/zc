@@ -8,7 +8,7 @@
 //   build/zc run examples/audio-visualizer -- --demo        (built-in synth)
 //   build/zc run examples/audio-visualizer -- path/to.flac  (Symphonia file playback)
 
-import glad46core as gl;
+import glad as gl;
 import glfw;
 import miniaudio as ma;
 import rust::rustfft as fft;
@@ -535,7 +535,7 @@ int c::main(int argc, char **argv) {
     // Uncap swap interval for smooth high-refresh rendering (e.g. 120 FPS).
     glfw::swapInterval(0);
 
-    if (!gl::loadGLLoader(glfw::getProcAddress)) {
+    if (!gl::loadGL(glfw::getProcAddress)) {
         io::eprintln("Failed to initialize GLAD");
         return -1;
     }

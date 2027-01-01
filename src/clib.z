@@ -302,28 +302,35 @@ static void say(Ctx *x, const char *name, const char *what) {
 
 // Resolves a git source to a commit, cloning or fetching the mirror only
 // when zc.lock has no usable pin.
-static result<char *> git_commit(Ctx *x, const CLibSpec *spec, char **out_mirror) {
+static char *git_revision(const CLibSpec *spec, const char *version) {
+    const char *rev = spec->rev ? spec->rev : "HEAD";
+    const char *token = "{version}";
+    string::String expanded = string::new();
+    const char *at = string::find(rev, token);
+    while (at) {
+        expanded.push_n(rev, (size_t)(at - rev));
+        expanded.push(version ? version : "0.0.0");
+        rev = at + string::len(token);
+        at = string::find(rev, token);
+    }
+    expanded.push(rev);
+    return expanded.take();
+}
+
+static result<char *> git_commit(const char *cache, const CLibSpec *spec, const char *version,
+                                 const char *want, int refresh_required, char **out_mirror) {
     char *key = hash16(spec->git);
-    char *mirror = fmt_str("{}/git/clib-{}-{}", x->cache, spec->name, key);
+    char *mirror = fmt_str("{}/git/clib-{}-{}", cache, spec->name, key);
     z::free(key);
     *out_mirror = mirror;
-    const char *locked = lock_find(x, spec->name);
-    char *want = null;
-    if (locked) {
-        char *prefix = fmt_str("git+{}#", spec->git);
-        if (string::ncmp(locked, prefix, string::len(prefix)) == 0) want = string::dup(locked + string::len(prefix));
-        z::free(prefix);
-    }
-    if (!fs::is_dir(mirror)) {
-        fs::mkdir_all(x->cache);
-        char *parent = join(x->cache, "git");
+    int cloned = !fs::is_dir(mirror);
+    if (cloned) {
+        char *parent = join(cache, "git");
         fs::mkdir_all(parent);
         z::free(parent);
-        char *msg = fmt_str("cloning {}", spec->git);
-        say(x, spec->name, msg);
-        z::free(msg);
+        io::printf("  clib       %s: cloning %s\n", spec->name, spec->git);
+        io::flush();
         if (sh("git clone --quiet --bare {} {}", spec->git, mirror) != 0) {
-            if (want) z::free(want);
             return err(fmt_str("[clib.{}]: git clone of {} failed", spec->name, spec->git));
         }
     }
@@ -333,10 +340,22 @@ static result<char *> git_commit(Ctx *x, const CLibSpec *spec, char **out_mirror
         have = sh("git --git-dir={} cat-file -e {} 2>/dev/null", mirror, probe) == 0;
         z::free(probe);
     }
-    if (!have) {
-        sh("git --git-dir={} fetch --quiet --tags --force origin '+refs/heads/*:refs/heads/*' 2>/dev/null", mirror);
+    if (!have && !cloned) {
+        int rc = refresh_required
+            ? sh("git --git-dir={} fetch --quiet --prune --prune-tags --tags --force origin '+refs/heads/*:refs/heads/*' 2>/dev/null", mirror)
+            : sh("git --git-dir={} fetch --quiet --tags --force origin '+refs/heads/*:refs/heads/*' 2>/dev/null", mirror);
+        if (rc != 0 && refresh_required) return err(fmt_str("[clib.{}]: git fetch of {} failed", spec->name, spec->git));
     }
-    const char *rev = want ? want : (spec->rev ? spec->rev : "HEAD");
+    if (want && !have && refresh_required) {
+        char *probe = fmt_str("{}^{{commit}}", want);
+        int missing = sh("git --git-dir={} cat-file -e {} 2>/dev/null", mirror, probe) != 0;
+        z::free(probe);
+        if (missing && sh("git --git-dir={} fetch --quiet origin {} 2>/dev/null", mirror, want) != 0)
+            return err(fmt_str("[clib.{}]: cannot fetch locked commit `{}` from {}", spec->name, want, spec->git));
+    }
+    char *expanded = want ? null : git_revision(spec, version);
+    defer { if (expanded) z::free(expanded); }
+    const char *rev = want ? want : expanded;
     char *probe = fmt_str("{}^{{commit}}", rev);
     string::String cmd = string::new();
     // The mirror is bare: name it with --git-dir (safe.bareRepository=explicit).
@@ -349,12 +368,30 @@ static result<char *> git_commit(Ctx *x, const CLibSpec *spec, char **out_mirror
     z::free(probe);
     if (!commit || !*commit) {
         char *msg = fmt_str("[clib.{}]: {} has no revision `{}`", spec->name, spec->git, rev);
-        if (want) z::free(want);
         if (commit) z::free(commit);
         return err(msg);
     }
-    if (want) z::free(want);
     return ok(commit);
+}
+
+// Commits are listed in the order of Git [clib] sections in the locked recipe.
+result<int> pin_package_git(const ProjectConfig *cfg, const vec::Vec<const char *> *locked, vec::Vec<char *> *pins) {
+    char *cache = cache_root();
+    defer z::free(cache);
+    size_t at = 0;
+    for (size_t i = 0; i < cfg->clibs.length; i++) {
+        const CLibSpec *spec = &cfg->clibs.data[i];
+        if (!spec->git) continue;
+        if (locked && at >= locked->length) return err(string::dup("zc.lock is missing a Git commit for the package recipe; run zc update"));
+        char *mirror = null;
+        result<char *> cr = git_commit(cache, spec, cfg->version, locked ? locked->data[at] : null, 1, &mirror);
+        z::free(mirror);
+        if (cr.error) return err(cr.errmsg);
+        pins->push(cr.val);
+        at++;
+    }
+    if (locked && at != locked->length) return err(string::dup("zc.lock has extra Git commits for the package recipe; run zc update"));
+    return ok((int)at);
 }
 
 static result<int> git_checkout(const CLibSpec *spec, const char *mirror, const char *commit, const char *dest) {
@@ -683,6 +720,8 @@ static result<int> build_commands(Ctx *x, const CLibSpec *spec, const char *src,
         sq_push(&cmd, proj_build);
         cmd.push(" ZC_TRIPLE=");
         sq_push(&cmd, x->triple);
+        cmd.push(" ZC_VERSION=");
+        sq_push(&cmd, x->cfg->version ? x->cfg->version : "0.0.0");
         cmd.pushf(" ZC_JOBS={} ", x->jobs);
         push_toolchain_env(x, &cmd);
         cmd.push("sh -c ");
@@ -856,7 +895,7 @@ static int source_changed(const char *src, const char *stamp) {
     return changed;
 }
 
-static result<int> prepare_one(Ctx *x, const CLibSpec *spec) {
+static result<int> prepare_one(Ctx *x, const CLibSpec *spec, const char *pin) {
     const char *system = spec->system ? spec->system : "never";
     if (string::cmp(system, "never") != 0) {
         if (use_system(x, spec)) return ok(1);
@@ -872,7 +911,11 @@ static result<int> prepare_one(Ctx *x, const CLibSpec *spec) {
     string::String id = string::new();
     id.pushf("format={}\nname={}\n", CLIB_FORMAT, spec->name);
     if (spec->git) {
-        result<char *> cr = git_commit(x, spec, &mirror);
+        const char *locked = pin ? null : lock_find(x, spec->name);
+        char *prefix = locked ? fmt_str("git+{}#", spec->git) : null;
+        if (prefix && string::ncmp(locked, prefix, string::len(prefix)) == 0) pin = locked + string::len(prefix);
+        if (prefix) z::free(prefix);
+        result<char *> cr = git_commit(x->cache, spec, x->cfg->version, pin, 0, &mirror);
         if (cr.error) { if (mirror) z::free(mirror); id.free(); return err(cr.errmsg); }
         commit = cr.val;
         id.pushf("git={}#{}\n", spec->git, commit);
@@ -886,6 +929,7 @@ static result<int> prepare_one(Ctx *x, const CLibSpec *spec) {
     id.pushf("build={}\nsubdir={}\ninclude={}\ncc={}\ncflags={}\ntriple={}\n", spec->build ? spec->build : "",
              spec->subdir ? spec->subdir : "", spec->include ? spec->include : "", x->cc, x->cflags, x->triple);
     for (size_t i = 0; i < spec->options.length; i++) id.pushf("option={}\n", spec->options.data[i]);
+    if (spec->commands.length) id.pushf("version={}\n", x->cfg->version ? x->cfg->version : "0.0.0");
     for (size_t i = 0; i < spec->commands.length; i++) id.pushf("command={}\n", spec->commands.data[i]);
     char *key = hash16(id.cstr());
     id.free();
@@ -1000,7 +1044,7 @@ static int cpu_count() {
 // headers in its include dirs and system libraries in its libs. Pins git
 // sources in zc.lock; `names` (or `update_all`) re-resolve their pins.
 static result<int> prepare_tracked(ProjectConfig *cfg, const char **names, int count, int update_all,
-                                   const char *track, vec::Vec<char *> *track_dirs) {
+                                   const char *track, vec::Vec<char *> *track_dirs, const vec::Vec<char *> *package_pins) {
     if (!cfg->clibs.length) return ok(0);
     Ctx x;
     c::memset(&x, 0, sizeof(Ctx));
@@ -1023,12 +1067,15 @@ static result<int> prepare_tracked(ProjectConfig *cfg, const char **names, int c
     x.num_unlock = count;
     x.update_all = update_all;
     x.jobs = cpu_count();
-    lock_load(&x);
+    if (!package_pins) lock_load(&x);
 
     result<int> r = ok((int)cfg->clibs.length);
+    size_t git_at = 0;
     for (size_t i = 0; i < cfg->clibs.length && !r.error; i++) {
         size_t before = cfg->c_includes.length;
-        result<int> one = prepare_one(&x, &cfg->clibs.data[i]);
+        const CLibSpec *spec = &cfg->clibs.data[i];
+        const char *pin = package_pins && spec->git ? package_pins->data[git_at++] : null;
+        result<int> one = prepare_one(&x, spec, pin);
         if (one.error) r = err(one.errmsg);
         if (track && string::cmp(track, cfg->clibs.data[i].name) == 0) {
             for (size_t k = before; k < cfg->c_includes.length; k++) track_dirs->push(string::dup(cfg->c_includes.data[k]));
@@ -1049,7 +1096,7 @@ static result<int> prepare_tracked(ProjectConfig *cfg, const char **names, int c
             x.pinned.push(string::dup(x.locked.data[i + 1]));
         }
     }
-    if (!r.error) lock_save(&x);
+    if (!r.error && !package_pins) lock_save(&x);
 
     z::free(x.cc); z::free(x.triple); z::free(x.cflags); z::free(x.cache); z::free(x.lock_path);
     free_strings(&x.locked);
@@ -1058,7 +1105,11 @@ static result<int> prepare_tracked(ProjectConfig *cfg, const char **names, int c
 }
 
 result<int> prepare(ProjectConfig *cfg, const char **names, int count, int update_all) {
-    return prepare_tracked(cfg, names, count, update_all, null, null);
+    return prepare_tracked(cfg, names, count, update_all, null, null, null);
+}
+
+result<int> prepare_versioned(ProjectConfig *cfg, const vec::Vec<char *> *pins) {
+    return prepare_tracked(cfg, null, 0, 0, null, null, pins);
 }
 
 // ---- zc add-c ----
@@ -1114,7 +1165,7 @@ static void find_headers(const char *dir, vec::Vec<char *> *out) {
 // installed) as module <project>::NAME. Returns the .zgen path.
 result<char *> add_bindings(ProjectConfig *cfg, const char *name, const char **headers, size_t num_headers) {
     vec::Vec<char *> dirs = vec::Vec<char *>::new();
-    result<int> r = prepare_tracked(cfg, null, 0, 0, name, &dirs);
+    result<int> r = prepare_tracked(cfg, null, 0, 0, name, &dirs, null);
     if (r.error) { free_strings(&dirs); return err(r.errmsg); }
     vec::Vec<char *> found = vec::Vec<char *>::new();
     for (size_t i = 0; i < num_headers; i++) found.push(string::dup(headers[i]));

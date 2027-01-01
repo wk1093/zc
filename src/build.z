@@ -1336,6 +1336,7 @@ static int write_text_file(const char *path, const char *content);
 
 static char *hooks_stamp(const ProjectConfig *cfg) {
     mangle::StrBuf b; b.init();
+    b.push("version: "); b.push(cfg->version ? cfg->version : "0.0.0"); b.push("\n");
     b.push("pre_build:\n");
     for (size_t i = 0; i < cfg->pre_build.length; i++) { b.push(cfg->pre_build.data[i]); b.push("\n"); }
     b.push("post_build:\n");
@@ -1387,6 +1388,7 @@ static result<void *> run_hooks(const ProjectConfig *cfg, const char *cc, int po
         b.push("cd "); b.push(q); b.push(" && ");
         z::free(q);
         push_env_assign(&b, "ZC_PROJECT", cfg->name);
+        push_env_assign(&b, "ZC_VERSION", cfg->version ? cfg->version : "0.0.0");
         push_env_assign(&b, "ZC_PROJECT_DIR", project_dir);
         push_env_assign(&b, "ZC_OUT", out_dir);
         push_env_assign(&b, "ZC_TARGET", cfg->target);

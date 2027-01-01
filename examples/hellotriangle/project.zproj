@@ -8,5 +8,5 @@ src = src
 out = build
 
 [deps]
-glfw = ^0.1
-glad46core = ^0.1
+glfw = 3.5.1
+glad = 4.6

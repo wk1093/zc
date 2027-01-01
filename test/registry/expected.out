@@ -114,3 +114,9 @@ name = "inpkg" version = "1.1.0" source = "registry+gitreg+in-tree#HASH"
 Build complete: cache/build/TRIPLE/git/inpkg-HASH/libinpkg.so
 Build complete: cache/build/TRIPLE/git/extpkg-HASH/libextpkg.so
 Fetched 2 package(s)
+== versioned recipes
+Added versioned = { version = "3.3.10", registry = "gitreg" }
+Added versioned = { version = "4.6", registry = "gitreg" }
+Resolved 1 package(s); zc.lock is up to date
+error: dependency versioned 9.9.9: [clib.native]: upstream has no revision `refs/tags/9.9.9`
+versioned recipes: ok

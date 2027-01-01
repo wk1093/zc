@@ -241,6 +241,22 @@ static int req_ok(const char *req, const char *version, int *valid) {
     return 1;
 }
 
+static const char *recipe_selector(const char *req) {
+    const char *version = req;
+    if (*version == '=') version++;
+    while (*version == ' ' || *version == '\t') version++;
+    const char *p = version;
+    int parts = 0;
+    while (1) {
+        const char *begin = p;
+        while (*p >= '0' && *p <= '9') p++;
+        if (p == begin || p - begin > 18 || (*begin == '0' && p - begin > 1)) return null;
+        parts++;
+        if (*p == '\0') return parts >= 2 && parts <= 3 ? version : null;
+        if (*p++ != '.' || parts == 3) return null;
+    }
+}
+
 // ---- Dependency specs ----
 
 struct DepSpec {
@@ -457,7 +473,7 @@ struct Ctx {
     char *lock_path;
     vec::Vec<Index> indexes;
     vec::Vec<GitReg> git_regs;
-    vec::Vec<char *> locked;     // name, version, source, checksum (4 per package)
+    vec::Vec<char *> locked;     // name, version, source, checksum, clib_commits
     vec::Vec<char *> unlock;     // names `zc update` re-resolves (empty + update_all: all)
     int update_all;
     int quiet;
@@ -662,8 +678,10 @@ static serial::Node *index_version(serial::Node *root, const char *version) {
 
 // ---- The lock file ----
 
+#define LOCK_FIELDS 5
+
 static const char *lock_get(Ctx *x, const char *name, int field) {
-    for (size_t i = 0; i + 3 < x->locked.length; i += 4) {
+    for (size_t i = 0; i < x->locked.length; i += LOCK_FIELDS) {
         if (string::cmp(x->locked.data[i], name) == 0) return x->locked.data[i + field];
     }
     return null;
@@ -680,8 +698,8 @@ static int lock_usable(Ctx *x, const char *name) {
 static void lock_read(Ctx *x) {
     char *text = null;
     if (!read_text(x->lock_path, &text)) return;
-    char *fields[4] = {null, null, null, null};
-    const char *keys[4] = {"name", "version", "source", "checksum"};
+    char *fields[LOCK_FIELDS] = {null};
+    const char *keys[LOCK_FIELDS] = {"name", "version", "source", "checksum", "clib_commits"};
     int in_package = 0;
     const char *p = text;
     while (1) {
@@ -693,7 +711,7 @@ static void lock_read(Ctx *x) {
         char *eq = string::chr(line, '=');
         if (eq && line[0] != '#' && in_package) {
             char *key = trim_dup(line, (size_t)(eq - line));
-            for (int k = 0; k < 4; k++) {
+            for (int k = 0; k < LOCK_FIELDS; k++) {
                 if (string::cmp(key, keys[k]) == 0) {
                     if (fields[k]) z::free(fields[k]);
                     fields[k] = trim_dup(eq + 1, string::len(eq + 1));
@@ -702,20 +720,20 @@ static void lock_read(Ctx *x) {
             z::free(key);
         }
         if (flush && fields[0] && fields[1]) {
-            for (int k = 0; k < 4; k++) {
+            for (int k = 0; k < LOCK_FIELDS; k++) {
                 x->locked.push(fields[k] ? fields[k] : string::dup(""));
                 fields[k] = null;
             }
         }
         if (header) {
-            for (int k = 0; k < 4; k++) { if (fields[k]) z::free(fields[k]); fields[k] = null; }
+            for (int k = 0; k < LOCK_FIELDS; k++) { if (fields[k]) z::free(fields[k]); fields[k] = null; }
             in_package = string::cmp(line, "[[package]]") == 0;
         }
         z::free(line);
         if (!nl) break;
         p = nl + 1;
     }
-    for (int k = 0; k < 4; k++) if (fields[k]) z::free(fields[k]);
+    for (int k = 0; k < LOCK_FIELDS; k++) if (fields[k]) z::free(fields[k]);
     z::free(text);
 }
 
@@ -737,6 +755,8 @@ struct Pkg {
     vec::Vec<char *> cdeps;   // system libraries consumers must link (-lNAME)
     vec::Vec<char *> declared_generics; // path/git: the project's [rust.ALIAS] entries
     char *generics;   // rust/cargo: `ITEM = TYPES` lines from the declaring project
+    int versioned;   // registry recipe instantiated with the selected version
+    vec::Vec<char *> clib_commits;
     int built;
 };
 
@@ -760,6 +780,8 @@ static void pkg_free(Pkg *p) {
     for (size_t i = 0; i < p->declared_generics.length; i++) z::free(p->declared_generics.data[i]);
     p->declared_generics.free();
     if (p->generics) z::free(p->generics);
+    for (size_t i = 0; i < p->clib_commits.length; i++) z::free(p->clib_commits.data[i]);
+    p->clib_commits.free();
     p->dep_names.free();
     p->dep_specs.free();
     for (size_t i = 0; i < p->cdeps.length; i++) z::free(p->cdeps.data[i]);
@@ -775,6 +797,7 @@ static Pkg *pkg_new(const char *name, const char *version) {
     p->dep_specs = vec::Vec<char *>::new();
     p->cdeps = vec::Vec<char *>::new();
     p->declared_generics = vec::Vec<char *>::new();
+    p->clib_commits = vec::Vec<char *>::new();
     return p;
 }
 
@@ -797,6 +820,40 @@ static void pkg_take_cfg_deps(Pkg *p, const ProjectConfig *cfg) {
     }
     p->dep_base = string::dup(cfg->base_dir);
     for (size_t i = 0; i < cfg->rust_generics.length; i++) p->declared_generics.push(string::dup(cfg->rust_generics.data[i]));
+}
+
+static void use_recipe_version(ProjectConfig *cfg, const Pkg *p) {
+    if (cfg->version) z::free(cfg->version);
+    cfg->version = string::dup(p->version);
+}
+
+static result<int> pin_recipe(Ctx *x, Pkg *p) {
+    const char *old_version = lock_get(x, p->name, 1);
+    const char *old_source = lock_get(x, p->name, 2);
+    const char *old_pins = lock_get(x, p->name, 4);
+    serial::Node *commits = null;
+    vec::Vec<const char *> locked = vec::Vec<const char *>::new();
+    defer { if (commits) commits->free(); locked.free(); }
+    if (lock_usable(x, p->name) && old_version && old_source && old_pins && *old_pins &&
+        string::cmp(old_version, p->version) == 0 && string::cmp(old_source, p->source) == 0) {
+        commits = json::parse(old_pins);
+        if (!commits || commits->kind != serial::SERIAL_ARRAY) {
+            return err(string::dup("invalid clib_commits in zc.lock; run zc update"));
+        }
+        for (size_t i = 0; i < commits->count; i++) {
+            const char *sha = commits->at(i)->as_str();
+            size_t n = sha ? string::len(sha) : 0;
+            size_t k = 0;
+            while (k < n && ((sha[k] >= '0' && sha[k] <= '9') || (sha[k] >= 'a' && sha[k] <= 'f'))) k++;
+            if ((n != 40 && n != 64) || k != n) return err(string::dup("invalid Git commit in zc.lock; run zc update"));
+            locked.push(sha);
+        }
+    }
+    result<ProjectConfig *> cr = load_dir_project(p->src_dir, x->root->triple);
+    if (cr.error) return err(cr.errmsg);
+    defer project_config_free(cr.val);
+    use_recipe_version(cr.val, p);
+    return clib::pin_package_git(cr.val, commits ? &locked : null, &p->clib_commits);
 }
 
 // A local project dependency.
@@ -1080,6 +1137,16 @@ static char *conflict_message(const char *name, vec::Vec<Req *> *reqs, const cha
     return m.take();
 }
 
+static int package_version_matches(vec::Vec<Req *> *reqs, const char *version, int versioned) {
+    for (size_t i = 0; i < reqs->length; i++) {
+        const char *req = reqs->data[i]->spec.req;
+        const char *selector = versioned ? recipe_selector(req) : null;
+        int valid = 1;
+        if (selector ? string::cmp(selector, version) != 0 : !req_ok(req, version, &valid)) return 0;
+    }
+    return 1;
+}
+
 // Picks the package for `name` given every requirement on it.
 static result<Pkg *> pick(Ctx *x, const char *name, vec::Vec<Req *> *reqs, const Pkg *previous) {
     Req *fixed = null;
@@ -1141,6 +1208,17 @@ static result<Pkg *> pick(Ctx *x, const char *name, vec::Vec<Req *> *reqs, const
         return err(fmt_str("package `{}` (required by {}) was not found in registry `{}`", name, first->from, registry));
     }
     serial::Node *vs = root->get("versions");
+    serial::Node *recipe = root->get("versioned");
+    const char *recipe_version = null;
+    if (recipe) {
+        const char *default_version = json_str(recipe, "default");
+        if (recipe->kind != serial::SERIAL_OBJECT || !*json_str(recipe, "path") ||
+            (recipe->get("default") && recipe_selector(default_version) != default_version)) {
+            return err(fmt_str("invalid `versioned` recipe for package `{}` in registry `{}`", name, registry));
+        }
+        for (size_t i = 0; i < reqs->length && !recipe_version; i++) recipe_version = recipe_selector(reqs->data[i]->spec.req);
+        if (!recipe_version) recipe_version = default_version;
+    }
     const char *best = null;
     const char *locked = lock_usable(x, name) ? lock_get(x, name, 1) : null;
     const char *locked_src = lock_get(x, name, 2);
@@ -1155,27 +1233,33 @@ static result<Pkg *> pick(Ctx *x, const char *name, vec::Vec<Req *> *reqs, const
         serial::Node *vn = e->get("version");
         if (!vn || !vn->as_str()) continue;
         const char *ver = vn->as_str();
-        int all = 1;
-        for (size_t k = 0; k < reqs->length && all; k++) {
-            int valid = 1;
-            all = req_ok(reqs->data[k]->spec.req, ver, &valid);
-        }
-        if (!all) continue;
+        if (!package_version_matches(reqs, ver, recipe != null)) continue;
         if (locked && string::cmp(locked, ver) == 0) locked_ok = 1;
         serial::Node *yanked = e->get("yanked");
         if (yanked && yanked->as_bool()) continue;
         if (!best || ver_str_cmp(ver, best) > 0) best = ver;
     }
+    if (recipe && recipe_version && *recipe_version && !index_version(root, recipe_version) &&
+        package_version_matches(reqs, recipe_version, 1) &&
+        (!best || ver_str_cmp(recipe_version, best) > 0)) best = recipe_version;
+    const char *locked_clibs = lock_get(x, name, 4);
+    if (recipe && locked && locked_src && starts(locked_src, want_intree) && locked_clibs && *locked_clibs &&
+        recipe_selector(locked) == locked && !index_version(root, locked) &&
+        package_version_matches(reqs, locked, 1)) locked_ok = 1;
     if (locked_ok) best = locked;
     if (!best) {
         char *avail = available_versions(root);
-        char *tail = fmt_str("(available: {})", avail);
+        char *tail = recipe
+            ? fmt_str("(listed: {}; versioned recipes accept a literal MAJOR.MINOR or MAJOR.MINOR.PATCH)", avail)
+            : fmt_str("(available: {})", avail);
         char *msg = conflict_message(name, reqs, tail);
         z::free(avail); z::free(tail); z::free(want_src); z::free(want_intree);
         return err(msg);
     }
     serial::Node *e = index_version(root, best);
-    const char *src_type = json_str(e, "source");
+    int versioned = !e && recipe;
+    if (versioned) e = recipe;
+    const char *src_type = versioned ? "in-tree" : json_str(e, "source");
 
     // Git-referenced external package from a registry index.
     if (string::cmp(src_type, "git") == 0) {
@@ -1238,7 +1322,7 @@ static result<Pkg *> pick(Ctx *x, const char *name, vec::Vec<Req *> *reqs, const
     // In-tree package stored directly inside a Git registry repository.
     if (string::cmp(src_type, "in-tree") == 0) {
         const char *rel_path = json_str(e, "path");
-        const char *rev = json_str(e, "rev");
+        const char *rev = versioned ? "" : json_str(e, "rev");
         char *default_path = *rel_path ? string::dup(rel_path) : fmt_str("packages/{}", name);
         char *reg_url = registry_url(registry);
         if (!reg_url || !is_git_registry_url(reg_url)) {
@@ -1263,11 +1347,23 @@ static result<Pkg *> pick(Ctx *x, const char *name, vec::Vec<Req *> *reqs, const
             want_rev = sh_line(hc.cstr());
             hc.free();
         }
-        // Check out the pinned registry commit into a per-package cache worktree so
-        // different versions of different in-tree packages can coexist safely.
+        // Versioned recipes can generate files in the checkout as well as in out.
+        if (versioned && !want_rev) {
+            z::free(default_path); z::free(want_src); z::free(want_intree);
+            return err(fmt_str("cannot resolve the recipe commit for package `{}` in registry `{}`", name, registry));
+        }
+        char *checkout_name = string::dup(name);
+        if (versioned) {
+            char *key = hash::sha256_hex(want_rev, string::len(want_rev));
+            key[16] = '\0';
+            z::free(checkout_name);
+            checkout_name = fmt_str("{}-{}-{}", name, best, key);
+            z::free(key);
+        }
         char *commit = null;
         char *gerr = null;
-        char *clone_dir = git_checkout_dir(x, name, gr.val->dir, want_rev, 1, &commit, &gerr);
+        char *clone_dir = git_checkout_dir(x, checkout_name, gr.val->dir, want_rev, 1, &commit, &gerr);
+        z::free(checkout_name);
         if (want_rev) z::free(want_rev);
         if (!clone_dir) {
             char *msg = fmt_str("package `{}` {} in registry `{}`: {}", name, best, registry, gerr ? gerr : "git error");
@@ -1286,6 +1382,8 @@ static result<Pkg *> pick(Ctx *x, const char *name, vec::Vec<Req *> *reqs, const
         if (pr.error) { z::free(commit); z::free(want_src); z::free(want_intree); return pr; }
         Pkg *p = pr.val;
         p->kind = DEP_GIT;
+        p->versioned = versioned;
+        if (versioned) p->registry = string::dup(registry);
         z::free(p->version);
         p->version = string::dup(best);
         z::free(p->source);
@@ -1388,7 +1486,7 @@ static result<vec::Vec<Pkg *>> resolve(Ctx *x) {
         for (size_t i = 0; i < selected.length; i++) {
             Pkg *p = selected.data[i];
             ar = add_reqs(&reqs, p->dep_names.data, p->dep_specs.data, p->dep_names.length, p->dep_base,
-                          p->chain, p->kind == DEP_REGISTRY ? p->registry : null, &p->declared_generics);
+                          p->chain, p->registry, &p->declared_generics);
             if (ar.error) { reqs_free(&reqs); pkgs_free(&selected); return err(ar.errmsg); }
         }
         vec::Vec<Pkg *> next = vec::Vec<Pkg *>::new();
@@ -2053,7 +2151,15 @@ static result<int> build_pkg(Ctx *x, vec::Vec<Pkg *> *all, Pkg *p, int depth) {
         const char *hashp = string::rchr(p->source, '#');
         char *commit = string::dup(hashp ? hashp + 1 : "head");
         if (string::len(commit) > 12) commit[12] = '\0';
-        out = fmt_str("{}/build/{}/git/{}-{}", x->cache, x->triple, p->name, commit);
+        if (p->versioned) {
+            string::String pins = string::from(hashp + 1);
+            for (size_t i = 0; i < p->clib_commits.length; i++) pins.pushf("#{}", p->clib_commits.data[i]);
+            char *key = hash::sha256_hex(pins.cstr(), pins.length());
+            key[16] = '\0';
+            out = fmt_str("{}/build/{}/git/{}-{}-{}", x->cache, x->triple, p->name, p->version, key);
+            z::free(key);
+            pins.free();
+        } else out = fmt_str("{}/build/{}/git/{}-{}", x->cache, x->triple, p->name, commit);
         z::free(commit);
     } else if (p->kind == DEP_RUST || p->kind == DEP_CARGO) {
         result<char *> r = rust_project(x, p, &archive);
@@ -2066,6 +2172,7 @@ static result<int> build_pkg(Ctx *x, vec::Vec<Pkg *> *all, Pkg *p, int depth) {
     result<ProjectConfig *> cr = load_dir_project(src, x->root->triple ? x->root->triple : "");
     if (cr.error) { z::free(src); if (out) z::free(out); return err(fmt_str("{} {}: {}", p->name, p->version, cr.errmsg)); }
     ProjectConfig *cfg = cr.val;
+    if (p->versioned) use_recipe_version(cfg, p);
     if (archive) {
         cfg->clib_archives.push(string::dup(archive));
         cfg->c_includes.push(join(src, "include"));
@@ -2100,7 +2207,7 @@ static result<int> build_pkg(Ctx *x, vec::Vec<Pkg *> *all, Pkg *p, int depth) {
         LibraryLinkage inherited = {string::dup(entry->name), entry->mode};
         cfg->linkage.push(inherited);
     }
-    result<int> cl = clib::prepare(cfg, null, 0, 0);
+    result<int> cl = p->versioned ? clib::prepare_versioned(cfg, &p->clib_commits) : clib::prepare(cfg, null, 0, 0);
     if (cl.error) {
         char *msg = fmt_str("dependency {} {}: {}", p->name, p->version, cl.errmsg);
         project_config_free(cfg); z::free(src);
@@ -2140,6 +2247,13 @@ static char *lock_text(Ctx *x, vec::Vec<Pkg *> *pkgs) {
         Pkg *p = sorted.data[i];
         s.pushf("\n[[package]]\nname = \"{}\"\nversion = \"{}\"\nsource = \"{}\"\n", p->name, p->version, p->source);
         if (p->checksum && *p->checksum) s.pushf("checksum = \"{}\"\n", p->checksum);
+        if (p->versioned) {
+            s.push("clib_commits = [");
+            for (size_t k = 0; k < p->clib_commits.length; k++) {
+                s.pushf("{}\"{}\"", k ? ", " : "", p->clib_commits.data[k]);
+            }
+            s.push("]\n");
+        }
         if (p->dep_names.length) {
             s.push("deps = [");
             for (size_t k = 0; k < p->dep_names.length; k++) {
@@ -2201,6 +2315,20 @@ static result<int> run_deps(Ctx *x, ProjectConfig *cfg, int build_them) {
     if (rr.error) return err(rr.errmsg);
     vec::Vec<Pkg *> pkgs = rr.val;
 
+    // Resolution may check out several revisions of a package during its rounds.
+    // Pin native sources only for the final selection, before saving the lock.
+    for (size_t i = 0; i < pkgs.length; i++) {
+        Pkg *p = pkgs.data[i];
+        if (!p->versioned) continue;
+        result<int> pinned = pin_recipe(x, p);
+        if (pinned.error) {
+            char *msg = fmt_str("dependency {} {}: {}", p->name, p->version, pinned.errmsg);
+            z::free(pinned.errmsg);
+            pkgs_free(&pkgs);
+            return err(msg);
+        }
+    }
+
     for (size_t i = 0; i < pkgs.length; i++) {
         Pkg *p = pkgs.data[i];
         const char *old = lock_get(x, p->name, 1);
@@ -2211,7 +2339,7 @@ static result<int> run_deps(Ctx *x, ProjectConfig *cfg, int build_them) {
             io::printf("    Updating %s %s -> %s\n", p->name, old, p->version);
         }
     }
-    for (size_t i = 0; i + 3 < x->locked.length; i += 4) {
+    for (size_t i = 0; i < x->locked.length; i += LOCK_FIELDS) {
         if (!find_pkg(&pkgs, x->locked.data[i]) && !x->quiet) {
             io::printf("    Removing %s %s\n", x->locked.data[i], x->locked.data[i + 1]);
         }
@@ -2221,7 +2349,14 @@ static result<int> run_deps(Ctx *x, ProjectConfig *cfg, int build_them) {
     char *old_text = null;
     int same = read_text(x->lock_path, &old_text) && string::cmp(old_text, text) == 0;
     if (old_text) z::free(old_text);
-    if (!same) fs::write(x->lock_path, text);
+    if (!same) {
+        result<size_t> wr = fs::write(x->lock_path, text);
+        if (wr.error) {
+            z::free(text);
+            pkgs_free(&pkgs);
+            return err(fmt_str("cannot write {}: {}", x->lock_path, wr.errmsg));
+        }
+    }
     z::free(text);
 
     if (build_them) {
@@ -2401,9 +2536,15 @@ result<char *> add(ProjectConfig *cfg, const char *what, const char *path, const
                 if (!v || !v->as_str() || (y && y->as_bool())) continue;
                 if (!best || ver_str_cmp(v->as_str(), best) > 0) best = v->as_str();
             }
-            if (best) req = fmt_str("^{}", best);
+            const char *recipe_default = json_str(ir.val->get("versioned"), "default");
+            if (*recipe_default) req = string::dup(recipe_default);
+            else if (best) req = fmt_str("^{}", best);
             ctx_free(&x);
-            if (!req) { char *msg = fmt_str("package `{}` has no published versions", name); z::free(name); return err(msg); }
+            if (!req) {
+                char *msg = fmt_str("package `{}` has no default or published versions; specify {}@VERSION", name, name);
+                z::free(name);
+                return err(msg);
+            }
         }
         if (registry && string::cmp(registry, "default") != 0) spec = fmt_str("{ version = \"{}\", registry = \"{}\" }", req, registry);
         else spec = string::dup(req);

@@ -199,6 +199,7 @@ fails the build. Hooks see these environment variables:
 | Variable | Value |
 |---|---|
 | `ZC_PROJECT` | `[project] name` |
+| `ZC_VERSION` | Effective project version (the requested version for a versioned dependency, otherwise `[project] version` or `0.0.0`) |
 | `ZC_PROJECT_DIR` | absolute project directory |
 | `ZC_OUT` | absolute output directory (created before `pre_build` runs) |
 | `ZC_TARGET` | `exe`, `lib`, `stlib` or `dylib` |
@@ -234,7 +235,7 @@ command = mkdir -p "$ZC_PREFIX/lib" && ar rcs "$ZC_PREFIX/lib/libv.a" "$ZC_BUILD
 | Key | Meaning |
 |---|---|
 | `git` | Repository URL. `URL#REV` (a commit, tag or branch) also sets `rev`. |
-| `rev` (`tag`, `branch`) | Revision to check out (default: the remote `HEAD`). |
+| `rev` (`tag`, `branch`) | Revision to check out (default: the remote `HEAD`). `{version}` is replaced by the effective project version. For example, `refs/tags/{version}` selects the exact tag. |
 | `url` | Source archive (`.tar.*`, `.tgz`, `.zip`; `file://` works). Needs `sha256`; when it is missing, the error prints the archive's hash. |
 | `sha256` | Checksum of the `url` archive. |
 | `path` | Local source directory (relative to the project). |
@@ -258,7 +259,7 @@ cross-compiling, the target triple (a CMake toolchain, a meson cross file, `--ho
 source revision, the recipe and the compiler settings; a later build with the same key reuses it.
 `build.log` in that directory keeps the output, and a failed build shows its last lines.
 `commands` recipes get `CC`, `CFLAGS`, `ZC_SRC`, `ZC_BUILD`, `ZC_PREFIX`, `ZC_PROJDIR`,
-`ZC_PROJSRC`, `ZC_PROJBUILD`, `ZC_TRIPLE` and `ZC_JOBS`, and must install the archives into
+`ZC_PROJSRC`, `ZC_PROJBUILD`, `ZC_TRIPLE`, `ZC_VERSION` and `ZC_JOBS`, and must install the archives into
 `$ZC_PREFIX/lib` and the headers into `$ZC_PREFIX/include`. `ZC_SRC`/`ZC_BUILD` are the C
 library's own source and build directories; `ZC_PROJDIR`/`ZC_PROJSRC`/`ZC_PROJBUILD` are the
 declaring Z project's root, primary source, and output directories. A `path` source is rebuilt

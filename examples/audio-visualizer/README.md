@@ -4,7 +4,7 @@ A full real-time loop across **C**, **Z**, and **Rust**:
 
 - **C**: [miniaudio](https://github.com/mackron/miniaudio) (`examples/lib/miniaudio` — capture,
   playback, and synth fallback) + GLFW (`glfw`) + GLAD 4.6 Core
-  (`glad46core`, both from the [default registry](https://github.com/wk1093/zregistry);
+  (`glad = 4.6`, both from the [default registry](https://github.com/wk1093/zregistry);
   fullscreen shader embedded via `@embed_str`).
 - **Rust**: `cargo:rustfft` (SIMD-accelerated AVX/SSE/Neon FFT via `FftPlanner<f32>`,
   `Arc<dyn Fft<f32>>`, and zero-copy `num_complex::Complex<f32>` slices) + `cargo:symphonia`
@@ -17,6 +17,8 @@ A full real-time loop across **C**, **Z**, and **Rust**:
   uploads them as OpenGL shader uniforms every frame.
 
 ## Running
+
+Generating the OpenGL loader requires `python3` with Jinja2.
 
 From the repository root:
 

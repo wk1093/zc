@@ -148,4 +148,66 @@ lock gapp | grep '^name = "inpkg"'
 # Clean cache fetch from git registry.
 rm -rf cache
 zc fetch gapp
+
+echo "== versioned recipes"
+mkdir -p upstream gitreg/packages/versioned/src
+upstream_version() {
+    printf '%s\n' "$1" > upstream/version
+    printf 'int native_value(void) { return %s; }\n' "$2" > upstream/native.c
+    git -C upstream add version native.c
+    git -C upstream -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm "$1 ($2)"
+    git -C upstream tag -f "$1" > /dev/null
+}
+git -C upstream init -q
+upstream_version 3.3.10 33
+first_pin=$(git -C upstream rev-parse HEAD)
+upstream_version 4.6 46
+second_pin=$(git -C upstream rev-parse HEAD)
+cat > gitreg/index/versioned.json <<'JSON'
+{"name":"versioned","versioned":{"path":"packages/versioned","default":"4.6"}}
+JSON
+cat > gitreg/packages/versioned/project.zproj <<CONF
+[project]
+name = versioned
+target = lib
+
+[hooks]
+pre_build = printf '%s\n' "\$ZC_VERSION" > "\$ZC_OUT/selected"
+
+[clib.native]
+git = $W/upstream
+rev = refs/tags/{version}
+build = commands
+command = test "\$ZC_VERSION" = "\$(cat version)" && \$CC \$CFLAGS -c native.c -o "\$ZC_BUILD/native.o"
+command = mkdir -p "\$ZC_PREFIX/lib" && ar rcs "\$ZC_PREFIX/lib/libnative.a" "\$ZC_BUILD/native.o"
+CONF
+printf 'cextern { int native_value(); }\nint value() { return c::native_value(); }\n' > gitreg/packages/versioned/src/value.z
+git -C gitreg add index/versioned.json packages/versioned
+git -C gitreg -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm versioned
+
+check_recipe() {
+    local app=$1 version=$2 pin=$3 value=$4 log dir
+    grep -qxF "clib_commits = [\"$pin\"]" "$app/zc.lock" || return 1
+    log=$(zc run "$app")
+    if dir=$(cat "$app/build/.deps") && test "$(tail -1 <<< "$log")" = "$value" &&
+        test "$(cat "$dir/selected")" = "$version"; then return 0; fi
+    printf 'Expected %s from version %s:\n%s\n' "$value" "$version" "$log" >&2
+    return 1
+}
+project vapp exe 0.1.0
+project otherapp exe 0.1.0
+printf 'import z::io;\nimport versioned::value;\nint c::main() { io::printf("%%d\\n", value::value()); return 0; }\n' > vapp/src/main.z
+cp vapp/src/main.z otherapp/src/main.z
+zcq add versioned@3.3.10 --registry=gitreg --project=vapp | tail -1
+zcq add versioned --registry=gitreg --project=otherapp | tail -1
+check_recipe vapp 3.3.10 "$first_pin" 33 && check_recipe otherapp 4.6 "$second_pin" 46 || exit 1
+upstream_version 3.3.10 34
+moved_pin=$(git -C upstream rev-parse HEAD)
+check_recipe vapp 3.3.10 "$first_pin" 33 || exit 1
+ZC_CACHE=$W/fresh-cache check_recipe vapp 3.3.10 "$first_pin" 33 || exit 1
+zcq update versioned --project=vapp | tail -1
+check_recipe vapp 3.3.10 "$moved_pin" 34 && check_recipe otherapp 4.6 "$second_pin" 46 || exit 1
+zcq add versioned@9.9.9 --registry=gitreg --project=vapp | grep -F 'has no revision `refs/tags/9.9.9`' || exit 1
+check_recipe vapp 3.3.10 "$moved_pin" 34 || exit 1
+echo "versioned recipes: ok"
 cd .. && rm -rf work

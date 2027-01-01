@@ -1,4 +1,4 @@
-import glad46core as gl;
+import glad as gl;
 import glfw;
 
 static const char *vert_shader = @embed_str("vertex.glsl");
@@ -132,7 +132,7 @@ int c::main() {
     defer glfw::destroyWindow(window);
     glfw::makeContextCurrent(window);
 
-    if (!gl::loadGLLoader(glfw::getProcAddress)) {
+    if (!gl::loadGL(glfw::getProcAddress)) {
         return -1;
     }
 

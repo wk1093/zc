@@ -1,0 +1,11 @@
+[project]
+name = view3d
+target = exe
+output = view3d
+
+[build]
+src = src
+out = build
+
+[deps]
+glfw = 3.5.1
