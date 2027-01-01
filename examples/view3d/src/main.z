@@ -107,7 +107,7 @@ int c::main(int argc, char **argv) {
     bool dragging = false;
 
     while (glfw::windowShouldClose(window) == 0) {
-        glfw::pollEvents();
+        glfw::waitEvents();
         if (glfw::getKey(window, glfw::KEY_ESCAPE) == glfw::PRESS) {
             glfw::setWindowShouldClose(window, 1);
         }
