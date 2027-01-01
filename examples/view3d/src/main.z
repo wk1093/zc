@@ -1,10 +1,31 @@
 import glad as gl;
 import glfw;
+import rust::tobj;
+import z::io;
+import z::vec;
 
 import gfx;
 
 
-int c::main() {
+int c::main(int argc, char **argv) {
+    // No idea if this is a terrible idea or not, but I will try it:
+    // I think the input file should be loaded before any init, so if the file is missing or invalid, we can fail early.
+    if (argc < 2) {
+        io::eprintln("Usage: %s <input file>", argv[0]);
+        return 1;
+    }
+    str input_file = argv[1];
+    str err;
+    auto (models, materials) = tobj::load_obj(input_file, tobj::GPU_LOAD_OPTIONS()).unwrap();
+
+    // TODO: process more than one model
+    tobj::Model model = models[0];
+    tobj::Mesh mesh = model.mesh();
+
+
+
+
+
     if (glfw::init() == 0) {
         return 1;
     }

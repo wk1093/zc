@@ -10,3 +10,7 @@ out = build
 [deps]
 glfw = 3.5.1
 glad = 4.6
+tobj = cargo:tobj
+
+[rust.tobj]
+load_obj = &str

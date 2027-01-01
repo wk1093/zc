@@ -22,6 +22,7 @@ generic<T> {
         self->items[self->len++] = v;
     }
     T Stack::pop() { return self->items[--self->len]; }
+    T operator[](Stack s, int i) { return s.items[i]; }
     int Stack::size() { return self->len; }
     void Stack::free() { c::free(self->items); }
     static Stack Stack::new() { Stack s = {}; return s; }
@@ -62,6 +63,13 @@ generic<T: numeric> {
 Stack<int> range(int n) {
     Stack<int> s = {};
     for (int i = 0; i < n; i++) s.push(i);
+    return s;
+}
+
+// Importers index the result without naming `Stack<short>` themselves.
+Stack<short> shorts(int n) {
+    Stack<short> s = {};
+    for (int i = 0; i < n; i++) s.push((short)(i * 10));
     return s;
 }
 

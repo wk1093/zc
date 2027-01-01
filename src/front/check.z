@@ -5441,6 +5441,10 @@ static void op_heads(Checker *ck, const char *ident, Type **tys, int n, PList *h
         if (ty_unq(t) && ty_unq(t)->kind == TY_PTR) t = ty_unq(t)->base;
         Record *r = op_record(t);
         if (!r) continue;
+        // A generic instance first seen through another module's API (e.g. a
+        // returned `vec::Vec<T>`) needs its members instantiated here too.
+        gen_ensure(ck, r);
+        if (ck->error) return;
         if (r->ginst) op_add_head(ck, heads, (Sym *)smap_get(&((GenInst *)r->ginst)->scope->names, ident));
         char *nss = r->ns ? ns_to_str(r->ns) : null;
         op_add_head(ck, heads, (Sym *)smap_get(&ck->qnames, qkey(ck, nss, ident)));

@@ -39,6 +39,9 @@ int c::main() {
     int *bx = coll::boxed<int>(&heap, 41);
     c::printf("%d %d %g\n", *bx + 1, q.scaled_sum(), pair_total<double>(q, 0.5));
     alloc::destroy<int>(&heap, bx);
+    auto sh = coll::shorts(3);
+    c::printf("%d %d\n", sh[1], sh[2]);
+    sh.free();
     d.free();
     s.free();
     w.free();
