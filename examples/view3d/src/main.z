@@ -24,9 +24,8 @@ int c::main(int argc, char **argv) {
     tobj::Mesh mesh = model.mesh();
     const float[:] in_vertices = mesh.positions();
     const float[:] in_normals = mesh.normals();
-    const float[:] in_texcoords = mesh.texcoords();
 
-    if (in_vertices.len == 0 || in_normals.len == 0 || in_texcoords.len == 0) {
+    if (in_vertices.len == 0 || in_normals.len == 0) {
         io::eprintln("Error: mesh has incomplete vertex data");
         return 1;
     }
@@ -37,8 +36,6 @@ int c::main(int argc, char **argv) {
         v.x = in_vertices[i * 3];
         v.y = in_vertices[i * 3 + 1];
         v.z = in_vertices[i * 3 + 2];
-        v.u = in_texcoords[i * 2];
-        v.v = in_texcoords[i * 2 + 1];
         v.nx = in_normals[i * 3];
         v.ny = in_normals[i * 3 + 1];
         v.nz = in_normals[i * 3 + 2];
@@ -65,10 +62,18 @@ int c::main(int argc, char **argv) {
     if (gl::loadGL(glfw::getProcAddress) == 0) {
         return 1;
     }
+    gl::viewport(0, 0, 800, 600);
+
+    glfw::setFramebufferSizeCallback(window, fn(glfw::Window* window, int width, int height) {
+        gl::viewport(0, 0, width, height);
+    });
+
+    gl::enable(gl::DEPTH_TEST);
+    gl::clearColor(0.1, 0.1, 0.1, 1.0);
 
     mat4 model_mat = mat4::identity();
     mat4 view_mat = mat4::look_at(
-        vec3::new(0.0, 0.0, 3.0), // eye
+        vec3::new(0.0, 0.0, 5.0), // eye
         vec3::new(0.0, 0.0, 0.0), // center
         vec3::new(0.0, 1.0, 0.0)  // up
     );
@@ -89,19 +94,48 @@ int c::main(int argc, char **argv) {
     gl::enableVertexAttribArray(0);
     gl::vertexAttribPointer(0, 3, gl::FLOAT, gl::FALSE, sizeof(gfx::Vertex), null);
     gl::enableVertexAttribArray(1);
-    gl::vertexAttribPointer(1, 2, gl::FLOAT, gl::FALSE, sizeof(gfx::Vertex), (void*)(3 * sizeof(float)));
-    gl::enableVertexAttribArray(2);
-    gl::vertexAttribPointer(2, 3, gl::FLOAT, gl::FALSE, sizeof(gfx::Vertex), (void*)(5 * sizeof(float)));
+    gl::vertexAttribPointer(1, 3, gl::FLOAT, gl::FALSE, sizeof(gfx::Vertex), (void*)(3 * sizeof(float)));
 
     gfx::Shader vertshader = gfx::Shader::new(gl::VERTEX_SHADER, @embed_str("vertex.glsl")).unwrap();
     gfx::Shader fragshader = gfx::Shader::new(gl::FRAGMENT_SHADER, @embed_str("fragment.glsl")).unwrap();
     gfx::Program shaderprogram = gfx::Program::new(vertshader, fragshader).unwrap();
 
+    dvec2 dragstart = dvec2::new(0, 0);
+    dvec2 dragend = dvec2::new(0, 0);
+    bool dragging = false;
+
     while (glfw::windowShouldClose(window) == 0) {
+
+
+        if (glfw::getMouseButton(window, glfw::MOUSE_BUTTON_LEFT) == glfw::PRESS) {
+            if (!dragging) {
+                dragging = true;
+                glfw::getCursorPos(window, &dragstart.x, &dragstart.y);
+            }
+        } else {
+            dragging = false;
+        }
+        if (dragging) {
+            glfw::getCursorPos(window, &dragend.x, &dragend.y);
+            dvec2 delta = dragend - dragstart;
+            dragstart = dragend;
+            double dist = delta.length();
+            if (dist > 0.0) {
+                // Rotate about the camera-space axis perpendicular to the drag (screen y points down),
+                // mapped to world space by the inverse (transpose) of the view rotation. Pre-multiplying
+                // applies it in world space, so dragging always follows the mouse however the model is turned.
+                vec4 view_axis = vec4::new(delta.y, delta.x, 0.0, 0.0);
+                vec3 axis = (view_mat.transpose() * view_axis).xyz;
+                model_mat = mat4::rotate(dist * 0.01, axis) * model_mat;
+            }
+        }
+
+
         gl::clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
         shaderprogram.use();
-        mat4 mvp_mat = proj_mat * view_mat * model_mat;
-        shaderprogram.setUniformMat4("u_MVP", mvp_mat);
+        shaderprogram.setUniformMat4("model", model_mat);
+        shaderprogram.setUniformMat4("view", view_mat);
+        shaderprogram.setUniformMat4("projection", proj_mat);
         vao.bind();
         gl::drawElements(gl::TRIANGLES, indices.len, gl::UNSIGNED_INT, indices.ptr);
         glfw::swapBuffers(window);
