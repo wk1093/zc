@@ -1,0 +1,126 @@
+import glad as gl;
+
+struct Vertex {
+    float x;
+    float y;
+    float z;
+    float u;
+    float v;
+    float nx;
+    float ny;
+    float nz;
+};
+
+struct VBO {
+    unsigned int id;
+};
+static result<VBO> VBO::new() {
+    VBO vbo;
+    gl::genBuffers(1, &vbo.id);
+    if (vbo.id == 0) {
+        return err("Failed to generate VBO");
+    }
+    return vbo;
+}
+result<void> VBO::bind(gl::Enum target) {
+    gl::bindBuffer(target, self->id);
+    if (gl::getError() != gl::NO_ERROR) {
+        return err("Failed to bind VBO");
+    }
+    return ok();
+}
+generic<T> {
+    result<void> VBO::setData(gl::Enum target, T[:] data, gl::Enum usage) {
+        gl::bindBuffer(target, self->id);
+        gl::bufferData(target, data.len * sizeof(T), data.ptr, usage);
+        if (gl::getError() != gl::NO_ERROR) {
+            return err("Failed to set VBO data");
+        }
+        return ok();
+    }
+}
+void VBO::delete() {
+    if (self->id == 0) {
+        return;
+    }
+    gl::deleteBuffers(1, &self->id);
+    self->id = 0;
+}
+
+struct Shader {
+    unsigned int id;
+};
+static result<Shader> Shader::new(gl::Enum type, const char *source) {
+    Shader shader;
+    shader.id = gl::createShader(type);
+    if (shader.id == 0) {
+        return err("Failed to create shader");
+    }
+    gl::shaderSource(shader.id, 1, &source, null);
+    gl::compileShader(shader.id);
+    int success;
+    gl::getShaderiv(shader.id, gl::COMPILE_STATUS, &success);
+    if (success == 0) {
+        char infoLog[512];
+        gl::getShaderInfoLog(shader.id, 512, null, infoLog);
+        return err(infoLog);
+    }
+    return shader;
+}
+void Shader::delete() {
+    if (self->id == 0) {
+        return;
+    }
+    gl::deleteShader(self->id);
+    self->id = 0;
+}
+struct Program {
+    unsigned int id;
+};
+static result<Program> Program::new(Shader vert, Shader frag) {
+    Program program;
+    program.id = gl::createProgram();
+    if (program.id == 0) {
+        return err("Failed to create program");
+    }
+    gl::attachShader(program.id, vert.id);
+    gl::attachShader(program.id, frag.id);
+    gl::linkProgram(program.id);
+    int success;
+    gl::getProgramiv(program.id, gl::LINK_STATUS, &success);
+    if (success == 0) {
+        char infoLog[512];
+        gl::getProgramInfoLog(program.id, 512, null, infoLog);
+        return err(infoLog);
+    }
+    return program;
+}
+void Program::delete() {
+    if (self->id == 0) {
+        return;
+    }
+    gl::deleteProgram(self->id);
+    self->id = 0;
+}
+
+struct VAO {
+    unsigned int id;
+};
+static result<VAO> VAO::new() {
+    VAO vao;
+    gl::genVertexArrays(1, &vao.id);
+    if (vao.id == 0) {
+        return err("Failed to create VAO");
+    }
+    return vao;
+}
+void VAO::bind() {
+    gl::bindVertexArray(self->id);
+}
+void VAO::delete() {
+    if (self->id == 0) {
+        return;
+    }
+    gl::deleteVertexArrays(1, &self->id);
+    self->id = 0;
+}

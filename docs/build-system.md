@@ -617,6 +617,12 @@ hover documentation, not function bodies, and are not used to compile or link pr
 example, `zc install zstd --prefix=/opt/z` puts standard library docs under
 `/opt/z/lib/z/doc/zlang/`. `zc uninstall` removes them along with the installed library.
 
+`[deps]` packages are built with `--emit-docs`, which writes the same kind of files to the
+dependency's build output as `<out>/doc/<output>/<module>.z`. Unlike installed docs, these also
+list undocumented functions and every exported macro, so the language server can show hover and
+go-to-definition for registry and git packages whose project files aren't kept. Pass
+`--emit-docs` to `zc build` to write them for your own library.
+
 Library targets are compiled as position-independent code with every backend, so a
 `dylib` can link static libraries such as `libzlang.a`.
 

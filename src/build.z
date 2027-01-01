@@ -180,6 +180,7 @@ struct ProjectConfig {
     char  *backend;     // "native" (default; "llvm" for targets it lacks), "llvm" or "c"
     int    emit_llvm;   // llvm backend: also write the IR next to each object (.ll)
     int    emit_zir;    // llvm/c backends: also write the ZIR next to each object (.zir)
+    int    emit_docs;   // [deps] builds, --emit-docs: also write API docs to <out>/doc/<output>/ (language server)
     char  *cc;          // C compiler/linker driver (null: $CC, else gcc/cc)
     char  *triple;      // target triple (null: the host); cross-compilation
     char  *targets;     // [build] targets: what `--target=all` means (null: per-backend list)
@@ -210,6 +211,9 @@ struct ProjectConfig {
     vec::Vec<char *> c_includes;
     vec::Vec<char *> c_links;
 };
+
+// Writes the API docs of a project built with `emit_docs`; 0 on failure.
+typedef int (*DocsWriter)(const ProjectConfig *);
 
 // The build profile every project loaded from now on uses: `release` (1, the
 // default) or `debug` (0, `--debug`). It picks the [profile.NAME] section and
@@ -4981,7 +4985,23 @@ static int toolchain_links(const ProjectConfig *cfg, const char *cc) {
     return linked;
 }
 
+static DocsWriter docs_writer = null;
+
+// Registers the function that writes API docs for projects built with
+// `emit_docs` (zc::definition owns the declaration scanner).
+void set_docs_writer(DocsWriter writer) { docs_writer = writer; }
+
+static result<void *> build_project_outputs(const ProjectConfig *cfg);
+
 result<void *> build_project(const ProjectConfig *cfg) {
+    result<void *> built = build_project_outputs(cfg);
+    if (!built.error && cfg->emit_docs && docs_writer && string::cmp(cfg->target, "exe") != 0 && !docs_writer(cfg)) {
+        io::eprintf("warning: could not write API docs for '%s' to %s/doc\n", cfg->name, cfg->out_dir);
+    }
+    return built;
+}
+
+static result<void *> build_project_outputs(const ProjectConfig *cfg) {
     // A generic library has both variants, from the same objects, so installing
     // after a build has nothing left to make; a linkage flag selects just one.
     int archive = project_builds_archive(cfg);
@@ -6137,6 +6157,35 @@ static int install_docs(const ProjectConfig *cfg, const char *lib_dir, const cha
         line = end ? end + 1 : null;
     }
     return 1;
+}
+
+// Writes `docs` to <out>/doc/<output>/<namespace>.z, the layout of installed
+// docs, so the language server can show a built dependency's API. Files for
+// modules the project no longer has are removed.
+int write_build_docs(const ProjectConfig *cfg, const vec::Vec<InstallDoc> *docs) {
+    char *base = string::concat(cfg->out_dir, "/doc/");
+    char *directory = string::concat(base, cfg->output);
+    char *prefix = string::concat(directory, "/");
+    defer z::free(base);
+    defer z::free(directory);
+    defer z::free(prefix);
+    vec::Vec<char *> written = vec::Vec<char *>::new();
+    int ok_all = install_docs(cfg, cfg->out_dir, "", docs, &written);
+    result<vec::Vec<char *>> names = fs::list(directory);
+    if (!names.error) {
+        for (size_t i = 0; ok_all && i < names.val.length; i++) {
+            if (!has_suffix(names.val.data[i], ".z")) continue;
+            char *path = string::concat(prefix, names.val.data[i]);
+            int current = 0;
+            for (size_t k = 0; !current && k < written.length; k++) current = string::cmp(path, written.data[k]) == 0;
+            if (!current && fs::remove(path).error) ok_all = 0;
+            z::free(path);
+        }
+        fs::free_list(&names.val);
+    }
+    for (size_t i = 0; i < written.length; i++) z::free(written.data[i]);
+    written.free();
+    return ok_all;
 }
 
 static int install_tree(const char *from, const char *to, vec::Vec<char *> *files) {

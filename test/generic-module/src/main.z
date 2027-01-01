@@ -1,10 +1,19 @@
 import z::io;
 import z::alloc;
 import coll;
+import coll as cl;
 
 cdep "stdio.h";
 
 long add(long acc, int v) { return acc + v; }
+
+// An aliased type in a local generic block's signature and body.
+generic<T> {
+    T pair_total(cl::Pair p, T k) {
+        cl::Pair q = p;
+        return (T)q.sum() * k;
+    }
+}
 
 int c::main() {
     coll::Stack<int> s = coll::range(5);
@@ -28,7 +37,7 @@ int c::main() {
     c::printf("%d %g %d\n", hops, cells[0].value, (int)sizeof(coll::Cell<char>) == (int)sizeof(void *));
     alloc::Allocator heap = alloc::heap();
     int *bx = coll::boxed<int>(&heap, 41);
-    c::printf("%d %d\n", *bx + 1, q.scaled_sum());
+    c::printf("%d %d %g\n", *bx + 1, q.scaled_sum(), pair_total<double>(q, 0.5));
     alloc::destroy<int>(&heap, bx);
     d.free();
     s.free();

@@ -2213,6 +2213,9 @@ static result<int> build_pkg(Ctx *x, vec::Vec<Pkg *> *all, Pkg *p, int depth) {
         project_config_free(cfg); z::free(src);
         return err(msg);
     }
+    // API docs under <out>/doc give the language server hover and
+    // go-to-definition for packages whose sources it cannot find.
+    cfg->emit_docs = 1;
     result<void *> br = build_project(cfg);
     if (br.error) {
         char *msg = fmt_str("building dependency {} {} failed: {}", p->name, p->version, br.errmsg ? br.errmsg : "error");

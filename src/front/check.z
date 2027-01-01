@@ -2731,7 +2731,7 @@ static Decl *gen_parse(Checker *ck, GenBlock *gb) {
     Loc ploc;
     c::memset(&ploc, 0, sizeof(Loc));
     Decl *g = parse_generic_instance(ck->a, gb->text, gb->file, gb->line, ck->types ? ck->types : ck->ctypes,
-                                     gb->extra, gb->nextra, &perr, &ploc);
+                                     &gb->aliases, gb->extra, gb->nextra, &perr, &ploc);
     if (!g) ck_error(ck, ploc, "%s", perr ? perr : "could not parse the `generic` block");
     return g;
 }

@@ -3359,10 +3359,13 @@ Unit *parse_unit_at(FArena *a, const char *src, const char *file, int line_base,
 // Parses the source of a generic block for instantiation: its body
 // declarations land in ->inner, parsed with the block's parameters, `extra`
 // (parameters of enclosing blocks) and the block's struct names as types.
+// `aliases` holds the defining file's (alias, module) import pairs so that
+// `alias::Type` still parses as a type.
 Decl *parse_generic_instance(FArena *a, const char *src, const char *file, int line_base, FNameSet *types,
-                             char **extra, int nextra, char **error, Loc *eloc) {
+                             PList *aliases, char **extra, int nextra, char **error, Loc *eloc) {
     FParser p;
     parser_init(&p, a, src, types);
+    if (aliases) p.aliases = *aliases;
     p.locals = nameset_new(a);
     for (int i = 0; i < nextra; i++) nameset_add(p.locals, extra[i]);
     p.expand = 1;

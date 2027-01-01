@@ -1,6 +1,6 @@
 ns coll;
 
-import z::alloc;
+import z::alloc as al;
 
 cdep "stdlib.h";
 
@@ -79,10 +79,11 @@ generic<T> {
 }
 
 
-// Uses zstd's generic alloc::make, so importers need alloc's type names.
+// Uses zstd's generic alloc::make through an import alias, so importers need
+// alloc's type names and the alias when the block is instantiated.
 generic<T> {
-    T *boxed(alloc::Allocator *a, T v) {
-        T *p = alloc::make<T>(a);
+    T *boxed(al::Allocator *a, T v) {
+        T *p = al::make<T>(a);
         *p = v;
         return p;
     }

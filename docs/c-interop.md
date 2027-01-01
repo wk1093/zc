@@ -206,6 +206,9 @@ For example, with `headers = stdio.h`, a binding imported as `stdio` exposes
 defines, and macros from compiler preincludes aren't exported. Internal names such
 as `__name` are skipped unless named in `allow`. The aliases use the same C macro support
 and limitations as `c::NAME`; the headers must see the same preprocessor settings when compiled.
+When a macro names a function-pointer variable, as in GLAD's `#define glClear glad_glClear`,
+the generated alias gets a comment with the pointer type's signature, such as
+`// void clear(GLbitfield mask)`, which the language server shows on hover.
 
 ### Filtering and renaming
 

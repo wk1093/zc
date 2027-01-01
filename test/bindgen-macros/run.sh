@@ -73,3 +73,20 @@ if "$ZC" build no-markers.zproj --backend="$BACKEND" -j2 > no-markers.log 2>&1 |
 fi
 [ "$BACKEND" != c ] || make -s -C build/c OUTDIR=.. > make.log 2>&1 || { cat make.log; exit 1; }
 ./build/demo
+
+# A macro naming a function-pointer variable (a GLAD-style loader) gets the
+# pointer type's signature as its documentation.
+cat > include/loader.h <<'EOF'
+typedef int (*PFNADDPROC)(int first, int second);
+extern PFNADDPROC loader_add;
+#define loaderAdd loader_add
+EOF
+cat > src/loader.zgen <<'EOF'
+[bindgen]
+module = demo::loader
+headers = loader.h
+include_dirs = include
+import_macros = true
+allow = loaderAdd
+EOF
+"$ZC" bindgen src/loader.zgen --stdout | grep -B1 '^#Xdefine loaderAdd'

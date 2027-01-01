@@ -432,8 +432,9 @@ static void def_add_installed_docs(DefWorkspace *ws, const char *dir) {
 }
 
 // Adds the sources of the project that produced a library directory, found
-// through a project.zproj next to (or one level above) the directory.
-static void def_add_library(DefWorkspace *ws, const char *dir) {
+// through a project.zproj next to (or one level above) the directory. 0 when
+// there is none, as for packages built in the zc cache.
+static int def_add_library(DefWorkspace *ws, const char *dir) {
     const char *candidates[2];
     candidates[0] = "/../project.zproj";
     candidates[1] = "/project.zproj";
@@ -453,10 +454,11 @@ static void def_add_library(DefWorkspace *ws, const char *dir) {
                 project_config_free(loaded.val);
             }
             z::free(zproj);
-            return;
+            return 1;
         }
         if (zproj) z::free(zproj);
     }
+    return 0;
 }
 
 static void def_workspace_free(DefWorkspace *ws) {
@@ -479,11 +481,12 @@ static void def_workspace_init(DefWorkspace *ws, const ProjectConfig *cfg, const
         for (size_t i = 0; i < cfg->num_src_dirs; i++) def_add_root(ws, cfg->src_dirs[i], cfg);
         for (size_t i = 0; i < cfg->num_lib_dirs; i++) def_add_library(ws, cfg->lib_dirs[i]);
         for (size_t i = 0; i < cfg->num_dylib_dirs; i++) def_add_library(ws, cfg->dylib_dirs[i]);
-        // [deps] packages: their build dir sits next to their project.zproj
+        // [deps] packages: their build dir sits next to their project.zproj,
+        // or, for cached packages, holds the API docs written by the build
         vec::Vec<char *> packages = vec::Vec<char *>::new();
         project_package_dirs(cfg, &packages);
         for (size_t i = 0; i < packages.length; i++) {
-            def_add_library(ws, packages.data[i]);
+            if (!def_add_library(ws, packages.data[i])) def_add_installed_docs(ws, packages.data[i]);
             z::free(packages.data[i]);
         }
         packages.free();
@@ -1100,8 +1103,34 @@ static void def_item_token(DefItems *list, const char *source, const SyntaxToken
     def_item_add(list, source + t->start, t->length, kind, detail);
 }
 
+static void def_doc_lines(DefBuf *out, const char *doc) {
+    for (const char *p = doc; *p;) {
+        const char *end = p;
+        while (*end && *end != '\n') end++;
+        dbuf_push(out, "// ");
+        dbuf_push_n(out, p, (size_t)(end - p));
+        dbuf_push(out, "\n");
+        p = *end ? end + 1 : end;
+    }
+}
+
+// A macro, whose `#` is `hash`: its comment, if any, and directive line.
+static void def_doc_macro(DefBuf *out, const char *source, const SyntaxToken *hash) {
+    char *doc = def_doc_comment(source, hash->line);
+    if (doc) {
+        def_doc_lines(out, doc);
+        z::free(doc);
+    }
+    const char *start = source + hash->start;
+    const char *end = start;
+    while (*end && *end != '\n') end++;
+    dbuf_push_n(out, start, (size_t)(end - start));
+    dbuf_push(out, "\n\n");
+}
+
+// Appends a declaration with its doc comment; undocumented ones only with `all`.
 static void def_doc_declaration(DefBuf *out, const char *source, const vec::Vec<SyntaxToken> *tokens,
-                                size_t name, const char *open, const char *close, int method) {
+                                size_t name, const char *open, const char *close, int method, int all) {
     size_t first = name;
     while (first) {
         const SyntaxToken *prev = &tokens->data[first - 1];
@@ -1112,32 +1141,25 @@ static void def_doc_declaration(DefBuf *out, const char *source, const vec::Vec<
     if (first == name) return;
     const SyntaxToken *begin = &tokens->data[first];
     char *doc = def_doc_comment(source, begin->line);
-    if (!doc) return;
-    defer z::free(doc);
+    if (!doc && !all) return;
     int depth = 1;
     for (size_t i = name + 2; i < tokens->length; i++) {
         const SyntaxToken *t = &tokens->data[i];
         if (def_is(source, t, open)) depth++;
         if (!def_is(source, t, close) || --depth != 0) continue;
-        for (const char *p = doc; *p;) {
-            const char *end = p;
-            while (*end && *end != '\n') end++;
-            dbuf_push(out, "// ");
-            dbuf_push_n(out, p, (size_t)(end - p));
-            dbuf_push(out, "\n");
-            p = *end ? end + 1 : end;
-        }
+        if (doc) def_doc_lines(out, doc);
         char *decl = def_dedent(source + begin->start, source + t->start + t->length);
         dbuf_push(out, decl);
         dbuf_push(out, ";\n\n");
         z::free(decl);
-        return;
+        break;
     }
+    if (doc) z::free(doc);
 }
 
 // Top-level names of a file (`owner` null) or the fields, methods and
 // enumerators of type `owner`. Generic and cextern blocks are transparent.
-static void def_scan(const char *source, const char *owner, int instance, DefItems *list, DefBuf *docs) {
+static void def_scan(const char *source, const char *owner, int instance, DefItems *list, DefBuf *docs, int docs_all) {
     vec::Vec<SyntaxToken> tokens = def_tokens(source);
     // For each open brace: 1 transparent, 2 record body, 3 enum body, 4 other.
     vec::Vec<int> braces = vec::Vec<int>::new();
@@ -1157,6 +1179,11 @@ static void def_scan(const char *source, const char *owner, int instance, DefIte
                 (def_is(source, t, "define") || def_is(source, t, "Xdefine")) && next &&
                 next->directive_id == t->directive_id && next->kind == 3) {
                 def_item_token(list, source, next, DEF_K_CONSTANT, 0);
+            }
+            if (docs && docs_all && !owner && depth == 0 && prev && def_is(source, prev, "#") &&
+                (def_is(source, t, "define") || def_is(source, t, "Xdefine")) && next &&
+                next->directive_id == t->directive_id && next->kind == 3) {
+                def_doc_macro(docs, source, prev);
             }
             continue;
         }
@@ -1202,7 +1229,7 @@ static void def_scan(const char *source, const char *owner, int instance, DefIte
             pending_owned = owner && def_name_is(source, t, owner);
             if (!owner && depth == 0) {
                 if (list) def_item_token(list, source, t, pending == 3 ? DEF_K_ENUM : DEF_K_STRUCT, 0);
-                if (docs && def_is(source, next, "{")) def_doc_declaration(docs, source, &tokens, i, "{", "}", 0);
+                if (docs && def_is(source, next, "{")) def_doc_declaration(docs, source, &tokens, i, "{", "}", 0, 0);
             }
             continue;
         }
@@ -1211,7 +1238,7 @@ static void def_scan(const char *source, const char *owner, int instance, DefIte
                 int method = qualified && i >= 3 && !def_is(source, &tokens.data[i - 2], "c");
                 int function = !qualified && ((prev->kind == 3 && def_not_declarator_keyword(source, prev)) ||
                                                def_is(source, prev, "*") || def_is(source, prev, ">"));
-                if (method || function) def_doc_declaration(docs, source, &tokens, i, "(", ")", method);
+                if (method || function) def_doc_declaration(docs, source, &tokens, i, "(", ")", method, docs_all);
             }
             continue;
         }
@@ -1261,10 +1288,12 @@ static void def_scan(const char *source, const char *owner, int instance, DefIte
 }
 
 static void def_collect(const char *source, const char *owner, int instance, DefItems *list) {
-    def_scan(source, owner, instance, list, null);
+    def_scan(source, owner, instance, list, null, 0);
 }
 
-vec::Vec<InstallDoc> collect_install_docs(const ProjectConfig *cfg) {
+// Documented declarations per module; with `all`, undocumented functions and
+// macros too (the docs of built dependencies).
+static vec::Vec<InstallDoc> collect_docs(const ProjectConfig *cfg, int all) {
     vec::Vec<InstallDoc> docs = vec::Vec<InstallDoc>::new();
     if (string::cmp(cfg->target, "exe") == 0) return docs;
     DefWorkspace ws = {};
@@ -1273,13 +1302,14 @@ vec::Vec<InstallDoc> collect_install_docs(const ProjectConfig *cfg) {
     for (size_t i = 0; i < ws.files.length; i++) {
         const DefFile *file = &ws.files.data[i];
         DefBuf declarations = {};
-        def_scan(file->text, null, 0, null, &declarations);
+        def_scan(file->text, null, 0, null, &declarations, all);
         if (!declarations.len) continue;
         size_t pos = 0;
         while (pos < docs.length && string::cmp(docs.data[pos].module, file->ns) != 0) pos++;
         if (pos == docs.length) {
             DefBuf text = {};
-            dbuf_push(&text, "// Installed API documentation; not a compilation input.\nns ");
+            dbuf_push(&text, all ? "// API documentation generated by zc; not a compilation input.\nns "
+                                : "// Installed API documentation; not a compilation input.\nns ");
             dbuf_push(&text, file->ns);
             dbuf_push(&text, ";\n\n");
             dbuf_push(&text, declarations.data);
@@ -1294,6 +1324,22 @@ vec::Vec<InstallDoc> collect_install_docs(const ProjectConfig *cfg) {
     }
     def_workspace_free(&ws);
     return docs;
+}
+
+vec::Vec<InstallDoc> collect_install_docs(const ProjectConfig *cfg) {
+    return collect_docs(cfg, 0);
+}
+
+// The `DocsWriter` for projects built with `emit_docs`.
+int write_project_docs(const ProjectConfig *cfg) {
+    vec::Vec<InstallDoc> docs = collect_docs(cfg, 1);
+    int ok = write_build_docs(cfg, &docs);
+    for (size_t i = 0; i < docs.length; i++) {
+        z::free(docs.data[i].module);
+        z::free(docs.data[i].text);
+    }
+    docs.free();
+    return ok;
 }
 
 // Parameters and block-scoped variables visible at token `cursor`.

@@ -71,6 +71,8 @@ static void print_usage() {
         "                              list, building each triple into OUT/<triple>\n"
         "  --emit-llvm                 use the llvm backend and keep the LLVM IR next to each object\n"
         "  --emit-zir                  keep the ZIR next to each object\n"
+        "  --emit-docs                 write library API docs to OUT/doc/<output>/ for the language server\n"
+        "                              (always on for [deps] builds)\n"
         "  --static                    build/link static variants and a fully static executable when possible,\n"
         "                              falling back to shared libraries with a warning\n"
         "  --dynamic                   build/link shared variants, falling back to archives with a warning\n"
@@ -91,6 +93,7 @@ struct BuildOptions {
     const char *triple;
     int emit_llvm;
     int emit_zir;
+    int emit_docs;
     int jobs;
     const char *opt;
     LinkMode link_mode;
@@ -120,6 +123,7 @@ static int parse_build_options(int *argc, const char **argv, BuildOptions *opts)
     opts->triple = null;
     opts->emit_llvm = 0;
     opts->emit_zir = 0;
+    opts->emit_docs = 0;
     opts->jobs = 0;
     opts->opt = null;
     opts->link_mode = LinkMode::MODE_DEFAULT;
@@ -184,6 +188,8 @@ static int parse_build_options(int *argc, const char **argv, BuildOptions *opts)
             opts->emit_llvm = 1;
         } else if (string::cmp(arg, "--emit-zir") == 0) {
             opts->emit_zir = 1;
+        } else if (string::cmp(arg, "--emit-docs") == 0) {
+            opts->emit_docs = 1;
         } else if (string::cmp(arg, "--static") == 0 || string::cmp(arg, "--dynamic") == 0 ||
                    string::cmp(arg, "--force-static") == 0 || string::cmp(arg, "--force-dynamic") == 0) {
             LinkMode mode = LinkMode::MODE_STATIC;
@@ -254,6 +260,7 @@ static void apply_build_options(ProjectConfig *cfg, const BuildOptions *opts) {
         cfg->cc = string::dup(opts->cc);
     }
     if (opts->emit_zir) cfg->emit_zir = 1;
+    if (opts->emit_docs) cfg->emit_docs = 1;
     if (opts->opt) {
         // appended last so it overrides any -O in the project's cflags
         char **flags = (char **)z::malloc((cfg->num_cflags + 1) * sizeof(char *));
@@ -1247,6 +1254,7 @@ int c::main(int argc, const char **argv) {
     if (argc < 2 || string::cmp(argv[1], "lsp") != 0) alloc::retain_heap(64 << 20);
     // Internal: one module of a parallel build (see build_spawn_worker).
     if (argc == 3 && string::cmp(argv[1], "--zc-build-worker") == 0) return build_worker_main(argv[2]);
+    set_docs_writer(definition::write_project_docs);
     if (argc < 2) {
         print_usage();
         return 1;

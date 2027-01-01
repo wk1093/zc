@@ -131,6 +131,7 @@ These options are accepted by `build`, `run`, `test`, `install`, `fetch`, `packa
 | `--emit-llvm` | Use the `llvm` backend and keep `build/obj/<file>.ll`. Conflicts with other `--backend` values. |
 | `--triple=<target>` | Cross-compile for a target triple (see [Build System](./build-system.md#cross-compiling)). |
 | `--emit-zir` | Keep `build/obj/<file>.zir`. |
+| `--emit-docs` | For libraries, write API docs to `build/doc/<output>/` for the language server. Always on for `[deps]` builds. |
 | `-j N`, `-jN`, `--jobs=N` | Build up to `N` modules at once. Default: one per CPU core; `-j1` builds in a single process. |
 
 Options may appear before or after the project argument; unknown `--` options are errors.

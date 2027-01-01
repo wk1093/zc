@@ -10,3 +10,5 @@ NOT_LISTED
 POINT
 STRINGIFY
 8 hello 8 7 7
+// int loaderAdd(int first, int second)
+#Xdefine loaderAdd c::loaderAdd

@@ -96,6 +96,8 @@ struct BindgenMacro {
     char *name;
     BindgenMacroKind kind;
     char *zname;
+    char *target;     // object-like macro whose body is one identifier: that identifier
+    char *signature;  // `RET(PARAMS)` when `target` is a function-pointer variable
 };
 
 struct BindgenFunction {
@@ -1442,15 +1444,27 @@ static void bind_macro_directive(BindgenConfig *cfg, const char *p, const char *
         while (p < end && bind_is_space(*p)) p++;
         if (p < end) kind = function_like ? BindgenMacroKind::Function : BindgenMacroKind::Object;
     }
+    char *target = null;
+    if (kind == BindgenMacroKind::Object && p < end && bind_is_ident_start(*p)) {
+        const char *word = p;
+        while (p < end && bind_is_ident_char(*p)) p++;
+        const char *rest = p;
+        while (rest < end && bind_is_space(*rest)) rest++;
+        if (rest == end) target = bind_slice(word, (size_t)(p - word));
+    }
     for (size_t i = 0; i < macros->length; i++) {
         if (string::cmp(macros->data[i].name, name) != 0) continue;
         macros->data[i].kind = kind;
+        if (macros->data[i].target) z::free(macros->data[i].target);
+        macros->data[i].target = target;
         z::free(name);
         return;
     }
-    if (kind == BindgenMacroKind::Undefined) z::free(name);
-    else {
-        BindgenMacro macro = {name, kind, null};
+    if (kind == BindgenMacroKind::Undefined) {
+        z::free(name);
+        if (target) z::free(target);
+    } else {
+        BindgenMacro macro = {name, kind, null, target, null};
         macros->push(macro);
     }
 }
@@ -1497,6 +1511,80 @@ static int bind_try_global(
     g->name = name; g->type = type; g->is_extern = bind_has_word(stmt, "extern");
     bind_push_records(globals, g);
     return 1;
+}
+
+// Appends `s[0..n)` with whitespace runs collapsed to one space and trimmed.
+static void bind_push_collapsed(mangle::StrBuf *out, const char *s, size_t n) {
+    int space = 0;
+    size_t start = out->len;
+    for (size_t i = 0; i < n; i++) {
+        if (bind_is_space(s[i])) { space = 1; continue; }
+        if (space && out->len > start) out->push(" ");
+        space = 0;
+        out->push_char(s[i]);
+    }
+}
+
+// For `typedef RET (CC *NAME)(PARAMS);`, a function-pointer typedef, sets
+// `*name` and returns `RET(PARAMS)`. Null for other statements.
+static char *bind_fnptr_typedef(const char *stmt, char **name) {
+    if (string::ncmp(stmt, "typedef", 7) != 0 || !bind_is_space(stmt[7])) return null;
+    const char *open = string::chr(stmt, '(');
+    if (!open) return null;
+    const char *p = open + 1;
+    while (*p && *p != '*' && *p != ')' && *p != '(') p++;
+    if (*p != '*') return null;
+    p++;
+    while (bind_is_space(*p)) p++;
+    const char *word = p;
+    if (!bind_is_ident_start(*p)) return null;
+    while (bind_is_ident_char(*p)) p++;
+    const char *word_end = p;
+    while (bind_is_space(*p)) p++;
+    if (*p != ')') return null;
+    p++;
+    while (bind_is_space(*p)) p++;
+    if (*p != '(') return null;
+    const char *close = string::rchr((char *)p, ')');
+    if (!close) return null;
+    mangle::StrBuf sig; sig.init();
+    bind_push_collapsed(&sig, stmt + 7, (size_t)(open - stmt - 7));
+    bind_push_collapsed(&sig, p, (size_t)(close - p + 1));
+    *name = bind_slice(word, (size_t)(word_end - word));
+    return sig.take();
+}
+
+// Signatures for macros that alias function-pointer variables, as loaders such
+// as GLAD declare their API (`#define glClear glad_glClear`).
+static void bind_resolve_macro_signatures(vec::Vec<BindgenMacro> *macros, vec::Vec<void *> *globals,
+                                          const vec::Vec<BindgenStatement> *statements) {
+    vec::Vec<char *> names = vec::Vec<char *>::new();
+    vec::Vec<char *> sigs = vec::Vec<char *>::new();
+    for (size_t i = 0; i < statements->length; i++) {
+        char *name = null;
+        char *sig = bind_fnptr_typedef(statements->data[i].text, &name);
+        if (!sig) continue;
+        names.push(name);
+        sigs.push(sig);
+    }
+    for (size_t i = 0; names.length && i < macros->length; i++) {
+        BindgenMacro *m = &macros->data[i];
+        if (!m->target || m->kind != BindgenMacroKind::Object) continue;
+        const char *type = null;
+        for (size_t g = 0; !type && g < globals->length; g++) {
+            const BindgenGlobal *global = (const BindgenGlobal *)globals->data[g];
+            if (string::cmp(global->name, m->target) == 0) type = global->type;
+        }
+        if (!type) continue;
+        if (string::ncmp(type, "c::", 3) == 0) type += 3;
+        for (size_t k = 0; k < names.length; k++) {
+            if (string::cmp(names.data[k], type) != 0) continue;
+            m->signature = string::dup(sigs.data[k]);
+            break;
+        }
+    }
+    bind_free_strings(names.data, names.length);
+    bind_free_strings(sigs.data, sigs.length);
 }
 
 static int bind_parse_typedef(
@@ -2037,6 +2125,12 @@ static char *bind_generate_source(
     for (size_t i = 0; i < macros->length; i++) {
         const BindgenMacro *m = &macros->data[i];
         if (m->kind == BindgenMacroKind::Undefined) continue;
+        if (m->signature) {
+            // `RET(PARAMS)`: the name goes before the parameter list
+            const char *params = string::chr(m->signature, '(');
+            out.push("// "); out.push_n(m->signature, (size_t)(params - m->signature));
+            out.push(" "); out.push(m->zname); out.push(params); out.push("\n");
+        }
         out.push("#Xdefine "); out.push(m->zname);
         if (m->kind == BindgenMacroKind::Function) out.push("(...)");
         out.push(" c::"); out.push(m->name);
@@ -2176,6 +2270,7 @@ const char *bindgen_run(const char *config_path, const char *output_override, in
         }
     }
 
+    bind_resolve_macro_signatures(&macros, &globals, &statements);
     char *generated = bind_generate_source(cfg, &functions, &typedefs, &globals, &structs, &macros);
     int success = 1;
     bindgen_wrote = 0;
@@ -2195,6 +2290,8 @@ const char *bindgen_run(const char *config_path, const char *output_override, in
     for (size_t i = 0; i < macros.length; i++) {
         z::free(macros.data[i].name);
         if (macros.data[i].zname) z::free(macros.data[i].zname);
+        if (macros.data[i].target) z::free(macros.data[i].target);
+        if (macros.data[i].signature) z::free(macros.data[i].signature);
     }
     macros.free();
     bind_free_strings(typedef_names.data, typedef_names.length);

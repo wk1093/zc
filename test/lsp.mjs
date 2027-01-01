@@ -339,6 +339,49 @@ try {
   assert.match(depReply(40)?.contents.value ?? '', /int answer\(\)[\s\S]*The published answer\./);
   assert.equal(depReply(41)?.uri, pathToFileURL(api).href);
   assert.equal(depReply(41)?.range.start.line, 3);
+
+  // A [deps] package built in the zc cache, with no project.zproj beside its
+  // build directory: the language server reads the API docs the build wrote.
+  writeFileSync(join(library, '.gitignore'), 'build/\n');
+  writeFileSync(join(library, 'src', 'plain.z'), 'int plain(int x) { return x; }\n');
+  const git = (...args) => {
+    const result = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args],
+      { cwd: library, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  git('init', '-q');
+  git('add', '-A');
+  git('commit', '-qm', 'v1');
+  git('tag', 'v1');
+  const cachedApp = join(root, 'cached-app');
+  mkdirSync(join(cachedApp, 'src'), { recursive: true });
+  writeFileSync(join(cachedApp, 'project.zproj'),
+    `[project]\nname = cachedapp\ntarget = exe\n[deps]\ndoclib = git:file://${library}#v1\n`);
+  const cachedMain = join(cachedApp, 'src', 'main.z');
+  const cachedText = 'import doclib::api;\nimport doclib::plain;\n' +
+    'int c::main() { return api::answer() + plain::plain(0); }\n';
+  writeFileSync(cachedMain, cachedText);
+  const cachedBuild = spawnSync(compiler, ['build', cachedApp],
+    { encoding: 'utf8', env: { ...process.env, ZC_CACHE: join(root, 'cache') } });
+  assert.equal(cachedBuild.status, 0, cachedBuild.stderr + cachedBuild.stdout);
+  const cachedUri = pathToFileURL(cachedMain).href;
+  const cachedAt = (name) => ({ line: 2, character: cachedText.split('\n')[2].indexOf(name) });
+  const cachedReplies = run([
+    request('init', 'initialize'),
+    notification('didOpen', { textDocument: { uri: cachedUri, version: 1, text: cachedText } }),
+    { id: 50, method: 'textDocument/hover', params: { textDocument: { uri: cachedUri }, position: cachedAt('answer') } },
+    { id: 51, method: 'textDocument/definition', params: { textDocument: { uri: cachedUri }, position: cachedAt('answer') } },
+    { id: 53, method: 'textDocument/hover', params: { textDocument: { uri: cachedUri }, position: cachedAt('plain(0)') } },
+    request(54, 'shutdown'),
+    { method: 'exit' },
+  ]);
+  const cachedReply = (id) => cachedReplies.find((reply) => reply.id === id).result;
+  assert.match(cachedReply(50)?.contents.value ?? '', /int answer\(\)[\s\S]*The published answer\./);
+  assert.match(cachedReply(51)?.uri ?? '', /\/doc\/doclib\/doclib\.api\.z$/);
+  assert.doesNotMatch(readFileSync(new URL(cachedReply(51).uri), 'utf8'), /hidden/);
+  const nativeDoc = new URL('doclib.native.z', cachedReply(51).uri);
+  assert.match(readFileSync(nativeDoc, 'utf8'), /The input integer\.[\s\S]*int abs\(int value\)/);
+  assert.match(cachedReply(53)?.contents.value ?? '', /int plain\(int x\)/);
   command('install', library, `--prefix=${prefix}`);
   const docDir = join(libDir, 'doc', 'doclib');
   const apiDoc = join(docDir, 'doclib.api.z');

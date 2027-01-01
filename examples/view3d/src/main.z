@@ -1,0 +1,54 @@
+import glad as gl;
+import glfw;
+
+import gfx;
+
+
+int c::main() {
+    if (glfw::init() == 0) {
+        return 1;
+    }
+    defer glfw::terminate();
+
+    glfw::windowHint(glfw::CONTEXT_VERSION_MAJOR, 4);
+    glfw::windowHint(glfw::CONTEXT_VERSION_MINOR, 6);
+    glfw::windowHint(glfw::OPENGL_PROFILE, glfw::OPENGL_CORE_PROFILE);
+    
+    glfw::Window* window = glfw::createWindow(800, 600, "View3D", null, null);
+    if (window == null) {
+        return 1;
+    }
+    defer glfw::destroyWindow(window);
+
+    glfw::makeContextCurrent(window);
+    if (gl::loadGL(glfw::getProcAddress) == 0) {
+        return 1;
+    }
+
+    // TODO: load vertices, for now just a simple cube
+    gfx::Vertex[] vertices = {
+        { -0.5, -0.5, -0.5, 0.0, 0.0, 0.0, 0.0, -1.0 },
+        {  0.5, -0.5, -0.5, 1.0, 0.0, 0.0, 0.0, -1.0 },
+        {  0.5,  0.5, -0.5, 1.0, 1.0, 0.0, 0.0, -1.0 },
+        {  0.5,  0.5, -0.5, 1.0, 1.0, 0.0, 0.0, -1.0 },
+        { -0.5,  0.5, -0.5, 0.0, 1.0, 0.0, 0.0, -1.0 },
+        { -0.5, -0.5, -0.5, 0.0, 0.0, 0.0, 0.0, -1.0 }
+    };
+
+    int[] indices = {
+        0, 1, 2,
+        2, 3, 0
+    };
+
+    gfx::VBO vbo = gfx::VBO::new().unwrap();
+    gfx::VAO vao = gfx::VAO::new().unwrap();
+    vao.bind();
+    vbo.bind(gl::ARRAY_BUFFER);
+    vbo.setData(gl::ARRAY_BUFFER, vertices, gl::STATIC_DRAW).unwrap();
+    gl::enableVertexAttribArray(0);
+    gl::vertexAttribPointer(0, 3, gl::FLOAT, gl::FALSE, sizeof(gfx::Vertex), null);
+    gl::enableVertexAttribArray(1);
+    gl::vertexAttribPointer(1, 2, gl::FLOAT, gl::FALSE, sizeof(gfx::Vertex), (void*)(3 * sizeof(float)));
+    gl::enableVertexAttribArray(2);
+    gl::vertexAttribPointer(2, 3, gl::FLOAT, gl::FALSE, sizeof(gfx::Vertex), (void*)(5 * sizeof(float)));
+}

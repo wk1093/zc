@@ -60,6 +60,9 @@ Modules are looked up in the project's `src` and, for libraries in `lib_dirs`/`d
 `[deps]` packages (as recorded in `<out>/.deps` by the last build), in the library's own project
 directory if its sources are available. Otherwise, the server can use the
 documented declarations written by `zc install` under the library directory's `doc/` folder.
+For `[deps]` packages without a project directory, such as registry and git packages, it uses
+the API docs each dependency build writes to its own `doc/` folder (see
+[Installing](./build-system.md)).
 For example, point `ZC_LIB_DIR` or `[build] lib_dirs` at the installed standard library directory
 or at the checkout's `zstd/build` when developing Z. Generated modules for `.zgen` are read from
 the build output before installation; set `import_docs = true` in the `.zgen` file to copy the C
