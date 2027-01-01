@@ -67,6 +67,7 @@ SRCS = \
 	src/main.c \
 	src/mangle.c \
 	src/native/a64.c \
+	src/native/ipa.c \
 	src/native/obj.c \
 	src/native/ra.c \
 	src/native/x64.c \

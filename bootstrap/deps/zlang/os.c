@@ -100,6 +100,7 @@ static const unsigned char __zstr5[4];
 char * _ZN1z2os_F12dylib_prefixQKcPE(void);
 static const unsigned char __zstr6[4];
 char * _ZN1z2os_F10dylib_nameQcPQKcE(char *);
+zir_i32 _ZN1z2os_F9enable_vtiPE(void);
 static const unsigned char _ZZmeta_10bf8115[9];
 
 char * _ZN1z2os_F4nameQKcPE(void) {
@@ -334,6 +335,11 @@ zir_L1:;
     zir_t32 = zir_t7 + ((zir_u64)0x1ULL);
     zir_t33 = (char *)_ZN1z7cstring_F6memcpyQvPQvQKvYN6size_tE(((char *)zir_t29), ((char *)zir_t1), ((zir_i64)zir_t32));
     return ((char *)zir_t14);
+}
+
+zir_i32 _ZN1z2os_F9enable_vtiPE(void) {
+zir_L1:;
+    return ((zir_i32)((zir_u32)0x1ULL));
 }
 
 static const unsigned char _ZZmeta_10bf8115[9] ZIR_ALIGNED(1) = "NS=z::os\000";

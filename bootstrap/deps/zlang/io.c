@@ -68,6 +68,17 @@ struct ZIR_MAY_ALIAS zr_2 {
     zir_u64 zf1;
 };
 typedef char zir_chk_r2[(sizeof(struct zr_2) == 16 && ZIR_ALIGNOF(struct zr_2) == 8) ? 1 : -1];
+struct ZIR_MAY_ALIAS zr_10 {
+    zir_u32 zf0;
+    zir_u32 zf1;
+};
+typedef char zir_chk_r10[(sizeof(struct zr_10) == 8 && ZIR_ALIGNOF(struct zr_10) == 4) ? 1 : -1];
+struct ZIR_MAY_ALIAS zr_9 {
+    zir_u32 zf0;
+    char * zf1;
+    struct zr_10 zf2;
+};
+typedef char zir_chk_r9[(sizeof(struct zr_9) == 24 && ZIR_ALIGNOF(struct zr_9) == 8) ? 1 : -1];
 
 static void _ZN1z2io_F8write_toPQYN4FILEQKcTN1z7reflect_S4ArgsiE(char *, char *, struct zr_2, zir_i32);
 zir_i64 _ZN1z7reflect_F6formatYN6size_tPQcYN6size_tQKcTN_S4ArgsE(char *, zir_i64, char *, struct zr_2);
@@ -211,7 +222,16 @@ zir_i32 _ZN1z2io_F7fprintfiPQvQKczE(char *, char *, ...);
 zir_i32 _ZN1z2io_F6fprintiPQvQKczE(char *, char *, ...);
 zir_i32 _ZN1z2io_F8snprintfiPQcYN6size_tQKczE(char *, zir_i64, char *, ...);
 char * _ZN1z2io_F13stderr_handleQvPE(void);
-static const unsigned char _ZZmeta_10bf804b[36];
+zir_i32 _ZN1z2io_F11is_terminaliPQYN4FILEE(char *);
+zir_i32 isatty(zir_i32);
+zir_i32 fileno(char *);
+zir_i32 _ZN1z2io_F11is_terminaliPQvE(char *);
+struct zr_9 _ZN1z2io_F13terminal_sizeRTN_S8TermSizePQYN4FILEE(char *);
+static const unsigned char __zstr43[8];
+zir_i32 ioctl(zir_i32, zir_i64, ...);
+static const unsigned char __zstr44[15];
+struct zr_9 _ZN1z2io_F13terminal_sizeRTN_S8TermSizePQvE(char *);
+static const unsigned char _ZZmeta_10bf804b[76];
 
 static void _ZN1z2io_F8write_toPQYN4FILEQKcTN1z7reflect_S4ArgsiE(char * zir_p0, char * zir_p1, struct zr_2 zir_p2, zir_i32 zir_p3) {
     char * zir_t0;
@@ -1566,4 +1586,136 @@ zir_L1:;
     return ((char *)zir_t0);
 }
 
-static const unsigned char _ZZmeta_10bf804b[36] ZIR_ALIGNED(1) = "NS=z::io\012CDEP=stdio.h\012CDEP=stdlib.h\000";
+zir_i32 _ZN1z2io_F11is_terminaliPQYN4FILEE(char * zir_p0) {
+    char * zir_t0;
+    zir_u8 zir_t1;
+    zir_u8 zir_t2;
+    zir_u32 zir_t3;
+    zir_u8 zir_t4;
+    char * zir_t5;
+    zir_u32 zir_t6;
+    zir_u32 zir_t7;
+    zir_u8 zir_t8;
+    zir_u32 zir_t9;
+    unsigned char zir_a0[8] ZIR_ALIGNED(8);
+zir_L1:;
+    zir_t1 = (zir_u8)(zir_p0 != ((char *)0));
+    if (zir_t1) goto zir_L3; else goto zir_L2;
+zir_L2:;
+    return ((zir_i32)((zir_u32)0x0ULL));
+zir_L3:;
+    zir_t6 = (zir_u32)fileno(((char *)zir_p0));
+    zir_t7 = (zir_u32)isatty(((zir_i32)zir_t6));
+    zir_t8 = (zir_u8)(zir_t7 == ((zir_u32)0x1ULL));
+    zir_t9 = (zir_u32)zir_t8;
+    return ((zir_i32)zir_t9);
+}
+
+zir_i32 _ZN1z2io_F11is_terminaliPQvE(char * zir_p0) {
+    char * zir_t0;
+    zir_u32 zir_t1;
+    unsigned char zir_a0[8] ZIR_ALIGNED(8);
+zir_L1:;
+    zir_t1 = (zir_u32)_ZN1z2io_F11is_terminaliPQYN4FILEE(((char *)zir_p0));
+    return ((zir_i32)zir_t1);
+}
+
+struct zr_9 _ZN1z2io_F13terminal_sizeRTN_S8TermSizePQYN4FILEE(char * zir_p0) {
+    char * zir_t0;
+    zir_u8 zir_t1;
+    zir_u8 zir_t2;
+    zir_u32 zir_t3;
+    zir_u8 zir_t4;
+    char * zir_t5;
+    char * zir_t6;
+    zir_u32 zir_t7;
+    zir_u32 zir_t8;
+    zir_u8 zir_t9;
+    zir_u32 zir_t10;
+    zir_u8 zir_t11;
+    char * zir_t12;
+    zir_u16 zir_t13;
+    zir_u32 zir_t14;
+    zir_u8 zir_t15;
+    zir_u32 zir_t16;
+    zir_u8 zir_t17;
+    zir_u8 zir_t18;
+    zir_u8 zir_t19;
+    zir_u8 zir_t20;
+    zir_u32 zir_t21;
+    zir_u8 zir_t22;
+    char * zir_t23;
+    char * zir_t24;
+    zir_u16 zir_t25;
+    zir_u32 zir_t26;
+    zir_u16 zir_t27;
+    zir_u32 zir_t28;
+    char * zir_t29;
+    char * zir_t30;
+    unsigned char zir_a0[8] ZIR_ALIGNED(8);
+    unsigned char zir_a1[8] ZIR_ALIGNED(4);
+    unsigned char zir_a2[24] ZIR_ALIGNED(8);
+    unsigned char zir_a3[8] ZIR_ALIGNED(2);
+    unsigned char zir_a4[1] ZIR_ALIGNED(1);
+    unsigned char zir_a5[24] ZIR_ALIGNED(8);
+    unsigned char zir_a6[24] ZIR_ALIGNED(8);
+zir_L1:;
+    zir_t1 = (zir_u8)(zir_p0 != ((char *)0));
+    if (zir_t1) goto zir_L3; else goto zir_L2;
+zir_L2:;
+    zir_memset(((char *)zir_a2), ((zir_u8)0x0ULL), 24);
+    *(zir_a_u32 *)((char *)zir_a2) = ((zir_u32)0x1ULL);
+    zir_t5 = ((char *)zir_a2) + 8LL;
+    *(zir_a_ptr *)zir_t5 = ((char *)&__zstr43);
+    { struct zr_9 zir_r; zir_memcpy(&zir_r, ((char *)zir_a2), sizeof zir_r); return zir_r; }
+zir_L3:;
+    zir_t7 = (zir_u32)fileno(((char *)zir_p0));
+    zir_t8 = (zir_u32)ioctl(((zir_i32)zir_t7), ((zir_i64)((zir_u64)0x5413ULL)), ((char *)((char *)zir_a3)));
+    zir_t9 = (zir_u8)(zir_t8 != ((zir_u32)0x0ULL));
+    *(zir_a_u8 *)((char *)zir_a4) = ((zir_u8)0x1ULL);
+    if (zir_t9) goto zir_L7; else goto zir_L6;
+zir_L6:;
+    zir_t12 = ((char *)zir_a3) + 2LL;
+    zir_t13 = *(zir_a_u16 *)zir_t12;
+    zir_t14 = (zir_u32)zir_t13;
+    zir_t15 = (zir_u8)(zir_t14 == ((zir_u32)0x0ULL));
+    zir_t18 = (zir_u8)zir_t15;
+    *(zir_a_u8 *)((char *)zir_a4) = zir_t18;
+    goto zir_L7;
+zir_L7:;
+    zir_t19 = *(zir_a_u8 *)((char *)zir_a4);
+    zir_t20 = (zir_u8)(zir_t19 & 1);
+    if (zir_t20) goto zir_L4; else goto zir_L5;
+zir_L4:;
+    zir_memset(((char *)zir_a5), ((zir_u8)0x0ULL), 24);
+    *(zir_a_u32 *)((char *)zir_a5) = ((zir_u32)0x1ULL);
+    zir_t23 = ((char *)zir_a5) + 8LL;
+    *(zir_a_ptr *)zir_t23 = ((char *)&__zstr44);
+    { struct zr_9 zir_r; zir_memcpy(&zir_r, ((char *)zir_a5), sizeof zir_r); return zir_r; }
+zir_L5:;
+    zir_t24 = ((char *)zir_a3) + 2LL;
+    zir_t25 = *(zir_a_u16 *)zir_t24;
+    zir_t26 = (zir_u32)zir_t25;
+    *(zir_a_u32 *)((char *)zir_a1) = zir_t26;
+    zir_t27 = *(zir_a_u16 *)((char *)zir_a3);
+    zir_t28 = (zir_u32)zir_t27;
+    zir_t29 = ((char *)zir_a1) + 4LL;
+    *(zir_a_u32 *)zir_t29 = zir_t28;
+    zir_memset(((char *)zir_a6), ((zir_u8)0x0ULL), 24);
+    zir_t30 = ((char *)zir_a6) + 16LL;
+    zir_memcpy(zir_t30, ((char *)zir_a1), 8);
+    { struct zr_9 zir_r; zir_memcpy(&zir_r, ((char *)zir_a6), sizeof zir_r); return zir_r; }
+}
+
+static const unsigned char __zstr43[8] ZIR_ALIGNED(1) = "no file\000";
+static const unsigned char __zstr44[15] ZIR_ALIGNED(1) = "not a terminal\000";
+struct zr_9 _ZN1z2io_F13terminal_sizeRTN_S8TermSizePQvE(char * zir_p0) {
+    char * zir_t0;
+    unsigned char zir_a0[8] ZIR_ALIGNED(8);
+    unsigned char zir_a1[24] ZIR_ALIGNED(8);
+zir_L1:;
+    { struct zr_9 zir_r = _ZN1z2io_F13terminal_sizeRTN_S8TermSizePQYN4FILEE(((char *)zir_p0)); zir_memcpy(((char *)zir_a1), &zir_r, sizeof zir_r); }
+    { struct zr_9 zir_r; zir_memcpy(&zir_r, ((char *)zir_a1), sizeof zir_r); return zir_r; }
+}
+
+static const unsigned char _ZZmeta_10bf804b[76] ZIR_ALIGNED(1) = "NS=z::io\012STRUCT=_ZN1z2io_S8TermSizei4colsi4rowsE\012CDEP=stdio.h\012CDEP=stdlib.h\000";

@@ -159,7 +159,7 @@ static const unsigned char __zstr59[8];
 char * _ZN2zc5front3ast_F11op_spellingQKcPQKcE(char *);
 zir_i32 strncmp(char *, char *, zir_i64);
 static const unsigned char __zstr60[6];
-static const unsigned char _ZZmeta_5b69543b[11529];
+static const unsigned char _ZZmeta_5b69543b[11558];
 
 static const unsigned char __zstr0[3] ZIR_ALIGNED(1) = "+=\000";
 static const unsigned char __zstr1[11] ZIR_ALIGNED(1) = "add_assign\000";
@@ -984,7 +984,7 @@ zir_L17:;
 }
 
 static const unsigned char __zstr60[6] ZIR_ALIGNED(1) = "__op_\000";
-static const unsigned char _ZZmeta_5b69543b[11529] ZIR_ALIGNED(1) = "NS=zc::front::ast\012MACRO=_ZN2zc5front3ast_M6TK_EOF= 0\012MACRO=_ZN2zc5front3ast_M8TK_IDENT= 1\012MACRO=_ZN2"
+static const unsigned char _ZZmeta_5b69543b[11558] ZIR_ALIGNED(1) = "NS=zc::front::ast\012MACRO=_ZN2zc5front3ast_M6TK_EOF= 0\012MACRO=_ZN2zc5front3ast_M8TK_IDENT= 1\012MACRO=_ZN2"
     "zc5front3ast_M6TK_NUM= 2\012MACRO=_ZN2zc5front3ast_M6TK_STR= 3\012MACRO=_ZN2zc5front3ast_M7TK_CHAR= 4\012MACR"
     "O=_ZN2zc5front3ast_M8TK_PUNCT= 5\012MACRO=_ZN2zc5front3ast_M10TN_BUILTIN= 1\012MACRO=_ZN2zc5front3ast_M8TN"
     "_NAMED= 2\012MACRO=_ZN2zc5front3ast_M9TN_STRUCT= 3\012MACRO=_ZN2zc5front3ast_M8TN_UNION= 4\012MACRO=_ZN2zc5fr"
@@ -1086,17 +1086,17 @@ static const unsigned char _ZZmeta_5b69543b[11529] ZIR_ALIGNED(1) = "NS=zc::fron
     "3ast_S5Desigi8is_indexQc5fieldQTN_S4Expr5indexQTN_S4Expr2hiQTN_S5Desig4nextTN_S3Loc3locE\012STRUCT=_ZN2"
     "zc5front3ast_S8InitItemQTN_S5Desig5desigQTN_S4Expr5valueE\012STRUCT=_ZN2zc5front3ast_S3Symi4kindQc4name"
     "Qc4linkQTN_S4Type2tyQTN_S4Decl4declQTN_S3Sym4nextx4ivali8has_cvali4zsymi4sloti7storagei4is_ci7define"
-    "di6methodi8has_selfi8impliciti8importedi5orderi4usedi10pack_paramQTN_S6Record5ownerQv5macroQv5extraE"
-    "\012STRUCT=_ZN2zc5front3ast_S10AtomicInfoi3aopi5orderi4faili4weaki4posti4formE\012STRUCT=_ZN2zc5front3ast_"
-    "S4Expri4kindi2opTN_S3Loc3locQTN_S4Expr1aQTN_S4Expr1bQTN_S4Expr1cTN_S5PList4argsQTN_S8TypeName2tnQTN_"
-    "S8TypeName3otnQc4namex4ivald4fvali12lit_unsignedi9lit_longsi9lit_floatQc3strx4sleni10char_widthTN_S5"
-    "PList5itemsQTN_S4Stmt4bodyi5arrowi5pareni4cctxi2sli2sci2eli2ecQKc5stexti9stext_lenQTN_S4Type2tyi6lva"
-    "lueQTN_S3Sym3symQTN_S5Field5fieldx9fpath_offi6foldedQTN_S4Type4optyi7checkedQv5extraE\012STRUCT=_ZN2zc5"
-    "front3ast_S4Stmti4kindTN_S3Loc3locQTN_S4Expr1eQTN_S4Expr4condQTN_S4Expr4stepQTN_S4Expr2hiQTN_S4Stmt4"
-    "bodyQTN_S4Stmt3elsQTN_S4Stmt4initTN_S5PList5itemsTN_S5PList5declsQc5labelx4cvalx7cval_hiQv5extraE\012ST"
-    "RUCT=_ZN2zc5front3ast_S4Decli4kindTN_S3Loc3loci7storageQc4nameQTN_S8TypeName2tnQTN_S4Expr4initQTN_S4"
-    "Stmt4bodyQTN_S4Expr4bitsTN_S5PList7membersi8is_unioni8has_bodyQc4pathQc5aliasi8exportedi5associ4pack"
-    "i11attr_unusedi9attr_weaki13attr_noreturni11attr_packedx12attr_alignedQc9asm_labelQc4ftagi11destruct"
-    "urei9src_starti7src_endQTN_S5PList12labels_takeni8src_linei7src_colTN_S5PList5innerQTN_S3Sym3symQTN_"
-    "S4Type2tyQv5extraE\012STRUCT=_ZN2zc5front3ast_S4UnitQTN_S6FArena5arenaQc2nsTN_S5PList5declsQKc6sourceQK"
-    "c4fileE\012CDEP=clang-c/Index.h\000";
+    "di6methodi8has_selfi7is_propi8impliciti8importedi5orderi4usedi10pack_paramQTN_S6Record5ownerQv5macro"
+    "Qv5extraE\012STRUCT=_ZN2zc5front3ast_S10AtomicInfoi3aopi5orderi4faili4weaki4posti4formE\012STRUCT=_ZN2zc5f"
+    "ront3ast_S4Expri4kindi2opTN_S3Loc3locQTN_S4Expr1aQTN_S4Expr1bQTN_S4Expr1cTN_S5PList4argsQTN_S8TypeNa"
+    "me2tnQTN_S8TypeName3otnQc4namex4ivald4fvali12lit_unsignedi9lit_longsi9lit_floatQc3strx4sleni10char_w"
+    "idthTN_S5PList5itemsQTN_S4Stmt4bodyi5arrowi9prop_readi5pareni4cctxi2sli2sci2eli2ecQKc5stexti9stext_l"
+    "enQTN_S4Type2tyi6lvalueQTN_S3Sym3symQTN_S5Field5fieldx9fpath_offi6foldedQTN_S4Type4optyi7checkedQv5e"
+    "xtraE\012STRUCT=_ZN2zc5front3ast_S4Stmti4kindTN_S3Loc3locQTN_S4Expr1eQTN_S4Expr4condQTN_S4Expr4stepQTN_"
+    "S4Expr2hiQTN_S4Stmt4bodyQTN_S4Stmt3elsQTN_S4Stmt4initTN_S5PList5itemsTN_S5PList5declsQc5labelx4cvalx"
+    "7cval_hiQv5extraE\012STRUCT=_ZN2zc5front3ast_S4Decli4kindTN_S3Loc3loci7storageQc4nameQTN_S8TypeName2tnQ"
+    "TN_S4Expr4initQTN_S4Stmt4bodyQTN_S4Expr4bitsTN_S5PList7membersi8is_unioni8has_bodyQc4pathQc5aliasi8e"
+    "xportedi5associ7is_propi4packi11attr_unusedi9attr_weaki13attr_noreturni11attr_packedx12attr_alignedQ"
+    "c9asm_labelQc4ftagi11destructurei9src_starti7src_endQTN_S5PList12labels_takeni8src_linei7src_colTN_S"
+    "5PList5innerQTN_S3Sym3symQTN_S4Type2tyQv5extraE\012STRUCT=_ZN2zc5front3ast_S4UnitQTN_S6FArena5arenaQc2n"
+    "sTN_S5PList5declsQKc6sourceQKc4fileE\012CDEP=clang-c/Index.h\000";

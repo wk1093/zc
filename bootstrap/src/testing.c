@@ -119,7 +119,7 @@ char * _ZN2zc7testing_F18test_runner_sourceQcPQKTN_S8TestListE(char *);
 static const unsigned char __zstr20[35];
 static const unsigned char __zstr21[9];
 static const unsigned char __zstr22[5];
-static const unsigned char __zstr23[550];
+static const unsigned char __zstr23[774];
 static const unsigned char __zstr24[3];
 static const unsigned char __zstr25[19];
 static const unsigned char __zstr26[54];
@@ -4012,12 +4012,14 @@ zir_L9:;
 static const unsigned char __zstr20[35] ZIR_ALIGNED(1) = "cdep \042stdio.h\042;\012cdep \042string.h\042;\012\012\000";
 static const unsigned char __zstr21[9] ZIR_ALIGNED(1) = "void c::\000";
 static const unsigned char __zstr22[5] ZIR_ALIGNED(1) = "();\012\000";
-static const unsigned char __zstr23[550] ZIR_ALIGNED(1) = "\012static int failures = 0;\012\012void c::__zc_expect(int ok, const char *file, int line, const char *expr)"
+static const unsigned char __zstr23[774] ZIR_ALIGNED(1) = "\012static int failures = 0;\012\012void c::__zc_expect(int ok, const char *file, int line, const char *expr)"
     " {\012    if (ok) return;\012    if (!failures) c::printf(\042FAILED\134n\042);\012    c::printf(\042    %s:%d: expectati"
-    "on failed: %s\134n\042, file, line, expr);\012    failures++;\012}\012\012static int selected(const char *name, int ar"
-    "gc, const char **argv) {\012    if (argc < 2) return 1;\012    for (int i = 1; i < argc; i++) if (c::strst"
-    "r(name, argv[i])) return 1;\012    return 0;\012}\012\012int c::main(int argc, const char **argv) {\012    int pass"
-    "ed = 0;\012    int failed = 0;\012    int skipped = 0;\012\000";
+    "on failed: %s\134n\042, file, line, expr);\012    failures++;\012}\012\012void c::__zc_unwrap_failed(const char *file,"
+    " int line, const char *msg) {\012    if (!failures) c::printf(\042FAILED\134n\042);\012    c::printf(\042    %s:%d: un"
+    "wrap failed: %s\134n\042, file, line, msg \077 msg : \042(no message)\042);\012    failures++;\012}\012\012static int selected("
+    "const char *name, int argc, const char **argv) {\012    if (argc < 2) return 1;\012    for (int i = 1; i <"
+    " argc; i++) if (c::strstr(name, argv[i])) return 1;\012    return 0;\012}\012\012int c::main(int argc, const cha"
+    "r **argv) {\012    int passed = 0;\012    int failed = 0;\012    int skipped = 0;\012\000";
 static const unsigned char __zstr24[3] ZIR_ALIGNED(1) = "%d\000";
 static const unsigned char __zstr25[19] ZIR_ALIGNED(1) = "    if (selected(\042\000";
 static const unsigned char __zstr26[54] ZIR_ALIGNED(1) = "\042, argc, argv)) {\012        c::printf(\042test %s ... \042, \042\000";

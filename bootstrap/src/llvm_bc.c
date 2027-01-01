@@ -124,6 +124,7 @@ zir_i32 _ZN2zc7llvm_bc_F9bc_globaliPQTN_S5BcModQKciixiiE(char *, char *, zir_i32
 void _ZN2zc7llvm_bc_F14bc_global_initPQTN_S5BcModiiE(char *, zir_i32, zir_i32);
 void _ZN2zc7llvm_bc_F22bc_global_unnamed_addrPQTN_S5BcModiE(char *, zir_i32);
 zir_i32 _ZN2zc7llvm_bc_F11bc_functioniPQTN_S5BcModQKciiiE(char *, char *, zir_i32, zir_i32, zir_i32);
+void _ZN2zc7llvm_bc_F15bc_set_callconvPQTN_S5BcModiiE(char *, zir_i32, zir_i32);
 zir_i32 _ZN2zc7llvm_bc_F10bc_sectioniPQTN_S5BcModQKcE(char *, char *);
 void _ZN2zc7llvm_bc_F14bc_set_sectionPQTN_S5BcModiiE(char *, zir_i32, zir_i32);
 void _ZN2zc7llvm_bc_F13bc_set_comdatPQTN_S5BcModiiE(char *, zir_i32, zir_i32);
@@ -167,6 +168,7 @@ zir_i32 _ZN2zc7llvm_bc_F14bc_load_atomiciPQTN_S5BcModiixiE(char *, zir_i32, zir_
 void _ZN2zc7llvm_bc_F8bc_storePQTN_S5BcModiixiE(char *, zir_i32, zir_i32, zir_i64, zir_i32);
 void _ZN2zc7llvm_bc_F15bc_store_atomicPQTN_S5BcModiixiE(char *, zir_i32, zir_i32, zir_i64, zir_i32);
 zir_i32 _ZN2zc7llvm_bc_F6bc_gepiPQTN_S5BcModiiiE(char *, zir_i32, zir_i32, zir_i32);
+zir_i32 _ZN2zc7llvm_bc_F10bc_call_cciPQTN_S5BcModiiQKiiiiE(char *, zir_i32, zir_i32, char *, zir_i32, zir_i32, zir_i32);
 zir_i32 _ZN2zc7llvm_bc_F7bc_calliPQTN_S5BcModiiQKiiiE(char *, zir_i32, zir_i32, char *, zir_i32, zir_i32);
 zir_i32 _ZN2zc7llvm_bc_F8bc_vaargiPQTN_S5BcModiiE(char *, zir_i32, zir_i32);
 zir_i32 _ZN2zc7llvm_bc_F9bc_allocaiPQTN_S5BcModiixE(char *, zir_i32, zir_i32, zir_i64);
@@ -200,7 +202,7 @@ static void _ZN2zc7llvm_bc_F12write_modulePQTN_S4WCtxE(char *);
 static void _ZN2zc7llvm_bc_F12write_strtabPQTN_S4WCtxE(char *);
 char * _ZN2zc7llvm_bc_F8bc_writeQUcPQTN_S5BcModQYN6size_tE(char *, char *);
 static const unsigned char __zstr1[3];
-static const unsigned char _ZZmeta_72dd9515[3331];
+static const unsigned char _ZZmeta_72dd9515[3402];
 
 static void _ZN2zc7llvm_bc_F3oomPE(void) {
 zir_L1:;
@@ -1435,8 +1437,8 @@ zir_L3:;
     zir_t13 = zir_p0 + 216LL;
     zir_t14 = *(zir_a_ptr *)zir_t13;
     zir_t16 = (zir_u64)(zir_i64)(zir_i32)zir_t5;
-    zir_t17 = zir_t14 + (zir_i64)zir_t16 * 80LL;
-    zir_t18 = zir_t17 + 72LL;
+    zir_t17 = zir_t14 + (zir_i64)zir_t16 * 88LL;
+    zir_t18 = zir_t17 + 80LL;
     zir_t19 = *(zir_a_ptr *)zir_t18;
     zir_t20 = (zir_u8)(zir_t19 != ((char *)0));
     if (zir_t20) goto zir_L6; else goto zir_L4;
@@ -1444,8 +1446,8 @@ zir_L6:;
     zir_t22 = zir_p0 + 216LL;
     zir_t23 = *(zir_a_ptr *)zir_t22;
     zir_t25 = (zir_u64)(zir_i64)(zir_i32)zir_t5;
-    zir_t26 = zir_t23 + (zir_i64)zir_t25 * 80LL;
-    zir_t27 = zir_t26 + 72LL;
+    zir_t26 = zir_t23 + (zir_i64)zir_t25 * 88LL;
+    zir_t27 = zir_t26 + 80LL;
     zir_t28 = *(zir_a_ptr *)zir_t27;
     _ZN2zc7llvm_bc_F9func_freePQTN_S6BcFuncE(((char *)zir_t28));
     goto zir_L4;
@@ -3163,7 +3165,7 @@ zir_L1:;
     zir_t5 = *(zir_a_u32 *)zir_t4;
     zir_t6 = (zir_u64)(zir_i64)(zir_i32)zir_t5;
     zir_t8 = zir_p0 + 232LL;
-    zir_t9 = (char *)_ZN2zc7llvm_bc_F4growQvPQvYN6size_tQYN6size_tYN6size_tE(((char *)zir_t2), ((zir_i64)zir_t6), ((char *)zir_t8), ((zir_i64)((zir_u64)0x50ULL)));
+    zir_t9 = (char *)_ZN2zc7llvm_bc_F4growQvPQvYN6size_tQYN6size_tYN6size_tE(((char *)zir_t2), ((zir_i64)zir_t6), ((char *)zir_t8), ((zir_i64)((zir_u64)0x58ULL)));
     zir_t11 = zir_p0 + 216LL;
     *(zir_a_ptr *)zir_t11 = zir_t9;
     zir_t13 = zir_p0 + 216LL;
@@ -3171,8 +3173,8 @@ zir_L1:;
     zir_t16 = zir_p0 + 224LL;
     zir_t17 = *(zir_a_u32 *)zir_t16;
     zir_t18 = (zir_u64)(zir_i64)(zir_i32)zir_t17;
-    zir_t19 = zir_t14 + (zir_i64)zir_t18 * 80LL;
-    zir_t21 = (char *)memset(((char *)zir_t19), ((zir_i32)((zir_u32)0x0ULL)), ((zir_i64)((zir_u64)0x50ULL)));
+    zir_t19 = zir_t14 + (zir_i64)zir_t18 * 88LL;
+    zir_t21 = (char *)memset(((char *)zir_t19), ((zir_i32)((zir_u32)0x0ULL)), ((zir_i64)((zir_u64)0x58ULL)));
     zir_t23 = (zir_u64)strlen(((char *)zir_p1));
     zir_t27 = (zir_u64)_ZN2zc7llvm_bc_F10strtab_addYN6size_tPQTN_S5BcModQKcYN6size_tE(((char *)zir_p0), ((char *)zir_p1), ((zir_i64)zir_t23));
     zir_t29 = zir_t19 + 8LL;
@@ -3207,7 +3209,7 @@ zir_L1:;
     zir_t2 = *(zir_a_ptr *)zir_t1;
     zir_t4 = ((zir_u32)zir_p1) & ((zir_u32)0xFFFFFFFULL);
     zir_t5 = (zir_u64)(zir_i64)(zir_i32)zir_t4;
-    zir_t6 = zir_t2 + (zir_i64)zir_t5 * 80LL;
+    zir_t6 = zir_t2 + (zir_i64)zir_t5 * 88LL;
     return ((char *)zir_t6);
 }
 
@@ -3305,6 +3307,22 @@ zir_L1:;
     zir_t9 = zir_t8 + 64LL;
     *(zir_a_u32 *)zir_t9 = ((zir_u32)zir_p4);
     return ((zir_i32)zir_t4);
+}
+
+void _ZN2zc7llvm_bc_F15bc_set_callconvPQTN_S5BcModiiE(char * zir_p0, zir_i32 zir_p1, zir_i32 zir_p2) {
+    zir_u32 zir_t0;
+    char * zir_t1;
+    zir_u32 zir_t2;
+    char * zir_t3;
+    char * zir_t4;
+    unsigned char zir_a0[8] ZIR_ALIGNED(8);
+    unsigned char zir_a1[4] ZIR_ALIGNED(4);
+    unsigned char zir_a2[4] ZIR_ALIGNED(4);
+zir_L1:;
+    zir_t3 = (char *)_ZN2zc7llvm_bc_F5gv_ofQTN_S4BcGvPQTN_S5BcModiE(((char *)zir_p0), ((zir_i32)((zir_u32)zir_p1)));
+    zir_t4 = zir_t3 + 68LL;
+    *(zir_a_u32 *)zir_t4 = ((zir_u32)zir_p2);
+    return;
 }
 
 zir_i32 _ZN2zc7llvm_bc_F10bc_sectioniPQTN_S5BcModQKcE(char * zir_p0, char * zir_p1) {
@@ -4757,9 +4775,9 @@ zir_L7:;
     *(zir_a_u32 *)((char *)zir_a4) = zir_t56;
     goto zir_L6;
 zir_L9:;
-    zir_t59 = zir_t2 + 72LL;
+    zir_t59 = zir_t2 + 80LL;
     *(zir_a_ptr *)zir_t59 = zir_t3;
-    zir_t61 = zir_t2 + 68LL;
+    zir_t61 = zir_t2 + 72LL;
     *(zir_a_u32 *)zir_t61 = ((zir_u32)0x1ULL);
     zir_t64 = zir_p0 + 472LL;
     *(zir_a_ptr *)zir_t64 = zir_t3;
@@ -5513,7 +5531,7 @@ zir_L1:;
     return ((zir_i32)zir_t4);
 }
 
-zir_i32 _ZN2zc7llvm_bc_F7bc_calliPQTN_S5BcModiiQKiiiE(char * zir_p0, zir_i32 zir_p1, zir_i32 zir_p2, char * zir_p3, zir_i32 zir_p4, zir_i32 zir_p5) {
+zir_i32 _ZN2zc7llvm_bc_F10bc_call_cciPQTN_S5BcModiiQKiiiiE(char * zir_p0, zir_i32 zir_p1, zir_i32 zir_p2, char * zir_p3, zir_i32 zir_p4, zir_i32 zir_p5, zir_i32 zir_p6) {
     char * zir_t0;
     zir_u32 zir_t1;
     zir_u32 zir_t2;
@@ -5529,36 +5547,40 @@ zir_i32 _ZN2zc7llvm_bc_F7bc_calliPQTN_S5BcModiiQKiiiE(char * zir_p0, zir_i32 zir
     zir_u64 zir_t12;
     char * zir_t13;
     zir_u64 zir_t14;
-    char * zir_t15;
-    zir_u32 zir_t16;
+    zir_u32 zir_t15;
+    zir_u64 zir_t16;
     zir_u64 zir_t17;
-    char * zir_t18;
-    zir_u32 zir_t19;
+    zir_u64 zir_t18;
+    char * zir_t19;
     zir_u32 zir_t20;
-    zir_u32 zir_t21;
-    zir_u8 zir_t22;
+    zir_u64 zir_t21;
+    char * zir_t22;
     zir_u32 zir_t23;
-    zir_u8 zir_t24;
+    zir_u32 zir_t24;
     zir_u32 zir_t25;
-    zir_u32 zir_t26;
-    zir_u8 zir_t27;
-    zir_u32 zir_t28;
-    zir_u8 zir_t29;
-    char * zir_t30;
-    char * zir_t31;
+    zir_u8 zir_t26;
+    zir_u32 zir_t27;
+    zir_u8 zir_t28;
+    zir_u32 zir_t29;
+    zir_u32 zir_t30;
+    zir_u8 zir_t31;
     zir_u32 zir_t32;
-    zir_u64 zir_t33;
+    zir_u8 zir_t33;
     char * zir_t34;
-    zir_u32 zir_t35;
-    char * zir_t36;
-    char * zir_t37;
-    zir_u32 zir_t38;
-    zir_u64 zir_t39;
+    char * zir_t35;
+    zir_u32 zir_t36;
+    zir_u64 zir_t37;
+    char * zir_t38;
+    zir_u32 zir_t39;
     char * zir_t40;
-    zir_u32 zir_t41;
+    char * zir_t41;
     zir_u32 zir_t42;
-    zir_u32 zir_t43;
-    zir_u32 zir_t44;
+    zir_u64 zir_t43;
+    char * zir_t44;
+    zir_u32 zir_t45;
+    zir_u32 zir_t46;
+    zir_u32 zir_t47;
+    zir_u32 zir_t48;
     unsigned char zir_a0[8] ZIR_ALIGNED(8);
     unsigned char zir_a1[4] ZIR_ALIGNED(4);
     unsigned char zir_a2[4] ZIR_ALIGNED(4);
@@ -5568,6 +5590,7 @@ zir_i32 _ZN2zc7llvm_bc_F7bc_calliPQTN_S5BcModiiQKiiiE(char * zir_p0, zir_i32 zir
     unsigned char zir_a6[4] ZIR_ALIGNED(4);
     unsigned char zir_a7[4] ZIR_ALIGNED(4);
     unsigned char zir_a8[4] ZIR_ALIGNED(4);
+    unsigned char zir_a9[4] ZIR_ALIGNED(4);
 zir_L1:;
     zir_t2 = (zir_u32)_ZN2zc7llvm_bc_F10fn_nparamsiPQTN_S5BcModiE(((char *)zir_p0), ((zir_i32)((zir_u32)zir_p1)));
     zir_t5 = ((zir_u32)zir_p4) + ((zir_u32)0x4ULL);
@@ -5575,39 +5598,61 @@ zir_L1:;
     zir_t9 = (zir_u32)_ZN2zc7llvm_bc_F3reciPQTN_S5BcModiiiE(((char *)zir_p0), ((zir_i32)((zir_u32)0x22ULL)), ((zir_i32)zir_t5), ((zir_i32)zir_t8));
     zir_t12 = (zir_u64)(zir_i64)(zir_i32)((zir_u32)zir_p5);
     _ZN2zc7llvm_bc_F6op_litPQTN_S5BcModUxE(((char *)zir_p0), ((zir_i64)zir_t12));
-    _ZN2zc7llvm_bc_F6op_litPQTN_S5BcModUxE(((char *)zir_p0), ((zir_i64)((zir_u64)0x8000ULL)));
-    zir_t17 = (zir_u64)(zir_i64)(zir_i32)((zir_u32)zir_p1);
-    _ZN2zc7llvm_bc_F6op_litPQTN_S5BcModUxE(((char *)zir_p0), ((zir_i64)zir_t17));
+    zir_t16 = (zir_u64)(zir_i64)(zir_i32)((zir_u32)zir_p6);
+    zir_t17 = zir_t16 << ((zir_u64)0x1ULL);
+    zir_t18 = zir_t17 | ((zir_u64)0x8000ULL);
+    _ZN2zc7llvm_bc_F6op_litPQTN_S5BcModUxE(((char *)zir_p0), ((zir_i64)zir_t18));
+    zir_t21 = (zir_u64)(zir_i64)(zir_i32)((zir_u32)zir_p1);
+    _ZN2zc7llvm_bc_F6op_litPQTN_S5BcModUxE(((char *)zir_p0), ((zir_i64)zir_t21));
     _ZN2zc7llvm_bc_F8op_valtyPQTN_S5BcModiE(((char *)zir_p0), ((zir_i32)((zir_u32)zir_p2)));
-    *(zir_a_u32 *)((char *)zir_a8) = ((zir_u32)0x0ULL);
+    *(zir_a_u32 *)((char *)zir_a9) = ((zir_u32)0x0ULL);
     goto zir_L2;
 zir_L2:;
-    zir_t20 = *(zir_a_u32 *)((char *)zir_a8);
-    zir_t22 = (zir_u8)((zir_i32)zir_t20 < (zir_i32)((zir_u32)zir_p4));
-    if (zir_t22) goto zir_L3; else goto zir_L5;
+    zir_t24 = *(zir_a_u32 *)((char *)zir_a9);
+    zir_t26 = (zir_u8)((zir_i32)zir_t24 < (zir_i32)((zir_u32)zir_p4));
+    if (zir_t26) goto zir_L3; else goto zir_L5;
 zir_L3:;
-    zir_t27 = (zir_u8)((zir_i32)zir_t20 < (zir_i32)zir_t2);
-    if (zir_t27) goto zir_L6; else goto zir_L7;
+    zir_t31 = (zir_u8)((zir_i32)zir_t24 < (zir_i32)zir_t2);
+    if (zir_t31) goto zir_L6; else goto zir_L7;
 zir_L6:;
-    zir_t33 = (zir_u64)(zir_i64)(zir_i32)zir_t20;
-    zir_t34 = zir_p3 + (zir_i64)zir_t33 * 4LL;
-    zir_t35 = *(zir_a_u32 *)zir_t34;
-    _ZN2zc7llvm_bc_F6op_valPQTN_S5BcModiE(((char *)zir_p0), ((zir_i32)zir_t35));
+    zir_t37 = (zir_u64)(zir_i64)(zir_i32)zir_t24;
+    zir_t38 = zir_p3 + (zir_i64)zir_t37 * 4LL;
+    zir_t39 = *(zir_a_u32 *)zir_t38;
+    _ZN2zc7llvm_bc_F6op_valPQTN_S5BcModiE(((char *)zir_p0), ((zir_i32)zir_t39));
     goto zir_L4;
 zir_L7:;
-    zir_t38 = *(zir_a_u32 *)((char *)zir_a8);
-    zir_t39 = (zir_u64)(zir_i64)(zir_i32)zir_t38;
-    zir_t40 = zir_p3 + (zir_i64)zir_t39 * 4LL;
-    zir_t41 = *(zir_a_u32 *)zir_t40;
-    _ZN2zc7llvm_bc_F8op_valtyPQTN_S5BcModiE(((char *)zir_p0), ((zir_i32)zir_t41));
+    zir_t42 = *(zir_a_u32 *)((char *)zir_a9);
+    zir_t43 = (zir_u64)(zir_i64)(zir_i32)zir_t42;
+    zir_t44 = zir_p3 + (zir_i64)zir_t43 * 4LL;
+    zir_t45 = *(zir_a_u32 *)zir_t44;
+    _ZN2zc7llvm_bc_F8op_valtyPQTN_S5BcModiE(((char *)zir_p0), ((zir_i32)zir_t45));
     goto zir_L4;
 zir_L4:;
-    zir_t42 = *(zir_a_u32 *)((char *)zir_a8);
-    zir_t43 = zir_t42 + ((zir_u32)0x1ULL);
-    *(zir_a_u32 *)((char *)zir_a8) = zir_t43;
+    zir_t46 = *(zir_a_u32 *)((char *)zir_a9);
+    zir_t47 = zir_t46 + ((zir_u32)0x1ULL);
+    *(zir_a_u32 *)((char *)zir_a9) = zir_t47;
     goto zir_L2;
 zir_L5:;
     return ((zir_i32)zir_t9);
+}
+
+zir_i32 _ZN2zc7llvm_bc_F7bc_calliPQTN_S5BcModiiQKiiiE(char * zir_p0, zir_i32 zir_p1, zir_i32 zir_p2, char * zir_p3, zir_i32 zir_p4, zir_i32 zir_p5) {
+    char * zir_t0;
+    zir_u32 zir_t1;
+    zir_u32 zir_t2;
+    char * zir_t3;
+    zir_u32 zir_t4;
+    zir_u32 zir_t5;
+    zir_u32 zir_t6;
+    unsigned char zir_a0[8] ZIR_ALIGNED(8);
+    unsigned char zir_a1[4] ZIR_ALIGNED(4);
+    unsigned char zir_a2[4] ZIR_ALIGNED(4);
+    unsigned char zir_a3[8] ZIR_ALIGNED(8);
+    unsigned char zir_a4[4] ZIR_ALIGNED(4);
+    unsigned char zir_a5[4] ZIR_ALIGNED(4);
+zir_L1:;
+    zir_t6 = (zir_u32)_ZN2zc7llvm_bc_F10bc_call_cciPQTN_S5BcModiiQKiiiiE(((char *)zir_p0), ((zir_i32)((zir_u32)zir_p1)), ((zir_i32)((zir_u32)zir_p2)), ((char *)zir_p3), ((zir_i32)((zir_u32)zir_p4)), ((zir_i32)((zir_u32)zir_p5)), ((zir_i32)((zir_u32)0x0ULL)));
+    return ((zir_i32)zir_t6);
 }
 
 zir_i32 _ZN2zc7llvm_bc_F8bc_vaargiPQTN_S5BcModiiE(char * zir_p0, zir_i32 zir_p1, zir_i32 zir_p2) {
@@ -7818,7 +7863,7 @@ static void _ZN2zc7llvm_bc_F14write_functionPQTN_S4WCtxQTN_S4BcGvE(char * zir_p0
     unsigned char zir_a24[1] ZIR_ALIGNED(1);
 zir_L1:;
     zir_t1 = *(zir_a_ptr *)zir_p0;
-    zir_t3 = zir_p1 + 72LL;
+    zir_t3 = zir_p1 + 80LL;
     zir_t4 = *(zir_a_ptr *)zir_t3;
     zir_t6 = zir_p0 + 8LL;
     zir_t9 = zir_t1 + 472LL;
@@ -8388,74 +8433,78 @@ static void _ZN2zc7llvm_bc_F12write_modulePQTN_S4WCtxE(char * zir_p0) {
     char * zir_t276;
     char * zir_t277;
     char * zir_t278;
-    char * zir_t279;
-    zir_u32 zir_t280;
-    zir_u8 zir_t281;
-    zir_u32 zir_t282;
-    zir_u64 zir_t283;
-    char * zir_t284;
-    char * zir_t285;
-    char * zir_t286;
-    zir_u32 zir_t287;
-    zir_u64 zir_t288;
+    zir_u32 zir_t279;
+    zir_u64 zir_t280;
+    char * zir_t281;
+    char * zir_t282;
+    char * zir_t283;
+    zir_u32 zir_t284;
+    zir_u8 zir_t285;
+    zir_u32 zir_t286;
+    zir_u64 zir_t287;
+    char * zir_t288;
     char * zir_t289;
     char * zir_t290;
-    char * zir_t291;
-    zir_u32 zir_t292;
-    zir_u64 zir_t293;
+    zir_u32 zir_t291;
+    zir_u64 zir_t292;
+    char * zir_t293;
     char * zir_t294;
     char * zir_t295;
-    char * zir_t296;
-    char * zir_t297;
-    zir_u32 zir_t298;
-    zir_u64 zir_t299;
+    zir_u32 zir_t296;
+    zir_u64 zir_t297;
+    char * zir_t298;
+    char * zir_t299;
     char * zir_t300;
     char * zir_t301;
-    char * zir_t302;
-    char * zir_t303;
+    zir_u32 zir_t302;
+    zir_u64 zir_t303;
     char * zir_t304;
     char * zir_t305;
     char * zir_t306;
     char * zir_t307;
-    zir_u32 zir_t308;
-    zir_u64 zir_t309;
+    char * zir_t308;
+    char * zir_t309;
     char * zir_t310;
     char * zir_t311;
     zir_u32 zir_t312;
-    zir_u32 zir_t313;
+    zir_u64 zir_t313;
     char * zir_t314;
     char * zir_t315;
-    char * zir_t316;
+    zir_u32 zir_t316;
     zir_u32 zir_t317;
     char * zir_t318;
     char * zir_t319;
-    zir_u32 zir_t320;
-    zir_u8 zir_t321;
-    zir_u32 zir_t322;
-    zir_u8 zir_t323;
-    char * zir_t324;
-    char * zir_t325;
-    char * zir_t326;
-    zir_u32 zir_t327;
-    zir_u64 zir_t328;
+    char * zir_t320;
+    zir_u32 zir_t321;
+    char * zir_t322;
+    char * zir_t323;
+    zir_u32 zir_t324;
+    zir_u8 zir_t325;
+    zir_u32 zir_t326;
+    zir_u8 zir_t327;
+    char * zir_t328;
     char * zir_t329;
     char * zir_t330;
     zir_u32 zir_t331;
-    zir_u8 zir_t332;
+    zir_u64 zir_t332;
     char * zir_t333;
     char * zir_t334;
     zir_u32 zir_t335;
     zir_u8 zir_t336;
-    zir_u8 zir_t337;
-    zir_u8 zir_t338;
-    zir_u8 zir_t339;
-    zir_u32 zir_t340;
+    char * zir_t337;
+    char * zir_t338;
+    zir_u32 zir_t339;
+    zir_u8 zir_t340;
     zir_u8 zir_t341;
-    char * zir_t342;
-    char * zir_t343;
+    zir_u8 zir_t342;
+    zir_u8 zir_t343;
     zir_u32 zir_t344;
-    zir_u32 zir_t345;
+    zir_u8 zir_t345;
     char * zir_t346;
+    char * zir_t347;
+    zir_u32 zir_t348;
+    zir_u32 zir_t349;
+    char * zir_t350;
     unsigned char zir_a0[8] ZIR_ALIGNED(8);
     unsigned char zir_a1[8] ZIR_ALIGNED(8);
     unsigned char zir_a2[8] ZIR_ALIGNED(8);
@@ -8584,7 +8633,7 @@ zir_L13:;
     zir_t107 = zir_t1 + 216LL;
     zir_t108 = *(zir_a_ptr *)zir_t107;
     zir_t110 = (zir_u64)(zir_i64)(zir_i32)zir_t99;
-    zir_t111 = zir_t108 + (zir_i64)zir_t110 * 80LL;
+    zir_t111 = zir_t108 + (zir_i64)zir_t110 * 88LL;
     zir_t112 = *(zir_a_u32 *)zir_t111;
     zir_t113 = (zir_u8)(zir_t112 != ((zir_u32)0x0ULL));
     if (zir_t113) goto zir_L14; else goto zir_L16;
@@ -8616,7 +8665,7 @@ zir_L19:;
     zir_t135 = zir_t1 + 216LL;
     zir_t136 = *(zir_a_ptr *)zir_t135;
     zir_t138 = (zir_u64)(zir_i64)(zir_i32)zir_t127;
-    zir_t139 = zir_t136 + (zir_i64)zir_t138 * 80LL;
+    zir_t139 = zir_t136 + (zir_i64)zir_t138 * 88LL;
     zir_t140 = *(zir_a_u32 *)zir_t139;
     zir_t141 = (zir_u8)(zir_t140 != ((zir_u32)0x0ULL));
     if (zir_t141) goto zir_L22; else goto zir_L20;
@@ -8651,7 +8700,7 @@ zir_L25:;
     zir_t163 = zir_t1 + 216LL;
     zir_t164 = *(zir_a_ptr *)zir_t163;
     zir_t166 = (zir_u64)(zir_i64)(zir_i32)zir_t155;
-    zir_t167 = zir_t164 + (zir_i64)zir_t166 * 80LL;
+    zir_t167 = zir_t164 + (zir_i64)zir_t166 * 88LL;
     *(zir_a_ptr *)((char *)zir_a11) = zir_t167;
     zir_t169 = *(zir_a_u32 *)zir_t167;
     zir_t170 = (zir_u8)(zir_t169 != ((zir_u32)0x0ULL));
@@ -8784,7 +8833,7 @@ zir_L43:;
     zir_t253 = zir_t1 + 216LL;
     zir_t254 = *(zir_a_ptr *)zir_t253;
     zir_t256 = (zir_u64)(zir_i64)(zir_i32)zir_t245;
-    zir_t257 = zir_t254 + (zir_i64)zir_t256 * 80LL;
+    zir_t257 = zir_t254 + (zir_i64)zir_t256 * 88LL;
     *(zir_a_ptr *)((char *)zir_a18) = zir_t257;
     zir_t259 = *(zir_a_u32 *)zir_t257;
     zir_t260 = (zir_u8)(zir_t259 != ((zir_u32)0x0ULL));
@@ -8802,12 +8851,15 @@ zir_L47:;
     zir_t275 = (zir_u64)(zir_i64)(zir_i32)zir_t274;
     zir_t276 = ((char *)zir_a19) + 16LL;
     *(zir_a_u64 *)zir_t276 = zir_t275;
-    zir_t277 = ((char *)zir_a19) + 24LL;
-    *(zir_a_u64 *)zir_t277 = ((zir_u64)0x0ULL);
-    zir_t279 = zir_t257 + 68LL;
-    zir_t280 = *(zir_a_u32 *)zir_t279;
-    zir_t281 = (zir_u8)(zir_t280 != ((zir_u32)0x0ULL));
-    if (zir_t281) goto zir_L48; else goto zir_L49;
+    zir_t278 = zir_t257 + 68LL;
+    zir_t279 = *(zir_a_u32 *)zir_t278;
+    zir_t280 = (zir_u64)(zir_i64)(zir_i32)zir_t279;
+    zir_t281 = ((char *)zir_a19) + 24LL;
+    *(zir_a_u64 *)zir_t281 = zir_t280;
+    zir_t283 = zir_t257 + 72LL;
+    zir_t284 = *(zir_a_u32 *)zir_t283;
+    zir_t285 = (zir_u8)(zir_t284 != ((zir_u32)0x0ULL));
+    if (zir_t285) goto zir_L48; else goto zir_L49;
 zir_L48:;
     ((zir_pk_u32 *)((char *)zir_a20))->v = ((zir_u32)0x0ULL);
     goto zir_L50;
@@ -8815,90 +8867,90 @@ zir_L49:;
     ((zir_pk_u32 *)((char *)zir_a20))->v = ((zir_u32)0x1ULL);
     goto zir_L50;
 zir_L50:;
-    zir_t282 = ((zir_pk_u32 *)((char *)zir_a20))->v;
-    zir_t283 = (zir_u64)(zir_i64)(zir_i32)zir_t282;
-    zir_t284 = ((char *)zir_a19) + 32LL;
-    *(zir_a_u64 *)zir_t284 = zir_t283;
-    zir_t285 = *(zir_a_ptr *)((char *)zir_a18);
-    zir_t286 = zir_t285 + 28LL;
-    zir_t287 = *(zir_a_u32 *)zir_t286;
-    zir_t288 = (zir_u64)(zir_i64)(zir_i32)zir_t287;
-    zir_t289 = ((char *)zir_a19) + 40LL;
-    *(zir_a_u64 *)zir_t289 = zir_t288;
-    zir_t291 = zir_t285 + 64LL;
-    zir_t292 = *(zir_a_u32 *)zir_t291;
-    zir_t293 = (zir_u64)(zir_i64)(zir_i32)zir_t292;
-    zir_t294 = ((char *)zir_a19) + 48LL;
-    *(zir_a_u64 *)zir_t294 = zir_t293;
-    zir_t295 = ((char *)zir_a19) + 56LL;
-    *(zir_a_u64 *)zir_t295 = ((zir_u64)0x0ULL);
-    zir_t297 = zir_t285 + 40LL;
-    zir_t298 = *(zir_a_u32 *)zir_t297;
-    zir_t299 = (zir_u64)(zir_i64)(zir_i32)zir_t298;
-    zir_t300 = ((char *)zir_a19) + 64LL;
-    *(zir_a_u64 *)zir_t300 = zir_t299;
-    zir_t301 = ((char *)zir_a19) + 72LL;
-    *(zir_a_u64 *)zir_t301 = ((zir_u64)0x0ULL);
-    zir_t302 = ((char *)zir_a19) + 80LL;
-    *(zir_a_u64 *)zir_t302 = ((zir_u64)0x0ULL);
-    zir_t303 = ((char *)zir_a19) + 88LL;
-    *(zir_a_u64 *)zir_t303 = ((zir_u64)0x0ULL);
-    zir_t304 = ((char *)zir_a19) + 96LL;
-    *(zir_a_u64 *)zir_t304 = ((zir_u64)0x0ULL);
-    zir_t305 = ((char *)zir_a19) + 104LL;
+    zir_t286 = ((zir_pk_u32 *)((char *)zir_a20))->v;
+    zir_t287 = (zir_u64)(zir_i64)(zir_i32)zir_t286;
+    zir_t288 = ((char *)zir_a19) + 32LL;
+    *(zir_a_u64 *)zir_t288 = zir_t287;
+    zir_t289 = *(zir_a_ptr *)((char *)zir_a18);
+    zir_t290 = zir_t289 + 28LL;
+    zir_t291 = *(zir_a_u32 *)zir_t290;
+    zir_t292 = (zir_u64)(zir_i64)(zir_i32)zir_t291;
+    zir_t293 = ((char *)zir_a19) + 40LL;
+    *(zir_a_u64 *)zir_t293 = zir_t292;
+    zir_t295 = zir_t289 + 64LL;
+    zir_t296 = *(zir_a_u32 *)zir_t295;
+    zir_t297 = (zir_u64)(zir_i64)(zir_i32)zir_t296;
+    zir_t298 = ((char *)zir_a19) + 48LL;
+    *(zir_a_u64 *)zir_t298 = zir_t297;
+    zir_t299 = ((char *)zir_a19) + 56LL;
+    *(zir_a_u64 *)zir_t299 = ((zir_u64)0x0ULL);
+    zir_t301 = zir_t289 + 40LL;
+    zir_t302 = *(zir_a_u32 *)zir_t301;
+    zir_t303 = (zir_u64)(zir_i64)(zir_i32)zir_t302;
+    zir_t304 = ((char *)zir_a19) + 64LL;
+    *(zir_a_u64 *)zir_t304 = zir_t303;
+    zir_t305 = ((char *)zir_a19) + 72LL;
     *(zir_a_u64 *)zir_t305 = ((zir_u64)0x0ULL);
-    zir_t307 = zir_t285 + 44LL;
-    zir_t308 = *(zir_a_u32 *)zir_t307;
-    zir_t309 = (zir_u64)(zir_i64)(zir_i32)zir_t308;
-    zir_t310 = ((char *)zir_a19) + 112LL;
-    *(zir_a_u64 *)zir_t310 = zir_t309;
+    zir_t306 = ((char *)zir_a19) + 80LL;
+    *(zir_a_u64 *)zir_t306 = ((zir_u64)0x0ULL);
+    zir_t307 = ((char *)zir_a19) + 88LL;
+    *(zir_a_u64 *)zir_t307 = ((zir_u64)0x0ULL);
+    zir_t308 = ((char *)zir_a19) + 96LL;
+    *(zir_a_u64 *)zir_t308 = ((zir_u64)0x0ULL);
+    zir_t309 = ((char *)zir_a19) + 104LL;
+    *(zir_a_u64 *)zir_t309 = ((zir_u64)0x0ULL);
+    zir_t311 = zir_t289 + 44LL;
+    zir_t312 = *(zir_a_u32 *)zir_t311;
+    zir_t313 = (zir_u64)(zir_i64)(zir_i32)zir_t312;
+    zir_t314 = ((char *)zir_a19) + 112LL;
+    *(zir_a_u64 *)zir_t314 = zir_t313;
     _ZN2zc7llvm_bc_F8w_recordPQTN_S4BitWiQKUxYN6size_tE(((char *)zir_t3), ((zir_i32)((zir_u32)0x8ULL)), ((char *)((char *)zir_a19)), ((zir_i64)((zir_u64)0xFULL)));
     goto zir_L44;
 zir_L44:;
-    zir_t312 = *(zir_a_u32 *)((char *)zir_a17);
-    zir_t313 = zir_t312 + ((zir_u32)0x1ULL);
-    *(zir_a_u32 *)((char *)zir_a17) = zir_t313;
+    zir_t316 = *(zir_a_u32 *)((char *)zir_a17);
+    zir_t317 = zir_t316 + ((zir_u32)0x1ULL);
+    *(zir_a_u32 *)((char *)zir_a17) = zir_t317;
     goto zir_L42;
 zir_L45:;
-    zir_t316 = zir_t1 + 240LL;
-    _ZN2zc7llvm_bc_F12write_constsPQTN_S4WCtxQTN_S7BcScopeE(((char *)zir_p0), ((char *)zir_t316));
+    zir_t320 = zir_t1 + 240LL;
+    _ZN2zc7llvm_bc_F12write_constsPQTN_S4WCtxQTN_S7BcScopeE(((char *)zir_p0), ((char *)zir_t320));
     *(zir_a_u32 *)((char *)zir_a21) = ((zir_u32)0x0ULL);
     goto zir_L51;
 zir_L51:;
-    zir_t317 = *(zir_a_u32 *)((char *)zir_a21);
-    zir_t319 = zir_t1 + 224LL;
-    zir_t320 = *(zir_a_u32 *)zir_t319;
-    zir_t321 = (zir_u8)((zir_i32)zir_t317 < (zir_i32)zir_t320);
-    if (zir_t321) goto zir_L52; else goto zir_L54;
+    zir_t321 = *(zir_a_u32 *)((char *)zir_a21);
+    zir_t323 = zir_t1 + 224LL;
+    zir_t324 = *(zir_a_u32 *)zir_t323;
+    zir_t325 = (zir_u8)((zir_i32)zir_t321 < (zir_i32)zir_t324);
+    if (zir_t325) goto zir_L52; else goto zir_L54;
 zir_L52:;
-    zir_t325 = zir_t1 + 216LL;
-    zir_t326 = *(zir_a_ptr *)zir_t325;
-    zir_t328 = (zir_u64)(zir_i64)(zir_i32)zir_t317;
-    zir_t329 = zir_t326 + (zir_i64)zir_t328 * 80LL;
-    *(zir_a_ptr *)((char *)zir_a22) = zir_t329;
-    zir_t331 = *(zir_a_u32 *)zir_t329;
-    zir_t332 = (zir_u8)(zir_t331 != ((zir_u32)0x0ULL));
-    *(zir_a_u8 *)((char *)zir_a23) = ((zir_u8)0x0ULL);
-    if (zir_t332) goto zir_L57; else goto zir_L58;
-zir_L57:;
-    zir_t334 = zir_t329 + 68LL;
-    zir_t335 = *(zir_a_u32 *)zir_t334;
+    zir_t329 = zir_t1 + 216LL;
+    zir_t330 = *(zir_a_ptr *)zir_t329;
+    zir_t332 = (zir_u64)(zir_i64)(zir_i32)zir_t321;
+    zir_t333 = zir_t330 + (zir_i64)zir_t332 * 88LL;
+    *(zir_a_ptr *)((char *)zir_a22) = zir_t333;
+    zir_t335 = *(zir_a_u32 *)zir_t333;
     zir_t336 = (zir_u8)(zir_t335 != ((zir_u32)0x0ULL));
-    zir_t337 = (zir_u8)zir_t336;
-    *(zir_a_u8 *)((char *)zir_a23) = zir_t337;
+    *(zir_a_u8 *)((char *)zir_a23) = ((zir_u8)0x0ULL);
+    if (zir_t336) goto zir_L57; else goto zir_L58;
+zir_L57:;
+    zir_t338 = zir_t333 + 72LL;
+    zir_t339 = *(zir_a_u32 *)zir_t338;
+    zir_t340 = (zir_u8)(zir_t339 != ((zir_u32)0x0ULL));
+    zir_t341 = (zir_u8)zir_t340;
+    *(zir_a_u8 *)((char *)zir_a23) = zir_t341;
     goto zir_L58;
 zir_L58:;
-    zir_t338 = *(zir_a_u8 *)((char *)zir_a23);
-    zir_t339 = (zir_u8)(zir_t338 & 1);
-    if (zir_t339) goto zir_L55; else goto zir_L53;
+    zir_t342 = *(zir_a_u8 *)((char *)zir_a23);
+    zir_t343 = (zir_u8)(zir_t342 & 1);
+    if (zir_t343) goto zir_L55; else goto zir_L53;
 zir_L55:;
-    zir_t343 = *(zir_a_ptr *)((char *)zir_a22);
-    _ZN2zc7llvm_bc_F14write_functionPQTN_S4WCtxQTN_S4BcGvE(((char *)zir_p0), ((char *)zir_t343));
+    zir_t347 = *(zir_a_ptr *)((char *)zir_a22);
+    _ZN2zc7llvm_bc_F14write_functionPQTN_S4WCtxQTN_S4BcGvE(((char *)zir_p0), ((char *)zir_t347));
     goto zir_L53;
 zir_L53:;
-    zir_t344 = *(zir_a_u32 *)((char *)zir_a21);
-    zir_t345 = zir_t344 + ((zir_u32)0x1ULL);
-    *(zir_a_u32 *)((char *)zir_a21) = zir_t345;
+    zir_t348 = *(zir_a_u32 *)((char *)zir_a21);
+    zir_t349 = zir_t348 + ((zir_u32)0x1ULL);
+    *(zir_a_u32 *)((char *)zir_a21) = zir_t349;
     goto zir_L51;
 zir_L54:;
     _ZN2zc7llvm_bc_F6w_exitPQTN_S4BitWE(((char *)zir_t3));
@@ -9186,7 +9238,7 @@ zir_L11:;
 }
 
 static const unsigned char __zstr1[3] ZIR_ALIGNED(1) = "zc\000";
-static const unsigned char _ZZmeta_72dd9515[3331] ZIR_ALIGNED(1) = "NS=zc::llvm_bc\012MACRO=_ZN2zc7llvm_bc_M7BT_VOID= 2\012MACRO=_ZN2zc7llvm_bc_M8BT_FLOAT= 3\012MACRO=_ZN2zc7llv"
+static const unsigned char _ZZmeta_72dd9515[3402] ZIR_ALIGNED(1) = "NS=zc::llvm_bc\012MACRO=_ZN2zc7llvm_bc_M7BT_VOID= 2\012MACRO=_ZN2zc7llvm_bc_M8BT_FLOAT= 3\012MACRO=_ZN2zc7llv"
     "m_bc_M9BT_DOUBLE= 4\012MACRO=_ZN2zc7llvm_bc_M6BT_INT= 7\012MACRO=_ZN2zc7llvm_bc_M8BT_ARRAY= 11\012MACRO=_ZN2z"
     "c7llvm_bc_M9BT_VECTOR= 12\012MACRO=_ZN2zc7llvm_bc_M7BT_FP80= 13\012MACRO=_ZN2zc7llvm_bc_M8BT_FP128= 14\012MAC"
     "RO=_ZN2zc7llvm_bc_M9BT_STRUCT= 18\012MACRO=_ZN2zc7llvm_bc_M11BT_FUNCTION= 21\012MACRO=_ZN2zc7llvm_bc_M6BT_"
@@ -9202,21 +9254,22 @@ static const unsigned char _ZZmeta_72dd9515[3331] ZIR_ALIGNED(1) = "NS=zc::llvm_
     "_bc_M12BA_MONOTONIC= 2\012MACRO=_ZN2zc7llvm_bc_M10BA_ACQUIRE= 3\012MACRO=_ZN2zc7llvm_bc_M10BA_RELEASE= 4\012M"
     "ACRO=_ZN2zc7llvm_bc_M9BA_ACQREL= 5\012MACRO=_ZN2zc7llvm_bc_M9BA_SEQCST= 6\012MACRO=_ZN2zc7llvm_bc_M11BL_EX"
     "TERNAL= 0\012MACRO=_ZN2zc7llvm_bc_M11BL_INTERNAL= 3\012MACRO=_ZN2zc7llvm_bc_M10BL_PRIVATE= 9\012MACRO=_ZN2zc7"
-    "llvm_bc_M15BL_LINKONCE_ODR= 19\012MACRO=_ZN2zc7llvm_bc_M6BC_ANY= 1\012MACRO=_ZN2zc7llvm_bc_M15BC_NODUPLICA"
-    "TES= 4\012MACRO=_ZN2zc7llvm_bc_M7BX_NONE= 0\012MACRO=_ZN2zc7llvm_bc_M7BX_SEXT= 1\012MACRO=_ZN2zc7llvm_bc_M7BX"
-    "_ZEXT= 2\012STRUCT=_ZN2zc7llvm_bc_S5BcBufQUx1vYN6size_t1nYN6size_t3capE\012STRUCT=_ZN2zc7llvm_bc_S8BcInter"
-    "nTN_S5BcBuf4dataQYN6size_t5startQi3leni1nYN6size_t3capQi4hashi4hcapE\012STRUCT=_ZN2zc7llvm_bc_S7BcConst"
-    "i2tyi4kindUx1aUx1bQi3opsi4nopsQUc5bytesx6nbytesE\012STRUCT=_ZN2zc7llvm_bc_S7BcScopeQTN_S7BcConst1ci1nYN"
-    "6size_t3capTN_S8BcIntern4keysQi9key_constYN6size_t7key_capE\012STRUCT=_ZN2zc7llvm_bc_S6BcFunci2gvi5narg"
-    "sQi6arg_tyTN_S7BcScope6constsQTN_S5BcBuf6blocksi7nblocksYN6size_t9capblocksi3curQi7inst_tyi5ninstYN6"
-    "size_t7capinstQi7inst_idQi6layouti7nlayoutYN6size_t9caplayoutQi6placedYN6size_t9capplacedQi5aliasQi8"
-    "alias_tyi6naliasYN6size_t8capaliasYN6size_t11capalias_tyE\012STRUCT=_ZN2zc7llvm_bc_S4BcGvi7is_funcYN6si"
-    "ze_t8name_offYN6size_t8name_leni2tyi7linkagex5aligni7sectioni6comdati3tlsi8is_consti7unnamedi4initi5"
-    "attrsi7definedQTN_S6BcFunc4bodyE\012STRUCT=_ZN2zc7llvm_bc_S5BcModTN_S8BcIntern5typesTN_S8BcIntern6group"
-    "sTN_S8BcIntern5listsQTN_S4BcGv3gvsi4ngvsYN6size_t6capgvsTN_S7BcScope7mconstsQc6strtabYN6size_t7nstrt"
-    "abYN6size_t9capstrtabTN_S5BcBuf13section_namesQc8sectionsYN6size_t15nsections_bytesYN6size_t11capsec"
-    "tionsTN_S5BcBuf7comdatsTN_S5BcBuf11comdat_kindQTN_S6BcFunc1fQKc6tripleQKc11source_namei6t_voidi5t_pt"
-    "ri4t_i1i4t_i8i5t_i32i5t_i64E\012STRUCT=_ZN2zc7llvm_bc_S7BcAttrsi3exti7noaliasi7sret_tyi8byval_tyx5align"
-    "x10stackalignE\012STRUCT=_ZN2zc7llvm_bc_S4BitWQUi1wYN6size_t1nYN6size_t3capUx3curi4bitsi5widthB16YN6siz"
-    "e_t8stack_atB16i11stack_widthi5depthE\012STRUCT=_ZN2zc7llvm_bc_S4WCtxQTN_S5BcMod1bTN_S4BitW1sQi5gv_idi8"
-    "nmc_basei5fbaseTN_S5BcBuf3tmpE\000";
+    "llvm_bc_M15BL_LINKONCE_ODR= 19\012MACRO=_ZN2zc7llvm_bc_M5BCC_C= 0\012MACRO=_ZN2zc7llvm_bc_M8BCC_FAST= 8\012MA"
+    "CRO=_ZN2zc7llvm_bc_M6BC_ANY= 1\012MACRO=_ZN2zc7llvm_bc_M15BC_NODUPLICATES= 4\012MACRO=_ZN2zc7llvm_bc_M7BX_"
+    "NONE= 0\012MACRO=_ZN2zc7llvm_bc_M7BX_SEXT= 1\012MACRO=_ZN2zc7llvm_bc_M7BX_ZEXT= 2\012STRUCT=_ZN2zc7llvm_bc_S5"
+    "BcBufQUx1vYN6size_t1nYN6size_t3capE\012STRUCT=_ZN2zc7llvm_bc_S8BcInternTN_S5BcBuf4dataQYN6size_t5startQ"
+    "i3leni1nYN6size_t3capQi4hashi4hcapE\012STRUCT=_ZN2zc7llvm_bc_S7BcConsti2tyi4kindUx1aUx1bQi3opsi4nopsQUc"
+    "5bytesx6nbytesE\012STRUCT=_ZN2zc7llvm_bc_S7BcScopeQTN_S7BcConst1ci1nYN6size_t3capTN_S8BcIntern4keysQi9k"
+    "ey_constYN6size_t7key_capE\012STRUCT=_ZN2zc7llvm_bc_S6BcFunci2gvi5nargsQi6arg_tyTN_S7BcScope6constsQTN_"
+    "S5BcBuf6blocksi7nblocksYN6size_t9capblocksi3curQi7inst_tyi5ninstYN6size_t7capinstQi7inst_idQi6layout"
+    "i7nlayoutYN6size_t9caplayoutQi6placedYN6size_t9capplacedQi5aliasQi8alias_tyi6naliasYN6size_t8capalia"
+    "sYN6size_t11capalias_tyE\012STRUCT=_ZN2zc7llvm_bc_S4BcGvi7is_funcYN6size_t8name_offYN6size_t8name_leni2"
+    "tyi7linkagex5aligni7sectioni6comdati3tlsi8is_consti7unnamedi4initi5attrsi2cci7definedQTN_S6BcFunc4bo"
+    "dyE\012STRUCT=_ZN2zc7llvm_bc_S5BcModTN_S8BcIntern5typesTN_S8BcIntern6groupsTN_S8BcIntern5listsQTN_S4BcG"
+    "v3gvsi4ngvsYN6size_t6capgvsTN_S7BcScope7mconstsQc6strtabYN6size_t7nstrtabYN6size_t9capstrtabTN_S5BcB"
+    "uf13section_namesQc8sectionsYN6size_t15nsections_bytesYN6size_t11capsectionsTN_S5BcBuf7comdatsTN_S5B"
+    "cBuf11comdat_kindQTN_S6BcFunc1fQKc6tripleQKc11source_namei6t_voidi5t_ptri4t_i1i4t_i8i5t_i32i5t_i64E\012"
+    "STRUCT=_ZN2zc7llvm_bc_S7BcAttrsi3exti7noaliasi7sret_tyi8byval_tyx5alignx10stackalignE\012STRUCT=_ZN2zc7"
+    "llvm_bc_S4BitWQUi1wYN6size_t1nYN6size_t3capUx3curi4bitsi5widthB16YN6size_t8stack_atB16i11stack_width"
+    "i5depthE\012STRUCT=_ZN2zc7llvm_bc_S4WCtxQTN_S5BcMod1bTN_S4BitW1sQi5gv_idi8nmc_basei5fbaseTN_S5BcBuf3tmp"
+    "E\000";
