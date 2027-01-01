@@ -2935,7 +2935,26 @@ static char *parse_module_path(FParser *p) {
 // Token index just past the generic block whose `generic` keyword is token
 // `i`. Records the struct/union names it declares in `types` and `gens`, and
 // its function names (and, in nested blocks, method names) in `gens`.
+static int scan_generic_in(FParser *p, int i, FNameSet *types, FNameSet *gens, int nested, PList *decl, PList *meth);
+
+// Also records `Owner::name` of a top-level block in `gens` when `Owner` is not
+// one of the block's own structs: a generic method of an ordinary struct,
+// called as `x.name<T>(...)`.
 static int scan_generic(FParser *p, int i, FNameSet *types, FNameSet *gens, int nested) {
+    PList decl;
+    PList meth;
+    c::memset(&decl, 0, sizeof(PList));
+    c::memset(&meth, 0, sizeof(PList));
+    int k = scan_generic_in(p, i, types, gens, nested, &decl, &meth);
+    for (int m = 0; gens && m + 1 < meth.n; m += 2) {
+        int own = 0;
+        for (int d = 0; d < decl.n && !own; d++) own = c::strcmp((char *)decl.v[d], (char *)meth.v[m]) == 0;
+        if (!own) nameset_add(gens, (char *)meth.v[m + 1]);
+    }
+    return k;
+}
+
+static int scan_generic_in(FParser *p, int i, FNameSet *types, FNameSet *gens, int nested, PList *decl, PList *meth) {
     int k = i + 1;
     int ad = 0;
     for (; k < p->ntok; k++) {
@@ -2974,6 +2993,7 @@ static int scan_generic(FParser *p, int i, FNameSet *types, FNameSet *gens, int 
         }
         if ((tok_is(p, t, "struct") || tok_is(p, t, "union")) && k + 1 < p->ntok && p->toks[k + 1].kind == TK_IDENT) {
             char *name = tok_text(p, &p->toks[k + 1]);
+            pl_push(p->a, decl, name);
             if (types) nameset_add_qualified(types, p->ns_parts, p->n_ns_parts, name);
             if (gens) nameset_add_qualified(gens, p->ns_parts, p->n_ns_parts, name);
             k++;
@@ -2983,6 +3003,10 @@ static int scan_generic(FParser *p, int i, FNameSet *types, FNameSet *gens, int 
             int is_method = k >= 1 && tok_is(p, &p->toks[k - 1], "::");
             if (!is_method) nameset_add_qualified(gens, p->ns_parts, p->n_ns_parts, tok_text(p, t));
             else if (nested) nameset_add(gens, tok_text(p, t));
+            else if (k >= 2 && p->toks[k - 2].kind == TK_IDENT) {
+                pl_push(p->a, meth, tok_text(p, &p->toks[k - 2]));
+                pl_push(p->a, meth, tok_text(p, t));
+            }
         }
     }
     return k;

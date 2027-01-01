@@ -186,6 +186,7 @@ struct ProjectConfig {
     int    test_mode;   // `zc test`: compile test blocks and a generated test runner
     int    operators;   // [build] operators = true: modules may define operator overloads
     int    implicit_casts; // [build] implicit_casts = true: modules may define implicit conversions
+    int    install_deps; // [install] deps = true: `zc install` also installs the [deps] libraries
     char  *version;     // [project] version (packages; default 0.0.0)
     char  *description;
     char  *license;
@@ -991,6 +992,12 @@ result<zc::build::ProjectConfig *> load_project(const char *config_path, const c
                 what = string::concat(bad_key, key);
                 z::free(bad_key);
                 bad_key = what;
+            }
+        } else if (string::cmp(cur_section, "install") == 0) {
+            if (string::cmp(key, "deps") == 0) {
+                cfg->install_deps = string::cmp(val, "true") == 0 || string::cmp(val, "1") == 0 || string::cmp(val, "yes") == 0;
+            } else if (!bad_key) {
+                bad_key = string::concat("unknown key in [install]: ", key);
             }
         } else if (string::cmp(cur_section, "hooks") == 0) {
             if (string::cmp(key, "pre_build") == 0) cfg->pre_build.push(string::dup(val));

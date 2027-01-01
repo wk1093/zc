@@ -1756,6 +1756,20 @@ static SymFile *translate_find_load_sym(const TranslateInput *input, const char 
 
 // Adds what the modules in loaded_syms[start..] re-export, renamed into the
 // re-exporting namespace, so the parser and macro expansion know `N::name`.
+// Namespaces of the records named by `t` (struct fields, signatures).
+static void translate_type_namespaces(Thing *t, vec::Vec<char *> *out, int depth) {
+    if (!t || depth > 32) return;
+    if (t->type == THING_TYPE && t->ns && t->ns->num_parts) {
+        char *ns = ns_to_str(t->ns);
+        int have = 0;
+        for (size_t i = 0; i < out->length && !have; i++) have = string::cmp(out->data[i], ns) == 0;
+        if (have) z::free(ns);
+        else out->push(ns);
+    }
+    translate_type_namespaces(t->thing, out, depth + 1);
+    for (size_t i = 0; i < t->num_things; i++) translate_type_namespaces(t->things[i], out, depth + 1);
+}
+
 static void translate_add_reexports(const TranslateInput *input, vec::Vec<Thing *> *loaded_syms, size_t start) {
     vec::Vec<char *> seen = vec::Vec<char *>::new();
     for (size_t i = start; i < loaded_syms->length; i++) {
@@ -2783,6 +2797,46 @@ static zc::zir::ZMod *translate_front_end(const TranslateInput *input, const cha
                 }
             }
         }
+        // Records used by imported structs and signatures (a field of type
+        // `string::String`) need their definitions even when the module does
+        // not import their namespace itself.
+        vec::Vec<char *> rec_ns = vec::Vec<char *>::new();
+        for (int i = 0; i < nim && !lerr; i++) {
+            for (size_t k = 0; k < ims[i].nthings; k++) {
+                Thing *t = ims[i].things[k];
+                if (!t || t->type == THING_MACRO) continue;
+                if (ims[i].hidden && t->type != THING_STRUCT) continue;
+                size_t before = rec_ns.length;
+                translate_type_namespaces(t, &rec_ns, 0);
+                for (size_t r = before; r < rec_ns.length; r++) {
+                    const char *ns = rec_ns.data[r];
+                    int have = 0;
+                    for (int j = 0; j < nim && !have; j++) have = string::cmp(ims[j].ns, ns) == 0;
+                    if (!have && input->ns) {
+                        char *self_ns = ns_to_str(input->ns);
+                        have = string::cmp(self_ns, ns) == 0;
+                        z::free(self_ns);
+                    }
+                    if (have) continue;
+                    if (nim + 1 >= cap) {
+                        int ncap = cap * 2;
+                        zc::front::check::FImport *grown = (zc::front::check::FImport *)zc::front::ast::fa_alloc(&arena, sizeof(zc::front::check::FImport) * (size_t)ncap);
+                        for (int j = 0; j < nim; j++) grown[j] = ims[j];
+                        ims = grown;
+                        cap = ncap;
+                    }
+                    char *ignored = null;
+                    if (translate_front_load_import(input, &arena, ns, null, &ims[nim], &ignored)) {
+                        ims[nim].hidden = 1;
+                        nim++;
+                    } else if (ignored) {
+                        z::free(ignored);
+                    }
+                }
+            }
+        }
+        for (size_t r = 0; r < rec_ns.length; r++) z::free(rec_ns.data[r]);
+        rec_ns.free();
         // Typed variadic calls (`fmt::println("{}", x)`) need z::reflect's
         // Args/TypeInfo even when the module does not import it itself.
         char *self_ns = input->ns ? ns_to_str(input->ns) : null;
@@ -2796,6 +2850,34 @@ static zc::zir::ZMod *translate_front_end(const TranslateInput *input, const cha
                 nim++;
             } else if (ignored) {
                 z::free(ignored);
+            }
+        }
+        // Hidden imports (loaded after the unit was parsed) are only seen through
+        // the templates that reference them; make their type names known.
+        for (int i = 0; i < nim && !lerr; i++) {
+            if (!ims[i].hidden) continue;
+            for (size_t k = 0; k < ims[i].nthings; k++) {
+                Thing *t = ims[i].things[k];
+                if (!t || !t->strg) continue;
+                if (t->type == THING_STRUCT || t->type == THING_TYPEDEF) {
+                    zc::front::parse::nameset_add_qualified(types, t->ns ? t->ns->parts : null, t->ns ? t->ns->num_parts : 0, t->strg);
+                    continue;
+                }
+                if (t->type != THING_MACRO || string::ncmp(t->strg, "@zsrc generic ", 14) != 0) continue;
+                char *f[6];
+                if (zc::front::check::zsrc_fields(&arena, t->strg, f, 6) != 6) continue;
+                if (!types->gens) types->gens = zc::front::parse::nameset_new(&arena);
+                for (char *p = f[5]; p && *p;) {
+                    char *comma = string::chr(p, ',');
+                    size_t n = comma ? (size_t)(comma - p) : string::len(p);
+                    if (n > 2 && p[0] != 'm') {
+                        char *name = zc::front::ast::fa_strn(&arena, p + 2, n - 2);
+                        zc::front::parse::nameset_add_qualified(types->gens, t->ns ? t->ns->parts : null, t->ns ? t->ns->num_parts : 0, name);
+                        if (p[0] == 's') zc::front::parse::nameset_add_qualified(types, t->ns ? t->ns->parts : null, t->ns ? t->ns->num_parts : 0, name);
+                    }
+                    if (!comma) break;
+                    p = comma + 1;
+                }
             }
         }
         if (lerr) {

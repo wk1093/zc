@@ -1,0 +1,11 @@
+import z::string;
+
+// A field whose type comes from a module importers may not import.
+struct W { string::String out; size_t n; };
+
+static W W::new() { W w = { string::String::new(), 0 }; return w; }
+
+void W::add(str s) {
+    self->out.push(s);
+    self->n++;
+}

@@ -1995,6 +1995,12 @@ static result<char *> rust_project(Ctx *x, Pkg *p, char **archive) {
     return ok(string::dup(dir.val));
 }
 
+// When set (by `zc install` with `[install] deps = true`), build_pkg builds
+// every dependency from source and hands its config over instead of freeing it.
+static vec::Vec<ProjectConfig *> *kept_configs = null;
+
+void keep_dep_configs(vec::Vec<ProjectConfig *> *out) { kept_configs = out; }
+
 static result<int> build_pkg(Ctx *x, vec::Vec<Pkg *> *all, Pkg *p, int depth) {
     if (p->built) return ok(1);
     if (depth > 64) return err(fmt_str("dependency cycle through `{}`", p->name));
@@ -2018,7 +2024,7 @@ static result<int> build_pkg(Ctx *x, vec::Vec<Pkg *> *all, Pkg *p, int depth) {
         char *prebuilt = fmt_str("{}/targets/{}", src, x->triple);
         char *want_abi = fmt_str("{}", ZC_PKG_ABI);
         const char *force = io::env("ZC_BUILD_FROM_SOURCE");
-        int use = abi && string::cmp(abi, want_abi) == 0 && fs::is_dir(prebuilt) && !(force && *force && string::cmp(force, "0") != 0);
+        int use = !kept_configs && abi && string::cmp(abi, want_abi) == 0 && fs::is_dir(prebuilt) && !(force && *force && string::cmp(force, "0") != 0);
         z::free(want_abi);
         if (abi) z::free(abi);
         if (use) {
@@ -2110,7 +2116,8 @@ static result<int> build_pkg(Ctx *x, vec::Vec<Pkg *> *all, Pkg *p, int depth) {
     for (size_t i = 0; i < cfg->num_libs; i++) {
         if (starts(cfg->libs[i], "-l")) p->cdeps.push(string::dup(cfg->libs[i]));
     }
-    project_config_free(cfg);
+    if (kept_configs) kept_configs->push(cfg);
+    else project_config_free(cfg);
     z::free(src);
     return ok(1);
 }

@@ -50,6 +50,10 @@ A failed expectation marks the test as failed but does not stop it, so every fai
 of a test is listed. Only a call written directly in the block is rewritten: `obj.expect(x)` and
 `mod::expect(x)` are ordinary calls.
 
+`r.unwrap()` directly in a test block gives the value of a `result`, or on an error prints
+`file:line: unwrap failed: message`, fails the test and ends it (pending `defer`s run); the
+remaining tests still run.
+
 ## `zc test`
 
 ```

@@ -1,0 +1,12 @@
+import w;
+
+cdep "stdio.h";
+
+int c::main() {
+    w::W x = w::W::new();
+    x.add("ab");
+    x.add("cd");
+    c::printf("%zu %zu %s\n", x.n, x.out.as_str().len, x.out.data);
+    x.out.free();
+    return 0;
+}

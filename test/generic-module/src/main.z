@@ -1,4 +1,5 @@
 import z::io;
+import z::alloc;
 import coll;
 
 cdep "stdio.h";
@@ -25,6 +26,10 @@ int c::main() {
     for (coll::Cell<double> *cp = coll::link(cells, 3); cp; cp = cp->next) hops++;
     cells[0].value = 4.5;
     c::printf("%d %g %d\n", hops, cells[0].value, (int)sizeof(coll::Cell<char>) == (int)sizeof(void *));
+    alloc::Allocator heap = alloc::heap();
+    int *bx = coll::boxed<int>(&heap, 41);
+    c::printf("%d %d\n", *bx + 1, q.scaled_sum());
+    alloc::destroy<int>(&heap, bx);
     d.free();
     s.free();
     w.free();

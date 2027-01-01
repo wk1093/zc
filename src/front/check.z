@@ -7112,8 +7112,28 @@ static Expr *check_unwrap(Checker *ck, Expr *e, Expr *obj) {
     int propagate = !ck->in_defer && fr && fr->kind == TY_RECORD && fr->rec->sum == 1;
     int is_main = !ck->in_defer && ck->fn->is_c && c::strcmp(ck->fn->name, "main") == 0 &&
                   ck->fn_ret && ty_is_integer(ck->fn_ret);
+    // A `zc test` block (void c::__zc_test_N_M()): report through the runner and end the test.
+    int in_test = !propagate && !ck->in_defer && ck->fn->is_c && c::strncmp(ck->fn->name, "__zc_test_", 10) == 0 &&
+                  (!ck->fn_ret || ty_is_void(ck->fn_ret));
     Stmt *bail = st_new(ck->a, S_RETURN, loc);
-    if (propagate) {
+    if (in_test) {
+        Type **up = (Type **)fa_alloc(ck->a, 3 * sizeof(Type *));
+        up[0] = ty_ptr(tc, ty_qualified(tc, ty_basic(tc, TY_CHAR), Q_CONST));
+        up[1] = ty_basic(tc, TY_INT);
+        up[2] = up[0];
+        Sym *uf = libc_func(ck, "__zc_unwrap_failed", ty_func(tc, ty_basic(tc, TY_VOID), up, 3, 0));
+        Expr *ua[3];
+        const char *file = loc.file ? loc.file : (ck->file ? ck->file : "");
+        ua[0] = str_expr(ck, file, loc);
+        ua[1] = int_lit(ck, loc.line, ty_basic(tc, TY_INT), loc);
+        ua[2] = msg;
+        Stmt *report = st_new(ck->a, S_EXPR, loc);
+        report->e = libc_call(ck, uf, loc, ua, 3);
+        Stmt *blk = st_new(ck->a, S_BLOCK, loc);
+        pl_push(ck->a, &blk->items, report);
+        pl_push(ck->a, &blk->items, bail);
+        bail = blk;
+    } else if (propagate) {
         Expr *errc = ex_new(ck->a, E_CALL, loc);
         errc->a = name_expr(ck, "err", loc);
         pl_push(ck->a, &errc->args, msg);

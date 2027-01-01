@@ -21,6 +21,17 @@ test "multi-line and messages" {
     expect(x == 4, "not printed");
 }
 
+static result<int> half(int v) {
+    if (v % 2) return err("odd");
+    return ok(v / 2);
+}
+
+test "unwrap fails the test" {
+    expect(half(4).unwrap() == 2);
+    int h = half(3).unwrap();
+    expect(h == 99, "not reached");
+}
+
 test "later tests still run" {
     expect(1);
 }

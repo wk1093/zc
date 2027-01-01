@@ -2,7 +2,9 @@ test main.z:11 ... ok
 test multi-line and messages ... FAILED
     ./src/main.z:18: expectation failed: x == 5
     ./src/main.z:20: expectation failed: x should be six
+test unwrap fails the test ... FAILED
+    ./src/main.z:31: unwrap failed: odd
 test later tests still run ... ok
 test macros, methods and strings ... ok
 
-test result: FAILED. 3 passed; 1 failed; 0 filtered out
+test result: FAILED. 3 passed; 2 failed; 0 filtered out
