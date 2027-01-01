@@ -8,8 +8,10 @@ set -e
 ZC=$(realpath "$1"); TRIPLE=$2; CC=$3; RUN=$4; BACKEND=${BACKEND:-llvm}
 cd "$(dirname "$0")"
 python3 - <<'PY'
+import os
 t = open('zmain.in').read()
 t = t.replace('@IMPL@', open('csrc/impl.h').read()).replace('@CHECKS@', open('csrc/checks.h').read())
+os.makedirs('src', exist_ok=True)
 open('src/main.z', 'w').write(t)
 PY
 rm -rf build && mkdir -p build

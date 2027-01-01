@@ -13,6 +13,6 @@ hello, dist
 host output ok
 == c backend
 Packaged solo/build/dist/solo-0.3.0-HOST.tar.gz
-deps/zlang/io.c
 Makefile
+deps/zlang/io.c
 src/main.c

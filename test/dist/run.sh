@@ -38,4 +38,4 @@ echo "== c backend"
 project solo exe
 printf 'import z::io;\nint c::main() {\n    io::printf("solo\\n");\n    return 0;\n}\n' > solo/src/main.z
 "$ZC" dist solo --backend=c 2>&1 | grep -E '^(error|Packaged)' | sed "s|$PWD/||; s|-[a-z0-9_]*-[a-z0-9_-]*\.tar|-HOST.tar|"
-tar tzf solo/build/dist/solo-0.3.0-*.tar.gz | sed 's|^[^/]*/||' | grep -E '^(Makefile|src/main\.c|deps/zlang/io\.c)$' | sort
+tar tzf solo/build/dist/solo-0.3.0-*.tar.gz | sed 's|^[^/]*/||' | grep -E '^(Makefile|src/main\.c|deps/zlang/io\.c)$' | LC_ALL=C sort

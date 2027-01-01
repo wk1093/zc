@@ -32,9 +32,9 @@ check native
 check native-static --static
 ./app/build/app; echo "native --static: exit $?, only used_fn linked"
 
-cross_cc() { # name target extra-link-args...: a clang driver for a cross target
-    local name=$1 target=$2; shift 2
-    printf '#!/bin/sh\nfor a in "$@"; do case "$a" in -c|-E|-S) exec clang --target=%s "$@";; esac; done\n' "$target" > "$name"
+cross_cc() { # name target compile-args extra-link-args...: a clang driver for a cross target
+    local name=$1 target=$2 cflags=$3; shift 3
+    printf '#!/bin/sh\nfor a in "$@"; do case "$a" in -c|-E|-S) exec clang --target=%s %s "$@";; esac; done\n' "$target" "$cflags" > "$name"
     printf 'args=; for a in "$@"; do [ "$a" = -lm ] || args="$args '"'"'$a'"'"'"; done\n' >> "$name"
     printf 'eval exec clang --target=%s %s $args\n' "$target" "$*" >> "$name"
     chmod +x "$name"
@@ -44,14 +44,17 @@ if command -v clang > /dev/null && command -v ld.lld > /dev/null; then
         # GCC's -ffunction-sections output is not comdat-based, so the C backend is
         # checked with clang; LLVM-backend objects link through lld automatically.
         cc=x86_64-w64-mingw32-gcc
-        if [ "$BACKEND" = c ]; then cross_cc mingw-clang x86_64-w64-mingw32 -fuse-ld=lld; cc=$PWD/mingw-clang; fi
+        if [ "$BACKEND" = c ]; then cross_cc mingw-clang x86_64-w64-mingw32 "" -fuse-ld=lld; cc=$PWD/mingw-clang; fi
         check mingw --triple=x86_64-w64-mingw32 --cc="$cc"
         check mingw-static --triple=x86_64-w64-mingw32 --cc="$cc" --force-static
     fi
     if command -v ld64.lld > /dev/null; then
-        mkdir -p sdk
+        # A header-less SDK: clang supplies the freestanding headers and this stub
+        # covers the rest of zc's C prelude, so host glibc headers stay out.
+        mkdir -p sdk/usr/include/sys
+        printf 'typedef long ssize_t;\ntypedef long long off_t;\ntypedef int pid_t;\n' > sdk/usr/include/sys/types.h
         for target in arm64-apple-macos11 x86_64-apple-macos11; do
-            cross_cc "cc-$target" $target -isysroot "$PWD/sdk" -fuse-ld=lld -nostdlib \
+            cross_cc "cc-$target" $target "-isysroot $PWD/sdk" -isysroot "$PWD/sdk" -fuse-ld=lld -nostdlib \
                 -Wl,-undefined,dynamic_lookup -Wl,-e,_main
             check "$target" --triple=$target --cc="$PWD/cc-$target"
         done
