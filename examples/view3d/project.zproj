@@ -11,6 +11,10 @@ out = build
 glfw = 3.5.1
 glad = 4.6
 tobj = cargo:tobj
+ml = cargo:mesh-loader
 
 [rust.tobj]
 load_obj = &str
+
+[rust.ml]
+Loader::load = &str

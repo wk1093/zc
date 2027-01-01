@@ -211,6 +211,8 @@ enum Ty {
     Unit,
     Ref(bool, Box<Ty>),
     Slice(Box<Ty>),
+    // `[T; N]`; `None` when N is not a literal (a const generic or expression).
+    Array(Box<Ty>, Option<usize>),
     Tuple(Vec<Ty>),
     Path(Box<PathTy>),
     Dyn(Vec<PathTy>),
@@ -289,6 +291,7 @@ fn parse_ty(j: &J, c: usize) -> Ty {
         }
         "borrowed_ref" => Ty::Ref(v.get("is_mutable").b(), Box::new(parse_ty(v.get("type"), c))),
         "slice" => Ty::Slice(Box::new(parse_ty(v, c))),
+        "array" => Ty::Array(Box::new(parse_ty(v.get("type"), c)), v.get("len").s().trim().parse().ok()),
         "resolved_path" => Ty::Path(Box::new(parse_path(v, c))),
         "dyn_trait" => {
             let mut ts = vec![];
@@ -374,6 +377,12 @@ impl<'s> TyText<'s> {
         }
         if self.eat("[") {
             let t = self.ty(g)?;
+            if self.eat(";") {
+                let n = self.word();
+                let n = n.parse::<usize>().map_err(|_| format!("expected an array length, found `{}`", n))?;
+                self.expect("]")?;
+                return Ok(Ty::Array(Box::new(t), Some(n)));
+            }
             self.expect("]")?;
             return Ok(Ty::Slice(Box::new(t)));
         }
@@ -445,6 +454,7 @@ fn subst(t: &Ty, m: &HashMap<String, Ty>) -> Ty {
         Ty::Gen(g) => m.get(g).cloned().unwrap_or_else(|| t.clone()),
         Ty::Ref(mu, i) => Ty::Ref(*mu, Box::new(subst(i, m))),
         Ty::Slice(i) => Ty::Slice(Box::new(subst(i, m))),
+        Ty::Array(i, n) => Ty::Array(Box::new(subst(i, m)), *n),
         Ty::Tuple(v) => Ty::Tuple(v.iter().map(|x| subst(x, m)).collect()),
         Ty::Closure(a, r) => Ty::Closure(a.iter().map(|x| subst(x, m)).collect(), Box::new(subst(r, m))),
         Ty::Path(p) => {
@@ -478,6 +488,8 @@ fn show(t: &Ty) -> String {
         Ty::Unit => "()".into(),
         Ty::Ref(m, i) => format!("&{}{}", if *m { "mut " } else { "" }, show(i)),
         Ty::Slice(i) => format!("[{}]", show(i)),
+        Ty::Array(i, Some(n)) => format!("[{}; {}]", show(i), n),
+        Ty::Array(i, None) => format!("[{}; N]", show(i)),
         Ty::Tuple(v) => format!("({})", v.iter().map(show).collect::<Vec<_>>().join(", ")),
         Ty::Path(p) => {
             if p.args.is_empty() {
@@ -498,7 +510,7 @@ fn show(t: &Ty) -> String {
 fn has_gen(t: &Ty) -> bool {
     match t {
         Ty::Gen(_) | Ty::Impl(_) => true,
-        Ty::Ref(_, i) | Ty::Slice(i) => has_gen(i),
+        Ty::Ref(_, i) | Ty::Slice(i) | Ty::Array(i, _) => has_gen(i),
         Ty::Tuple(v) => v.iter().any(has_gen),
         Ty::Closure(a, r) => a.iter().any(has_gen) || has_gen(r),
         Ty::Path(p) => p.args.iter().any(has_gen) || p.binds.iter().any(|(_, x)| has_gen(x)),
@@ -660,6 +672,18 @@ struct Gen<'a> {
     inst_used: HashSet<String>,
 }
 
+// `[P; N]`, `[[P; N]; M]`, ...: the Z and FFI types of the primitive element `P`.
+fn array_prim(t: &Ty) -> Option<(&'static str, &'static str)> {
+    match t {
+        Ty::Array(e, Some(_)) => match &**e {
+            Ty::Prim(p) if p != "char" && p != "bool" => prim_z(p),
+            Ty::Array(..) => array_prim(e),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn prim_z(p: &str) -> Option<(&'static str, &'static str)> {
     Some(match p {
         "i8" => ("int8_t", "i8"),
@@ -796,6 +820,7 @@ impl<'a> Gen<'a> {
             }
             Ty::Ref(m, i) => Ty::Ref(*m, Box::new(self.norm(i, depth + 1))),
             Ty::Slice(i) => Ty::Slice(Box::new(self.norm(i, depth + 1))),
+            Ty::Array(i, n) => Ty::Array(Box::new(self.norm(i, depth + 1)), *n),
             Ty::Tuple(v) => Ty::Tuple(v.iter().map(|x| self.norm(x, depth + 1)).collect()),
             _ => t.clone(),
         }
@@ -950,6 +975,7 @@ impl<'a> Gen<'a> {
             Ty::Path(p) => p.name.clone(),
             Ty::Ref(m, i) => format!("{}{}", if *m { "mut_" } else { "ref_" }, self.ty_slug(i)),
             Ty::Slice(i) => format!("slice_{}", self.ty_slug(i)),
+            Ty::Array(i, Some(n)) => format!("array{}_{}", n, self.ty_slug(i)),
             _ => "t".into(),
         }
     }
@@ -1380,6 +1406,7 @@ impl<'a> Gen<'a> {
             Ty::Unit => "()".into(),
             Ty::Ref(m, i) => format!("&{}{}", if *m { "mut " } else { "" }, self.rty(i)?),
             Ty::Slice(i) => format!("[{}]", self.rty(i)?),
+            Ty::Array(i, Some(n)) => format!("[{}; {}]", self.rty(i)?, n),
             Ty::Tuple(v) => format!("({},)", v.iter().map(|x| self.rty(x)).collect::<Option<Vec<_>>>()?.join(", ")),
             Ty::Dyn(ts) => {
                 let tr = ts.iter().find(|p| !self.is_auto_trait(p))?;
@@ -1501,8 +1528,16 @@ impl<'a> Gen<'a> {
         let x = format!("x{}", d);
         match t {
             Ty::Prim(p) => self.prim_arg(p).ok_or_else(|| format!("unsupported type `{}`", p)),
+            Ty::Array(e, Some(n)) => match &**e {
+                Ty::Prim(p) if array_prim(t).is_some() => {
+                    let (z, f) = prim_z(p).unwrap();
+                    Ok(Conv::new(format!("const {}[:]", z), format!("ZSlice<{}>", f), format!("zarr::<{}, {}>(zsl($))", f, n)))
+                }
+                _ => Err(format!("unsupported type `{}`", show(t))),
+            },
             Ty::Ref(m, i) => match &**i {
                 Ty::Prim(p) if p == "str" && !m => Ok(Conv::new("str", "ZStr", "zs($)")),
+                Ty::Array(..) if !m => self.arg(i, nested, d).map(|c| Conv::new(c.z, c.ffi, format!("&{}", c.code))),
                 Ty::Prim(_) if !m => self.arg(i, nested, d).map(|c| Conv::new(c.z, c.ffi, format!("&{}", c.code))),
                 Ty::Slice(e) => {
                     if let Ty::Prim(p) = &**e {
@@ -1694,11 +1729,18 @@ impl<'a> Gen<'a> {
             Ty::Ref(_, i) => match &**i {
                 Ty::Prim(p) if p == "str" => Ok(Conv::new("str", "ZStr", "zstr_of($)")),
                 Ty::Prim(_) => self.ret(i, d).map(|c| Conv::new(c.z, c.ffi, c.code.replace('$', "*$"))),
+                Ty::Array(..) if array_prim(i).is_some() => {
+                    let (z, f) = array_prim(i).unwrap();
+                    Ok(Conv::new(format!("const {}[:]", z), format!("ZSlice<{}>", f), format!("zslice_of(zflat::<_, {}>(::std::slice::from_ref($)))", f)))
+                }
                 Ty::Slice(e) => {
                     if let Ty::Prim(p) = &**e {
                         if let Some((z, f)) = prim_z(p) {
                             return Ok(Conv::new(format!("const {}[:]", z), format!("ZSlice<{}>", f), "zslice_of($)"));
                         }
+                    }
+                    if let Some((z, f)) = array_prim(e) {
+                        return Ok(Conv::new(format!("const {}[:]", z), format!("ZSlice<{}>", f), format!("zslice_of(zflat::<_, {}>($))", f)));
                     }
                     if let Some(ti) = self.local_type(e) {
                         if matches!(ti.kind, Kind::CStruct(_)) {
@@ -1747,6 +1789,10 @@ impl<'a> Gen<'a> {
                 }
                 _ => Err(format!("unsupported type `{}`", show(t))),
             },
+            Ty::Array(..) if array_prim(t).is_some() => {
+                let (z, f) = array_prim(t).unwrap();
+                Ok(Conv::new(format!("vec::Vec<{}>", z), format!("ZVec<{}>", f), format!("zvec(zflat::<_, {}>(::std::slice::from_ref(&$)).to_vec())", f)))
+            }
             Ty::Tuple(v) => {
                 let parts = v.iter().map(|e| self.ret(e, d + 1)).collect::<Result<Vec<_>, _>>()?;
                 self.tuple_ret(&parts, &x, false)
@@ -1770,6 +1816,9 @@ impl<'a> Gen<'a> {
                             if let Some((z, f)) = prim_z(pr) {
                                 return Ok(Conv::new(format!("vec::Vec<{}>", z), format!("ZVec<{}>", f), "zvec($)"));
                             }
+                        }
+                        if let Some((z, f)) = array_prim(e) {
+                            return Ok(Conv::new(format!("vec::Vec<{}>", z), format!("ZVec<{}>", f), format!("zvec(zflat::<_, {}>(&$).to_vec())", f)));
                         }
                         let c = self.ret(e, d + 1)?;
                         Ok(Conv::new(
@@ -2936,6 +2985,18 @@ fn zslm<T>(s: ZSliceMut<T>) -> &'static mut [T] {
     unsafe { ::std::slice::from_raw_parts_mut(s.ptr, s.len) }
 }
 fn zslice_of<T>(s: &[T]) -> ZSlice<T> { ZSlice { ptr: s.as_ptr(), len: s.len() } }
+// Views a slice of (nested) primitive arrays, such as `&[[f32; 3]]`, as its flat elements.
+fn zflat<A, T>(s: &[A]) -> &[T] {
+    let n = s.len() * (::std::mem::size_of::<A>() / ::std::mem::size_of::<T>());
+    unsafe { ::std::slice::from_raw_parts(s.as_ptr() as *const T, n) }
+}
+// A `[T; N]` from a Z slice: extra elements are ignored and missing ones are zero.
+fn zarr<T: Copy + Default, const N: usize>(s: &[T]) -> [T; N] {
+    let mut a = [T::default(); N];
+    let n = s.len().min(N);
+    a[..n].copy_from_slice(&s[..n]);
+    a
+}
 fn zvec<T>(v: Vec<T>) -> ZVec<T> {
     let n = v.len();
     let p = zalloc(n * ::std::mem::size_of::<T>()) as *mut T;

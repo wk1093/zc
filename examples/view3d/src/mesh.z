@@ -1,0 +1,199 @@
+// Loader-independent mesh data: positions, normals, triangle indices and a material per mesh.
+import z::vec as ::;
+import z::map;
+import z::linalg as ::;
+import z::math;
+
+struct Vertex {
+    vec3 pos;
+    vec3 normal;
+};
+
+struct Material {
+    vec3 ambient;
+    vec3 diffuse;
+    vec3 specular;
+    vec3 emissive;
+    float shininess;
+    float opacity;
+};
+
+static Material Material::default_() {
+    Material m = {};
+    m.ambient = vec3::splat(0.15);
+    m.diffuse = vec3::splat(0.75);
+    m.specular = vec3::splat(0.25);
+    m.emissive = vec3::splat(0.0);
+    m.shininess = 32.0;
+    m.opacity = 1.0;
+    return m;
+}
+
+// Reads the first three components of an optional colour (RGB or RGBA) from a loader.
+vec3 color_or(option<const float[:]> c, vec3 fallback) {
+    if (!c.has || c.val.len < 3) {
+        return fallback;
+    }
+    return vec3::new(c.val[0], c.val[1], c.val[2]);
+}
+
+struct Mesh {
+    Vec<Vertex> vertices;
+    Vec<uint32_t> indices;
+    Material material;
+};
+
+void Mesh::free() {
+    self->vertices.free();
+    self->indices.free();
+}
+
+// Faces whose normals differ by more than this stay sharp; smaller angles are smoothed.
+static const float CREASE_COS = 0.6;
+
+// Builds normals from the triangles. Vertices sharing a position are welded first, so
+// smoothing also works across files that duplicate vertices per face (STL, some OBJ);
+// each corner then averages the area-weighted normals of the adjacent faces within the
+// crease angle. The mesh is rebuilt with one vertex per triangle corner.
+void Mesh::generate_normals() {
+    size_t tri_count = self->indices.length / 3;
+    size_t nverts = self->vertices.length;
+
+    map::Map<vec3, uint32_t> ids = {};
+    defer ids.free();
+    auto weld = Vec<uint32_t>::with_capacity(nverts);
+    defer weld.free();
+    for (size_t i = 0; i < nverts; i++) {
+        vec3 p = self->vertices.data[i].pos + vec3::splat(0.0); // fold -0.0 into 0.0
+        uint32_t next = (uint32_t)ids.len;
+        uint32_t id = ids.get_or(p, next);
+        if (id == next) {
+            ids.set(p, id);
+        }
+        weld.push(id);
+    }
+    size_t nwelded = ids.len;
+
+    // Faces around each welded vertex, in compressed (offset + list) form.
+    auto start = Vec<uint32_t>::new();
+    defer start.free();
+    start.resize(nwelded + 1);
+    for (size_t i = 0; i <= nwelded; i++) start.data[i] = 0;
+    for (size_t i = 0; i < tri_count * 3; i++) start.data[weld.data[self->indices.data[i]] + 1]++;
+    for (size_t i = 0; i < nwelded; i++) start.data[i + 1] += start.data[i];
+    auto fill = Vec<uint32_t>::new();
+    defer fill.free();
+    fill.resize(nwelded);
+    for (size_t i = 0; i < nwelded; i++) fill.data[i] = start.data[i];
+    auto faces = Vec<uint32_t>::new();
+    defer faces.free();
+    faces.resize(tri_count * 3);
+    for (size_t i = 0; i < tri_count * 3; i++) {
+        uint32_t w = weld.data[self->indices.data[i]];
+        faces.data[fill.data[w]++] = (uint32_t)(i / 3);
+    }
+
+    // Area-weighted face normals (the cross product's length is twice the area).
+    auto fnorm = Vec<vec3>::new();
+    defer fnorm.free();
+    fnorm.resize(tri_count);
+    auto funit = Vec<vec3>::new();
+    defer funit.free();
+    funit.resize(tri_count);
+    for (size_t f = 0; f < tri_count; f++) {
+        vec3 a = self->vertices.data[self->indices.data[f * 3]].pos;
+        vec3 b = self->vertices.data[self->indices.data[f * 3 + 1]].pos;
+        vec3 c = self->vertices.data[self->indices.data[f * 3 + 2]].pos;
+        fnorm.data[f] = (b - a).cross(c - a);
+        funit.data[f] = fnorm.data[f].normalize();
+    }
+
+    auto out_verts = Vec<Vertex>::with_capacity(tri_count * 3);
+    auto out_idx = Vec<uint32_t>::with_capacity(tri_count * 3);
+    for (size_t i = 0; i < tri_count * 3; i++) {
+        size_t f = i / 3;
+        uint32_t w = weld.data[self->indices.data[i]];
+        vec3 n = vec3::splat(0.0);
+        for (uint32_t j = start.data[w]; j < start.data[w + 1]; j++) {
+            uint32_t g = faces.data[j];
+            if (funit.data[f].dot(funit.data[g]) >= CREASE_COS) {
+                n = n + fnorm.data[g];
+            }
+        }
+        Vertex v;
+        v.pos = self->vertices.data[self->indices.data[i]].pos;
+        v.normal = n.length() > 0.0 ? n.normalize() : funit.data[f];
+        out_verts.push(v);
+        out_idx.push((uint32_t)i);
+    }
+    self->vertices.free();
+    self->indices.free();
+    self->vertices = out_verts;
+    self->indices = out_idx;
+}
+
+// Builds a mesh from flat loader arrays. `normals` may be empty, the wrong size or
+// degenerate, in which case normals are generated from the faces.
+static result<Mesh> Mesh::from_arrays(const float[:] positions, const float[:] normals, const uint32_t[:] indices, Material material) {
+    size_t nverts = positions.len / 3;
+    if (nverts == 0 || indices.len < 3) {
+        return err("mesh has no triangles");
+    }
+    Mesh m;
+    m.material = material;
+    m.vertices = Vec<Vertex>::with_capacity(nverts);
+    m.indices = Vec<uint32_t>::with_capacity(indices.len - indices.len % 3);
+
+    bool have_normals = normals.len == positions.len;
+    for (size_t i = 0; i < nverts; i++) {
+        Vertex v;
+        v.pos = vec3::new(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]);
+        v.normal = vec3::splat(0.0);
+        if (have_normals) {
+            v.normal = vec3::new(normals[i * 3], normals[i * 3 + 1], normals[i * 3 + 2]);
+            if (v.normal.length() < 1e-6) {
+                have_normals = false;
+            }
+            v.normal = v.normal.normalize();
+        }
+        m.vertices.push(v);
+    }
+    for (size_t i = 0; i + 2 < indices.len; i += 3) {
+        if (indices[i] >= nverts || indices[i + 1] >= nverts || indices[i + 2] >= nverts) {
+            m.free();
+            return err("mesh has an out-of-range vertex index");
+        }
+        m.indices.push(indices[i]);
+        m.indices.push(indices[i + 1]);
+        m.indices.push(indices[i + 2]);
+    }
+    if (!have_normals) {
+        m.generate_normals();
+    }
+    return m;
+}
+
+// Every mesh of a loaded file.
+struct Model {
+    Vec<Mesh> meshes;
+};
+
+void Model::free() {
+    for (Mesh *m in self->meshes) {
+        m->free();
+    }
+    self->meshes.free();
+}
+
+// The axis-aligned bounds of all vertices, as (min, max).
+(vec3, vec3) Model::bounds() {
+    vec3 lo = vec3::splat((float)math::INF);
+    vec3 hi = vec3::splat((float)-math::INF);
+    for (Mesh *m in self->meshes) {
+        for (Vertex v in m->vertices) {
+            lo = lo.min(v.pos);
+            hi = hi.max(v.pos);
+        }
+    }
+    return (lo, hi);
+}

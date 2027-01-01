@@ -1,0 +1,12 @@
+# Materials for vase.obj
+newmtl glazed_ceramic
+Ka 0.03 0.08 0.10
+Kd 0.08 0.45 0.52
+Ks 0.80 0.80 0.80
+Ns 180
+
+newmtl gold_trim
+Ka 0.25 0.20 0.07
+Kd 0.75 0.61 0.23
+Ks 0.63 0.56 0.37
+Ns 200

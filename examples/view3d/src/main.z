@@ -3,45 +3,56 @@ import z::vec as ::;
 import z::linalg as ::;
 import glad as gl;
 import glfw;
-import rust::tobj;
 
 import gfx;
+import mesh;
+import loader;
+import camera;
 
+// Uploads every mesh, opaque ones first so translucent ones blend over them.
+static result<Vec<gfx::GpuMesh>> upload(mesh::Model *model) {
+    auto out = Vec<gfx::GpuMesh>::with_capacity(model->meshes.length);
+    for (int pass = 0; pass < 2; pass++) {
+        for (mesh::Mesh *m in model->meshes) {
+            bool opaque = m->material.opacity >= 1.0;
+            if (opaque != (pass == 0)) {
+                continue;
+            }
+            auto g = gfx::GpuMesh::new(m);
+            if (g.error) {
+                for (gfx::GpuMesh *done in out) done->delete();
+                out.free();
+                return err(g.errmsg);
+            }
+            out.push(g.val);
+        }
+    }
+    return out;
+}
 
 int c::main(int argc, char **argv) {
-    // No idea if this is a terrible idea or not, but I will try it:
-    // I think the input file should be loaded before any init, so if the file is missing or invalid, we can fail early.
+    // The input file is loaded before any window/GL setup so a missing or invalid file fails early.
     if (argc < 2) {
-        io::eprintln("Usage: %s <input file>", argv[0]);
+        io::eprintln("Usage: {} <model.obj|.stl|.dae>", argv[0]);
         return 1;
     }
     str input_file = argv[1];
-    str err;
-    auto (models, materials) = tobj::load_obj(input_file, tobj::GPU_LOAD_OPTIONS()).unwrap();
-
-    // TODO: process models in separate helper file/function that can handle different types and normal generation if they are missing
-    tobj::Model model = models[0];
-    tobj::Mesh mesh = model.mesh();
-    const float[:] in_vertices = mesh.positions();
-    const float[:] in_normals = mesh.normals();
-
-    if (in_vertices.len == 0 || in_normals.len == 0) {
-        io::eprintln("Error: mesh has incomplete vertex data");
+    auto loaded = loader::load(input_file);
+    if (loaded.error) {
+        io::eprintln("error: could not load '{}': {}", input_file, loaded.errmsg);
         return 1;
     }
+    mesh::Model model = loaded.val;
+    defer model.free();
 
-    auto verts = Vec<gfx::Vertex>::new();
-    for (int i = 0; i < in_vertices.len / 3; i++) {
-        gfx::Vertex v;
-        v.x = in_vertices[i * 3];
-        v.y = in_vertices[i * 3 + 1];
-        v.z = in_vertices[i * 3 + 2];
-        v.nx = in_normals[i * 3];
-        v.ny = in_normals[i * 3 + 1];
-        v.nz = in_normals[i * 3 + 2];
-        verts.push(v);
+    // Centre the model and scale it into the unit sphere, so the camera works for any file's units.
+    auto (lo, hi) = model.bounds();
+    vec3 center = (lo + hi) * 0.5;
+    float radius = (hi - lo).length() * 0.5;
+    if (radius <= 0.0) {
+        radius = 1.0;
     }
-    auto indices = mesh.indices();
+    mat4 normalize_mat = mat4::scale(vec3::splat(1.0 / radius)) * mat4::translate(-center);
 
     if (glfw::init() == 0) {
         return 1;
@@ -51,7 +62,8 @@ int c::main(int argc, char **argv) {
     glfw::windowHint(glfw::CONTEXT_VERSION_MAJOR, 4);
     glfw::windowHint(glfw::CONTEXT_VERSION_MINOR, 6);
     glfw::windowHint(glfw::OPENGL_PROFILE, glfw::OPENGL_CORE_PROFILE);
-    
+    glfw::windowHint(glfw::SAMPLES, 4);
+
     glfw::Window* window = glfw::createWindow(800, 600, "View3D", null, null);
     if (window == null) {
         return 1;
@@ -62,83 +74,93 @@ int c::main(int argc, char **argv) {
     if (gl::loadGL(glfw::getProcAddress) == 0) {
         return 1;
     }
-    gl::viewport(0, 0, 800, 600);
+    glfw::swapInterval(1);
 
-    glfw::setFramebufferSizeCallback(window, fn(glfw::Window* window, int width, int height) {
-        gl::viewport(0, 0, width, height);
+    camera::Camera cam = camera::Camera::new();
+    // GLFW callbacks can't capture, so the scroll handler finds the camera through the window.
+    glfw::setWindowUserPointer(window, &cam);
+    glfw::setScrollCallback(window, fn(glfw::Window* w, double dx, double dy) {
+        camera::Camera *c = (camera::Camera *)glfw::getWindowUserPointer(w);
+        c->zoom(dy);
     });
 
     gl::enable(gl::DEPTH_TEST);
-    gl::clearColor(0.1, 0.1, 0.1, 1.0);
+    gl::enable(gl::MULTISAMPLE);
+    // BLEND itself is enabled only while drawing translucent meshes (see the render loop).
+    gl::blendFunc(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
+    gl::clearColor(0.1, 0.1, 0.12, 1.0);
 
-    mat4 model_mat = mat4::identity();
-    mat4 view_mat = mat4::look_at(
-        vec3::new(0.0, 0.0, 5.0), // eye
-        vec3::new(0.0, 0.0, 0.0), // center
-        vec3::new(0.0, 1.0, 0.0)  // up
-    );
-    mat4 proj_mat = mat4::perspective(
-        45.0 * (3.141592653589793 / 180.0), // fov in radians
-        800.0 / 600.0,                       // aspect ratio
-        0.1,                                 // near plane
-        100.0                                // far plane
-    );
-
-
-    gfx::VBO vbo = gfx::VBO::new().unwrap();
-    gfx::VAO vao = gfx::VAO::new().unwrap();
-    vao.bind();
-    vbo.bind(gl::ARRAY_BUFFER);
-    // .iter returns a slice of the vector
-    vbo.setData(gl::ARRAY_BUFFER, verts.iter(), gl::STATIC_DRAW).unwrap();
-    gl::enableVertexAttribArray(0);
-    gl::vertexAttribPointer(0, 3, gl::FLOAT, gl::FALSE, sizeof(gfx::Vertex), null);
-    gl::enableVertexAttribArray(1);
-    gl::vertexAttribPointer(1, 3, gl::FLOAT, gl::FALSE, sizeof(gfx::Vertex), (void*)(3 * sizeof(float)));
+    auto meshes = upload(&model).unwrap();
+    defer {
+        for (gfx::GpuMesh *g in meshes) g->delete();
+        meshes.free();
+    }
 
     gfx::Shader vertshader = gfx::Shader::new(gl::VERTEX_SHADER, @embed_str("vertex.glsl")).unwrap();
     gfx::Shader fragshader = gfx::Shader::new(gl::FRAGMENT_SHADER, @embed_str("fragment.glsl")).unwrap();
     gfx::Program shaderprogram = gfx::Program::new(vertshader, fragshader).unwrap();
+    vertshader.delete();
+    fragshader.delete();
+    defer shaderprogram.delete();
 
-    dvec2 dragstart = dvec2::new(0, 0);
-    dvec2 dragend = dvec2::new(0, 0);
+    dvec2 last_cursor = dvec2::new(0, 0);
     bool dragging = false;
 
     while (glfw::windowShouldClose(window) == 0) {
+        glfw::pollEvents();
+        if (glfw::getKey(window, glfw::KEY_ESCAPE) == glfw::PRESS) {
+            glfw::setWindowShouldClose(window, 1);
+        }
+        if (glfw::getKey(window, glfw::KEY_R) == glfw::PRESS) {
+            cam.reset();
+        }
 
+        // Query the size every frame: it drives the viewport, the aspect ratio and drag speed.
+        int fb_width;
+        int fb_height;
+        glfw::getFramebufferSize(window, &fb_width, &fb_height);
+        int win_width;
+        int win_height;
+        glfw::getWindowSize(window, &win_width, &win_height);
+        if (fb_width == 0 || fb_height == 0) {
+            // Minimized: nothing to draw.
+            glfw::waitEvents();
+            continue;
+        }
 
         if (glfw::getMouseButton(window, glfw::MOUSE_BUTTON_LEFT) == glfw::PRESS) {
-            if (!dragging) {
-                dragging = true;
-                glfw::getCursorPos(window, &dragstart.x, &dragstart.y);
+            dvec2 cursor;
+            glfw::getCursorPos(window, &cursor.x, &cursor.y);
+            if (dragging) {
+                cam.drag(cursor - last_cursor, win_height);
             }
+            last_cursor = cursor;
+            dragging = true;
         } else {
             dragging = false;
         }
-        if (dragging) {
-            glfw::getCursorPos(window, &dragend.x, &dragend.y);
-            dvec2 delta = dragend - dragstart;
-            dragstart = dragend;
-            double dist = delta.length();
-            if (dist > 0.0) {
-                // Rotate about the camera-space axis perpendicular to the drag (screen y points down),
-                // mapped to world space by the inverse (transpose) of the view rotation. Pre-multiplying
-                // applies it in world space, so dragging always follows the mouse however the model is turned.
-                vec4 view_axis = vec4::new(delta.y, delta.x, 0.0, 0.0);
-                vec3 axis = (view_mat.transpose() * view_axis).xyz;
-                model_mat = mat4::rotate(dist * 0.01, axis) * model_mat;
+
+        gl::viewport(0, 0, fb_width, fb_height);
+        gl::clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
+
+        shaderprogram.use();
+        shaderprogram.setUniformMat4("model", cam.rotation * normalize_mat);
+        shaderprogram.setUniformMat4("view", cam.view());
+        shaderprogram.setUniformMat4("projection", cam.projection((float)fb_width / (float)fb_height));
+        for (gfx::GpuMesh *g in meshes) {
+            bool translucent = g->material.opacity < 1.0;
+            if (translucent) {
+                gl::enable(gl::BLEND);
+                gl::depthMask(gl::FALSE);
+            }
+            shaderprogram.setMaterial(g->material);
+            g->draw();
+            if (translucent) {
+                gl::disable(gl::BLEND);
+                gl::depthMask(gl::TRUE);
             }
         }
-
-
-        gl::clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
-        shaderprogram.use();
-        shaderprogram.setUniformMat4("model", model_mat);
-        shaderprogram.setUniformMat4("view", view_mat);
-        shaderprogram.setUniformMat4("projection", proj_mat);
-        vao.bind();
-        gl::drawElements(gl::TRIANGLES, indices.len, gl::UNSIGNED_INT, indices.ptr);
         glfw::swapBuffers(window);
-        glfw::pollEvents();
     }
+    return 0;
 }

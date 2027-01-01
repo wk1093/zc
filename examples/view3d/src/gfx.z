@@ -2,14 +2,7 @@ import glad as gl;
 
 import z::linalg;
 
-struct Vertex {
-    float x;
-    float y;
-    float z;
-    float nx;
-    float ny;
-    float nz;
-};
+import mesh;
 
 struct VBO {
     unsigned int id;
@@ -110,6 +103,20 @@ void Program::setUniformMat4(const char *name, linalg::mat4 value) {
     
     gl::uniformMatrix4fv(location, 1, gl::FALSE, value.c);
 }
+void Program::setUniformVec3(const char *name, linalg::vec3 value) {
+    gl::uniform3f(gl::getUniformLocation(self->id, name), value.x, value.y, value.z);
+}
+void Program::setUniformFloat(const char *name, float value) {
+    gl::uniform1f(gl::getUniformLocation(self->id, name), value);
+}
+void Program::setMaterial(mesh::Material m) {
+    self->setUniformVec3("material.ambient", m.ambient);
+    self->setUniformVec3("material.diffuse", m.diffuse);
+    self->setUniformVec3("material.specular", m.specular);
+    self->setUniformVec3("material.emissive", m.emissive);
+    self->setUniformFloat("material.shininess", m.shininess);
+    self->setUniformFloat("material.opacity", m.opacity);
+}
 
 struct VAO {
     unsigned int id;
@@ -131,4 +138,55 @@ void VAO::delete() {
     }
     gl::deleteVertexArrays(1, &self->id);
     self->id = 0;
+}
+
+// A mesh uploaded to the GPU: vertex array with its vertex and index buffers.
+struct GpuMesh {
+    VAO vao;
+    VBO vbo;
+    VBO ebo;
+    size_t index_count;
+    mesh::Material material;
+};
+void GpuMesh::draw() {
+    self->vao.bind();
+    gl::drawElements(gl::TRIANGLES, (int)self->index_count, gl::UNSIGNED_INT, null);
+}
+void GpuMesh::delete() {
+    self->vao.delete();
+    self->vbo.delete();
+    self->ebo.delete();
+}
+static result<GpuMesh> GpuMesh::new(mesh::Mesh *m) {
+    GpuMesh g = {};
+    g.index_count = m->indices.length;
+    g.material = m->material;
+    auto vao = VAO::new();
+    auto vbo = VBO::new();
+    auto ebo = VBO::new();
+    g.vao = vao.val;
+    g.vbo = vbo.val;
+    g.ebo = ebo.val;
+    if (vao.error || vbo.error || ebo.error) {
+        g.delete();
+        return err("Failed to create mesh buffers");
+    }
+
+    g.vao.bind();
+    auto uploaded = g.vbo.setData(gl::ARRAY_BUFFER, m->vertices.iter(), gl::STATIC_DRAW);
+    // The element buffer binding is stored in the bound VAO.
+    if (!uploaded.error) {
+        uploaded = g.ebo.setData(gl::ELEMENT_ARRAY_BUFFER, m->indices.iter(), gl::STATIC_DRAW);
+    }
+    if (uploaded.error) {
+        gl::bindVertexArray(0);
+        g.delete();
+        return err(uploaded.errmsg);
+    }
+    gl::enableVertexAttribArray(0);
+    gl::vertexAttribPointer(0, 3, gl::FLOAT, gl::FALSE, sizeof(mesh::Vertex), null);
+    gl::enableVertexAttribArray(1);
+    gl::vertexAttribPointer(1, 3, gl::FLOAT, gl::FALSE, sizeof(mesh::Vertex), (void *)sizeof(linalg::vec3));
+    gl::bindVertexArray(0);
+    return g;
 }

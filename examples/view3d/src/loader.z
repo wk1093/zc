@@ -1,0 +1,30 @@
+// Picks a loader from the file extension.
+import mesh;
+import loaders::obj;
+import loaders::meshloader;
+
+static bool has_ext(str path, str ext) {
+    if (path.len < ext.len + 1 || path[path.len - ext.len - 1] != '.') {
+        return false;
+    }
+    for (size_t i = 0; i < ext.len; i++) {
+        char ch = path[path.len - ext.len + i];
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = ch - 'A' + 'a';
+        }
+        if (ch != ext[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+result<mesh::Model> load(str path) {
+    if (has_ext(path, "obj")) {
+        return obj::load(path);
+    }
+    if (has_ext(path, "stl") || has_ext(path, "dae")) {
+        return meshloader::load(path);
+    }
+    return err("unsupported file format (expected .obj, .stl or .dae)");
+}

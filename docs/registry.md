@@ -73,6 +73,8 @@ The native bridge maps Rust types to Z types:
 | `String`, `Cow<str>`, `Box<str>` results | an owned `string::String` (borrowed results are `str` views) |
 | `&mut String`, `&mut Vec<T>` | `string::String *`, `vec::Vec<T> *` (updated in place) |
 | `&[T]`, `&mut [T]`, `Vec<T>` | `const T[:]`, `T[:]`, `vec::Vec<T>` |
+| `[P; N]` of a primitive `P` (also nested, e.g. `[[f32; 3]; 2]`) | results: `&[P; N]` is a `const P[:]` view, `[P; N]` a `vec::Vec<P>`; non-nested `[P; N]` and `&[P; N]` arguments take a `const P[:]` (zero-padded or truncated to `N`) |
+| `&[[P; N]]`, `Vec<[P; N]>` | flattened: `const P[:]` / `vec::Vec<P>` with `N` elements per item (e.g. `Vec<[f32; 3]>` positions become `x, y, z, x, y, z, ...`) |
 | `Option<T>`, `Result<T, E>` | `option<T>`, `result<T>` (the error's `Display` text is `errmsg`) |
 | tuples | Z tuples |
 | structs and data-carrying enums | handle structs with methods, plus `free()`; public fields become getter methods |
@@ -99,7 +101,7 @@ Regex::replace_all = fn(&Captures) -> String
 html::push_html = Parser
 ```
 
-Types use Rust syntax: primitives, `&T`, `&mut T`, `[T]`, tuples, `String`, `Vec<T>`, `Option<T>`
+Types use Rust syntax: primitives, `&T`, `&mut T`, `[T]`, `[T; N]`, tuples, `String`, `Vec<T>`, `Option<T>`
 and the crate's own types (lifetimes may be omitted). A bare type name is looked up in the item's
 module first, so `Captures` above means `regex::Captures`, while for `bytes::Regex::replace_all` it
 would mean `regex::bytes::Captures`. `fn(A) -> R` stands for a Z callback (`fn<R(A)>`) passed where

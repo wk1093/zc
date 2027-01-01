@@ -12,7 +12,7 @@ BACKEND=${BACKEND:-native}
 fail() { echo "$1"; cat build.log; exit 1; }
 
 build() { "$ZC" build . --backend="$BACKEND" > build.log 2>&1 || fail "build failed"; }
-expected() { printf '%s\n24 4 1\nhello, z\n12 invalid digit found in string\n42\n2 bc\n' "$1"; }
+expected() { printf '%s\n24 4 1\nhello, z\n12 invalid digit found in string\n42\n2 bc\n3 1 6 1 2\n' "$1"; }
 build
 [ "$(./build/rust_app)" = "$(expected 42)" ] || fail "Rust calls returned the wrong values"
 grep -q '^name = "mathffi"$' zc.lock && grep -q '^version = "0.1.0"$' zc.lock &&

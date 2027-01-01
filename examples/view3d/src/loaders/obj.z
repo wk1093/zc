@@ -1,0 +1,64 @@
+// Wavefront OBJ (+ MTL materials) through the `tobj` crate.
+import z::vec as ::;
+import rust::tobj;
+
+import mesh;
+
+static mesh::Material convert_material(tobj::Material *src) {
+    mesh::Material m = mesh::Material::default_();
+    m.ambient = mesh::color_or(src->ambient(), m.ambient);
+    m.diffuse = mesh::color_or(src->diffuse(), m.diffuse);
+    m.specular = mesh::color_or(src->specular(), m.specular);
+    option<float> shininess = src->shininess();
+    if (shininess.has && shininess.val > 0.0) {
+        m.shininess = shininess.val;
+    }
+    option<float> dissolve = src->dissolve();
+    if (dissolve.has) {
+        m.opacity = dissolve.val;
+    }
+    return m;
+}
+
+result<mesh::Model> load(str path) {
+    auto loaded = tobj::load_obj(path, tobj::GPU_LOAD_OPTIONS());
+    if (loaded.error) {
+        return err(loaded.errmsg);
+    }
+    auto (models, mtl) = loaded.val;
+    defer {
+        for (tobj::Model *m in models) m->free();
+        models.free();
+    }
+
+    // A missing or broken .mtl file is not fatal: those meshes get the default material.
+    auto materials = Vec<mesh::Material>::new();
+    defer materials.free();
+    if (!mtl.error) {
+        for (tobj::Material *src in mtl.val) {
+            materials.push(convert_material(src));
+            src->free();
+        }
+        mtl.val.free();
+    }
+
+    mesh::Model out;
+    out.meshes = Vec<mesh::Mesh>::new();
+    for (tobj::Model *model in models) {
+        tobj::Mesh src = model->mesh();
+        mesh::Material material = mesh::Material::default_();
+        option<size_t> id = src.material_id();
+        if (id.has && id.val < materials.length) {
+            material = materials.data[id.val];
+        }
+        auto m = mesh::Mesh::from_arrays(src.positions(), src.normals(), src.indices(), material);
+        if (!m.error) {
+            out.meshes.push(m.val);
+        }
+    }
+    if (out.meshes.length == 0) {
+        out.free();
+        return err("file contains no triangle meshes");
+    }
+    return out;
+}

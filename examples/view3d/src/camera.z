@@ -1,0 +1,61 @@
+// Orbit camera: the model spins in place under the mouse and the camera zooms along its view axis.
+import z::linalg as ::;
+import z::math;
+
+static const float PI = 3.14159265358979;
+
+struct Camera {
+    mat4 rotation;      // applied to the model, in world space
+    float distance;     // from the model's centre, in units of its bounding radius
+    float fov_y;        // vertical field of view (radians) when the window is wider than tall
+};
+
+// Back to the default orientation at a distance where the unit bounding sphere fills the view.
+void Camera::reset() {
+    self->rotation = mat4::identity();
+    self->distance = 1.15 / math::sin(self->fov_y / 2.0);
+}
+
+static Camera Camera::new() {
+    Camera cam;
+    cam.fov_y = 45.0 * PI / 180.0;
+    cam.reset();
+    return cam;
+}
+
+// One scroll notch zooms by about 10%, exponentially so it feels the same at any distance.
+void Camera::zoom(double notches) {
+    self->distance = self->distance * (float)math::pow(0.9, notches);
+    if (self->distance < 0.2) self->distance = 0.2;
+    if (self->distance > 50.0) self->distance = 50.0;
+}
+
+// Turns the model by a mouse drag of `delta` pixels in a window `height` pixels tall, so a
+// full-height drag is half a turn whatever the window size.
+void Camera::drag(dvec2 delta, int height) {
+    double pixels = delta.length();
+    if (pixels == 0.0 || height <= 0) {
+        return;
+    }
+    // Screen y points down; the axis is perpendicular to the drag in view space. The camera looks
+    // down -z without rotating, so view and world axes coincide.
+    vec3 axis = vec3::new((float)delta.y, (float)delta.x, 0.0);
+    self->rotation = mat4::rotate((float)(pixels / height * PI), axis) * self->rotation;
+}
+
+mat4 Camera::view() {
+    return mat4::look_at(vec3::new(0.0, 0.0, self->distance), vec3::splat(0.0), vec3::new(0.0, 1.0, 0.0));
+}
+
+// Keeps `fov_y` across wide windows and widens it for tall ones, so the model keeps its
+// proportions and stays in view however the window is resized.
+mat4 Camera::projection(float aspect) {
+    float fov = self->fov_y;
+    if (aspect < 1.0) {
+        fov = 2.0 * math::atan(math::tan(fov / 2.0) / aspect);
+    }
+    // The model lies within the unit sphere around the origin.
+    float near = (self->distance - 1.0) * 0.5;
+    if (near < 0.01) near = 0.01;
+    return mat4::perspective(fov, aspect, near, self->distance + 2.0);
+}

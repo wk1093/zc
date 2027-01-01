@@ -22,5 +22,12 @@ int c::main() {
     io::println("{}", geo::apply(twice, 21));
     vec::Vec<string::String> ws = geo::words("a bc");
     io::println("{} {}", ws.length, ws.data[1].as_str());
+    const float rgb[3] = {0.5, 0.25, 1};
+    geo::Tri t = geo::Tri::new(rgb);
+    const float[:] col = t.color();
+    const float[:] cs = t.corners();
+    vec::Vec<float> mid = t.center();
+    io::println("{} {} {} {} {}", col.len, col[2], cs.len, cs[5], mid.length);
+    t.free();
     return 0;
 }

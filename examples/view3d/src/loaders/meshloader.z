@@ -1,0 +1,60 @@
+// STL and COLLADA (.dae) through the `mesh-loader` crate.
+import z::vec as ::;
+import rust::ml;
+
+import mesh;
+
+static mesh::Material convert_material(ml::Material *src) {
+    mesh::Material m = mesh::Material::default_();
+    ml::Colors colors = src->color();
+    m.ambient = mesh::color_or(colors.ambient(), m.ambient);
+    m.diffuse = mesh::color_or(colors.diffuse(), m.diffuse);
+    m.specular = mesh::color_or(colors.specular(), m.specular);
+    m.emissive = mesh::color_or(colors.emissive(), m.emissive);
+    option<float> shininess = src->shininess();
+    if (shininess.has && shininess.val > 0.0) {
+        m.shininess = shininess.val;
+    }
+    option<float> opacity = src->opacity();
+    if (opacity.has) {
+        m.opacity = opacity.val;
+    }
+    return m;
+}
+
+result<mesh::Model> load(str path) {
+    ml::Loader loader = ml::Loader::default_();
+    loader = loader.stl_parse_color(true);
+    defer loader.free();
+    auto loaded = loader.load(path);
+    if (loaded.error) {
+        return err(loaded.errmsg);
+    }
+    ml::Scene scene = loaded.val;
+    defer scene.free();
+
+    // `materials[i]` belongs to `meshes[i]`; both hold borrowed handles into `scene`.
+    auto meshes = scene.meshes();
+    defer meshes.free();
+    auto materials = scene.materials();
+    defer materials.free();
+
+    mesh::Model out;
+    out.meshes = Vec<mesh::Mesh>::new();
+    for (size_t i = 0; i < meshes.length; i++) {
+        mesh::Material material = mesh::Material::default_();
+        if (i < materials.length) {
+            material = convert_material(&materials.data[i]);
+        }
+        ml::Mesh src = meshes.data[i];
+        auto m = mesh::Mesh::from_arrays(src.vertices(), src.normals(), src.faces(), material);
+        if (!m.error) {
+            out.meshes.push(m.val);
+        }
+    }
+    if (out.meshes.length == 0) {
+        out.free();
+        return err("file contains no triangle meshes");
+    }
+    return out;
+}

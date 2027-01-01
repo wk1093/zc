@@ -47,3 +47,17 @@ pub fn words(s: &str) -> Vec<String> {
 pub fn size<S: AsRef<str>>(s: S) -> usize {
     s.as_ref().len()
 }
+
+pub struct Tri {
+    pub color: [f32; 3],
+    pub corners: Vec<[f32; 2]>,
+}
+
+impl Tri {
+    pub fn new(color: [f32; 3]) -> Self {
+        Tri { color, corners: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]] }
+    }
+    pub fn center(&self) -> [f32; 2] {
+        [1.0 / 3.0, 1.0 / 3.0]
+    }
+}
