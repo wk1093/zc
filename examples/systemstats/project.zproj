@@ -1,0 +1,11 @@
+[project]
+name = systemstats
+target = exe
+output = systemstats
+
+[build]
+src = src
+out = build
+
+[deps]
+ansi = "0.1.0"

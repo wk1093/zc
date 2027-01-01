@@ -1,0 +1,320 @@
+import z::cstdio;
+import z::env;
+import z::io;
+import z::string;
+import z::time;
+import ansi;
+
+#define HISTORY 512
+#define SPARK_WIDTH 40
+
+struct Cpu {
+    unsigned long long total;
+    unsigned long long idle;
+};
+
+struct Memory {
+    unsigned long long total;
+    unsigned long long available;
+    unsigned long long swap_total;
+    unsigned long long swap_free;
+};
+
+struct Load {
+    double one;
+    double five;
+    double fifteen;
+};
+
+struct History {
+    double cpu[HISTORY];
+    double ram[HISTORY];
+    int next;
+    int count;
+};
+
+static bool parse_cpu(const char *line, Cpu *cpu) {
+    unsigned long long user, nice, system, idle, wait, irq, softirq, steal;
+    if (string::ncmp(line, "cpu ", 4) != 0 ||
+        cstdio::sscanf(line + 4, "%llu %llu %llu %llu %llu %llu %llu %llu",
+            &user, &nice, &system, &idle, &wait, &irq, &softirq, &steal) != 8) return false;
+    // Guest time is already counted in user and nice.
+    cpu->idle = idle + wait;
+    cpu->total = user + nice + system + cpu->idle + irq + softirq + steal;
+    return true;
+}
+
+static bool read_cpu(Cpu *cpu) {
+    char line[256];
+    return io::readline("/proc/stat", line, sizeof(line)) != 0 && parse_cpu(line, cpu);
+}
+
+static double cpu_usage(Cpu before, Cpu after) {
+    if (after.total <= before.total || after.idle < before.idle) return -1.0;
+    unsigned long long total = after.total - before.total;
+    unsigned long long idle = after.idle - before.idle;
+    if (idle > total) return -1.0;
+    return 100.0 * (double)(total - idle) / (double)total;
+}
+
+static bool read_memory(Memory *memory) {
+    void *file = io::open_read("/proc/meminfo");
+    if (!file) return false;
+    defer io::close(file);
+
+    char line[128];
+    int fields = 0;
+    while (fields != 15 && io::readline(file, line, sizeof(line)) != 0) {
+        char name[32];
+        unsigned long long kib;
+        if (cstdio::sscanf(line, "%31[^:]: %llu", name, &kib) != 2) continue;
+        if (string::cmp(name, "MemTotal") == 0) {
+            memory->total = kib;
+            fields |= 1;
+        } else if (string::cmp(name, "MemAvailable") == 0) {
+            memory->available = kib;
+            fields |= 2;
+        } else if (string::cmp(name, "SwapTotal") == 0) {
+            memory->swap_total = kib;
+            fields |= 4;
+        } else if (string::cmp(name, "SwapFree") == 0) {
+            memory->swap_free = kib;
+            fields |= 8;
+        }
+    }
+    return fields == 15 && memory->total > 0 &&
+        memory->available <= memory->total && memory->swap_free <= memory->swap_total;
+}
+
+static bool read_load(Load *load) {
+    char line[128];
+    return io::readline("/proc/loadavg", line, sizeof(line)) != 0 &&
+        cstdio::sscanf(line, "%lf %lf %lf", &load->one, &load->five, &load->fifteen) == 3;
+}
+
+static void record(History *history, double cpu, double ram) {
+    history->cpu[history->next] = cpu;
+    history->ram[history->next] = ram;
+    history->next = (history->next + 1) % HISTORY;
+    if (history->count < HISTORY) history->count++;
+}
+
+static double sample_at(const double *samples, const History *history, int age) {
+    if (age >= history->count) return -1.0;
+    return samples[(history->next + HISTORY - 1 - age) % HISTORY];
+}
+
+static void sparkline(char *out, const double *samples, const History *history) {
+    const char *levels = ".:-=+*#%@";
+    for (int col = 0; col < SPARK_WIDTH; col++) {
+        double percent = sample_at(samples, history, SPARK_WIDTH - 1 - col);
+        out[col] = percent < 0.0 ? ' ' : levels[(int)(percent * 8.0 / 100.0 + 0.5)];
+    }
+    out[SPARK_WIDTH] = 0;
+}
+
+static double gib(unsigned long long kib) {
+    return (double)kib / (1024.0 * 1024.0);
+}
+
+struct Labels {
+    char cpu[64];
+    char ram[64];
+    char swap[64];
+    char load[64];
+};
+
+static void format_labels(Labels *labels, double cpu, double ram, Memory memory, Load load) {
+    if (cpu < 0.0) io::format(labels->cpu, sizeof(labels->cpu), "CPU   n/a (no valid sample)");
+    else io::format(labels->cpu, sizeof(labels->cpu), "CPU   %5.1f%% busy", cpu);
+    io::format(labels->ram, sizeof(labels->ram), "RAM   %5.1f%%   %.2f / %.2f GiB",
+        ram, gib(memory.total - memory.available), gib(memory.total));
+    if (memory.swap_total == 0) io::format(labels->swap, sizeof(labels->swap), "Swap  off");
+    else io::format(labels->swap, sizeof(labels->swap), "Swap  %.2f / %.2f GiB",
+        gib(memory.swap_total - memory.swap_free), gib(memory.swap_total));
+    io::format(labels->load, sizeof(labels->load), "Load  %.2f  %.2f  %.2f (1/5/15 min)",
+        load.one, load.five, load.fifteen);
+}
+
+static void snapshot(const History *history, const Labels *labels) {
+    char cpu_graph[SPARK_WIDTH + 1];
+    char ram_graph[SPARK_WIDTH + 1];
+    sparkline(cpu_graph, history->cpu, history);
+    sparkline(ram_graph, history->ram, history);
+    io::printf("SYSTEM STATS\n\n%s\n[%s]\n%s\n[%s]\n%s\n%s\n",
+        labels->cpu, cpu_graph, labels->ram, ram_graph, labels->swap, labels->load);
+}
+
+static void frame_line(string::String *frame, str text, int width) {
+    size_t len = text.len < (size_t)width ? text.len : (size_t)width;
+    frame->push_n(text.ptr, len);
+    frame->push(ansi::clear_line_end());
+    frame->push_char('\n');
+}
+
+static int bar_fill(double percent, int height, int row) {
+    if (percent < 0.0) return 0;
+    int fill = (int)(percent * (8.0 * height) / 100.0 + 0.5) - (height - 1 - row) * 8;
+    if (fill < 0) return 0;
+    return fill > 8 ? 8 : fill;
+}
+
+static int axis_tick(int height, int row) {
+    int intervals = height >= 5 ? 4 : 2;
+    for (int i = 0; i <= intervals; i++) {
+        if (row == (i * (height - 1) + intervals / 2) / intervals) return 100 - i * 100 / intervals;
+    }
+    return -1;
+}
+
+static void chart(string::String *frame, const History *history, const double *samples,
+    int width, int height, const char *color) {
+    const char *blocks[9] = {" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"};
+    for (int row = 0; row < height; row++) {
+        int tick = axis_tick(height, row);
+        if (tick >= 0) {
+            char label[8];
+            io::format(label, sizeof(label), "%3d%% |", tick);
+            frame->push(label);
+        } else {
+            frame->push("     |");
+        }
+        bool colored = false;
+        for (int col = 0; col < width; col++) {
+            int age = width - 1 - col;
+            int fill = bar_fill(sample_at(samples, history, age), height, row);
+            if (color && colored != (fill > 0)) {
+                colored = fill > 0;
+                frame->push(colored ? color : ansi::reset());
+            }
+            if (fill > 0) frame->push(blocks[fill]);
+            else frame->push_char(tick < 0 ? ' ' : age % 10 == 0 ? '+' : '-');
+        }
+        if (colored) frame->push(ansi::reset());
+        frame_line(frame, "|", 1);
+    }
+
+    char range[24];
+    int len = io::format(range, sizeof(range), "      -%ds", width - 1);
+    frame->push(range);
+    for (int i = len; i < width + 3; i++) frame->push_char(' ');
+    frame_line(frame, "now", 3);
+}
+
+static void dashboard(string::String *frame, const History *history, const Labels *labels,
+    io::TermSize size, bool color) {
+    frame->push(ansi::cursor_home());
+    int width = size.cols - 1;
+    if (size.cols < 36 || size.rows < 15) {
+        frame->push(ansi::clear_screen_end());
+        if (width > 0 && size.rows >= 2) frame_line(frame, "Resize terminal to 36x15", width);
+        return;
+    }
+
+    // Leave one row for the cursor and eight for titles, axes and summary text.
+    int graph_rows = size.rows - 9;
+    int cpu_rows = (graph_rows + 1) / 2;
+    if (color) frame->push(ansi::bold());
+    frame->push("SYSTEM STATS");
+    if (color) frame->push(ansi::reset());
+    frame_line(frame, "", width);
+    frame_line(frame, labels->cpu, width);
+    chart(frame, history, history->cpu, width - 7, cpu_rows, color ? ansi::fg(ansi::Color::Cyan) : null);
+    frame_line(frame, labels->ram, width);
+    chart(frame, history, history->ram, width - 7, graph_rows - cpu_rows,
+        color ? ansi::fg(ansi::Color::Green) : null);
+    frame_line(frame, labels->swap, width);
+    frame_line(frame, labels->load, width);
+    frame_line(frame, "1s/sample  |  Ctrl+C to quit", width);
+    frame->push(ansi::clear_screen_end());
+}
+
+int c::main(int argc, char **argv) {
+    if (argc > 2 || (argc == 2 && string::cmp(argv[1], "--once") != 0)) {
+        io::eprintln("Usage: systemstats [--once]");
+        return 2;
+    }
+    bool live = argc == 1 && io::is_terminal(c::stdout) &&
+        string::cmp(env::get_or("TERM", ""), "dumb") != 0;
+    Cpu before;
+    if (!read_cpu(&before)) {
+        io::eprintln("systemstats: unable to read aggregate CPU counters from /proc/stat (Linux required)");
+        return 1;
+    }
+    History history = {};
+    string::String frame = {};
+    defer frame.free();
+    bool color = live && ansi::enabled();
+    while (true) {
+        time::sleep(time::Duration::millis(1000));
+        Cpu after;
+        Memory memory;
+        Load load;
+        if (!read_cpu(&after)) {
+            io::eprintln("systemstats: unable to read aggregate CPU counters from /proc/stat");
+            return 1;
+        }
+        if (!read_memory(&memory)) {
+            io::eprintln("systemstats: unable to read memory counters from /proc/meminfo");
+            return 1;
+        }
+        if (!read_load(&load)) {
+            io::eprintln("systemstats: unable to read load averages from /proc/loadavg");
+            return 1;
+        }
+        double cpu = cpu_usage(before, after);
+        double ram = 100.0 * (double)(memory.total - memory.available) / (double)memory.total;
+        record(&history, cpu, ram);
+        Labels labels;
+        format_labels(&labels, cpu, ram, memory, load);
+        if (!live) {
+            snapshot(&history, &labels);
+            return 0;
+        }
+        result<io::TermSize> size = io::terminal_size(c::stdout);
+        if (size.error) {
+            io::eprintln("systemstats: unable to determine terminal size: {}", size.errmsg);
+            return 1;
+        }
+        frame.clear();
+        dashboard(&frame, &history, &labels, size.val, color);
+        io::write(frame.data, frame.len);
+        io::flush();
+        before = after;
+    }
+}
+
+test "CPU usage uses deltas and does not double count guest time" {
+    Cpu before, after;
+    expect(parse_cpu("cpu  100 20 30 400 10 10 20 10 30 5\n", &before));
+    expect(parse_cpu("cpu  120 30 35 450 20 10 25 10 45 10\n", &after));
+    expect(cpu_usage(before, after) == 40.0);
+    expect(cpu_usage(after, after) < 0.0);
+    expect(cpu_usage(after, before) < 0.0);
+    expect(!parse_cpu("cpu0 100 20 30 400 10 10 20 10\n", &before));
+    expect(!parse_cpu("cpu  100 20 30\n", &before));
+}
+
+test "history shows the newest samples on the right after wrapping" {
+    History history = {};
+    char graph[SPARK_WIDTH + 1];
+    record(&history, 0.0, 0.0);
+    sparkline(graph, history.cpu, &history);
+    expect(string::cmp(graph + SPARK_WIDTH - 4, "   .") == 0);
+    for (int i = 0; i < HISTORY; i++) record(&history, 0.0, 0.0);
+    record(&history, 50.0, 0.0);
+    record(&history, -1.0, 0.0);
+    record(&history, 100.0, 0.0);
+    sparkline(graph, history.cpu, &history);
+    expect(string::cmp(graph + SPARK_WIDTH - 4, ".+ @") == 0);
+    expect(sample_at(history.cpu, &history, HISTORY) < 0.0);
+}
+
+test "chart scales values into full and partial cells from the bottom" {
+    expect(bar_fill(100.0, 10, 0) == 8);
+    expect(bar_fill(56.25, 10, 3) == 0);
+    expect(bar_fill(56.25, 10, 4) == 5);
+    expect(bar_fill(56.25, 10, 5) == 8);
+    expect(bar_fill(0.0, 10, 9) == 0);
+    expect(bar_fill(-1.0, 10, 9) == 0);
+}
