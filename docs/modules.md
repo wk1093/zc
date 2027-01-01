@@ -16,6 +16,8 @@ determined as follows:
 | `ns ::;` | `demo` (the project root) |
 
 Only the first `ns` declaration in a file counts. `src/main.z` without an `ns` is `demo::main`.
+Two files cannot declare the same namespace; to present several files as one namespace, use
+[re-exports](#re-exports-export-import).
 
 A file in a subdirectory of `src` without an `ns` declaration takes its namespace from its path:
 `src/util/text.z` is `demo::util::text`.
@@ -88,6 +90,7 @@ Rules:
 | `#Xdefine NAME ...` | yes |
 | `#define NAME ...` | no |
 | `cdep "h.h";` / `export cdep "h.h";` | no / yes (importers also get the header) |
+| `import m;` / `export import m as ::;` | no / yes ([re-export](#re-exports-export-import)) |
 | `int c::name(...) { }` | yes, as the unmangled C symbol `name` (see [C Interop](./c-interop.md)) |
 
 Exported `inline` functions (and methods) are compiled in the importer, but names inside the body
@@ -100,6 +103,37 @@ the exporter's source).
 `using namespace x;` lets the rest of the file drop the `x::` prefix of an imported namespace.
 For example, after `using namespace demo;`, `geom::area(...)` resolves like `demo::geom::area(...)`.
 To bring a module's names in fully unqualified, use `import x as ::;`.
+
+### Re-exports: `export import`
+
+Each namespace comes from exactly one file. To present several files as one namespace, give
+each file its own namespace and have the root file re-export them with `export import`:
+
+```c
+// src/lib.z  (package `mem`)
+ns ::;
+
+export import arena as ::;    // mem::arena::Arena  is also  mem::Arena
+export import pool as ::;     // mem::pool::Pool<T> is also  mem::Pool<T>
+export import util as u;      // mem::util::hash    is also  mem::u::hash
+```
+
+```c
+// an importer
+import mem;
+
+mem::Arena a = mem::Arena::new(4096).unwrap();
+mem::Pool<int> p = mem::Pool<int>::new(16).unwrap();
+```
+
+`export import m as r;` imports `m` into the file exactly like `import m as r;` does. In
+addition, anything that imports this module also sees `m`'s names under its own qualifier for
+this module (`as ::`) or under that qualifier followed by `r::`. Without `as`, `r` is the last
+component of `m`. Everything `m` exports is covered: functions, globals, structs, unions,
+enums, generics, macros and methods. This also works with `import mem as ::;`, where
+`as ::` re-exports become unqualified and `as r` re-exports become `r::name`. Re-exports chain:
+a module re-exported by a re-exported module is reachable too. The original names
+(`import mem::arena;` → `arena::Arena`) keep working.
 
 ## Symbol files (`.sym`)
 

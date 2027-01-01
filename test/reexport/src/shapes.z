@@ -1,0 +1,9 @@
+ns shapes;
+
+// Importers of `shapes` see circle's names as `shapes::name` and util's as `shapes::u::name`.
+export import shapes::circle as ::;
+export import shapes::util as u;
+
+#Xdefine SHAPES_VERSION 3
+
+int unit_area() { return area((Circle){ 1 }); }

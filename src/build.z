@@ -5301,7 +5301,8 @@ result<void *> build_project(const ProjectConfig *cfg) {
         for (size_t k = 0; k < i; k++) {
             if (string::cmp(entries.data[i].out_sym, entries.data[k].out_sym) != 0) continue;
             char msg[2048];
-            io::format(msg, sizeof(msg), "%s and %s both declare namespace `%s`; each namespace must come from one module",
+            io::format(msg, sizeof(msg), "%s and %s both declare namespace `%s`; each namespace must come from one module "
+                       "(give each file its own namespace and combine them with `export import ... as ::;`)",
                        entries.data[k].orig_path, entries.data[i].orig_path, entries.data[i].file_ns);
             testing::test_list_free(&tests);
             return err(string::dup(msg));

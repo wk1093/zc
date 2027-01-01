@@ -20,6 +20,11 @@ int c::main() {
     coll::Pair q = coll::Pair::new(2, 1);
     coll::Pair *qp = &q;
     c::printf("%d %g %ld %d\n", q.scaled(10), q.scaled(0.5), qp->scaled<long>(3), *q.first_as<int>());
+    coll::Cell<double> cells[3];
+    int hops = 0;
+    for (coll::Cell<double> *cp = coll::link(cells, 3); cp; cp = cp->next) hops++;
+    cells[0].value = 4.5;
+    c::printf("%d %g %d\n", hops, cells[0].value, (int)sizeof(coll::Cell<char>) == (int)sizeof(void *));
     d.free();
     s.free();
     w.free();

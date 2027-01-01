@@ -61,3 +61,17 @@ Stack<int> range(int n) {
     for (int i = 0; i < n; i++) s.push(i);
     return s;
 }
+
+// A generic union, exported and instantiated by importers.
+generic<T> {
+    union Cell {
+        T value;
+        Cell<T> *next;
+    };
+    Cell<T> *link(Cell<T> *cells, int n) {
+        for (int i = 0; i + 1 < n; i++) cells[i].next = &cells[i + 1];
+        cells[n - 1].next = null;
+        return cells;
+    }
+}
+

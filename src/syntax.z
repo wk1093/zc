@@ -2279,13 +2279,21 @@ SyntaxExternal *syntax_parse_external(SyntaxParser *parser) {
     } else if (syntax_token_equals(parser, "cdep") || syntax_token_equals(parser, "export")) {
         external->kind = EXTERNAL_CDEP;
         external->exported = syntax_accept(parser, "export");
-        if (!syntax_expect(parser, "cdep") || parser->token.kind != TOKEN_STRING) {
+        if (external->exported && syntax_accept(parser, "import")) {
+            external->kind = EXTERNAL_IMPORT;
+            if (!syntax_parse_path(parser, &external->name, 0) ||
+                (syntax_accept(parser, "as") && !syntax_parse_path(parser, &external->alias, 1))) {
+                syntax_external_free(external);
+                return null;
+            }
+        } else if (!syntax_expect(parser, "cdep") || parser->token.kind != TOKEN_STRING) {
             syntax_parser_error(parser, "expected cdep header string");
             syntax_external_free(external);
             return null;
+        } else {
+            external->name = parser->token;
+            syntax_parser_next(parser);
         }
-        external->name = parser->token;
-        syntax_parser_next(parser);
     } else if (syntax_accept(parser, "using")) {
         external->kind = EXTERNAL_USING;
         if (!syntax_expect(parser, "namespace") || !syntax_parse_path(parser, &external->name, 0)) {

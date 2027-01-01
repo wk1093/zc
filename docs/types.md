@@ -358,7 +358,7 @@ declaration may use the type parameters. A name of the block used inside it mean
 with the same arguments (`spawn` inside `generic<L>` is `spawn<L>`); to call a sibling with other
 arguments, put it in its own block. A generic exported by a library is instantiated in the module
 that uses it, so its body can only use the library's public names, not `static` ones. A block may contain structs, functions, methods,
-typedefs and nested `generic` blocks. Variables, unions and enums are not allowed.
+typedefs and nested `generic` blocks; unions work like structs (`Slot<T>`). Variables and enums are not allowed.
 
 ### Type inference
 

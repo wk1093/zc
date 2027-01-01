@@ -1,0 +1,14 @@
+struct Circle { int r; };
+
+#Xdefine CIRCLE_SIDES 0
+
+int area(Circle c) { return 3 * c.r * c.r; }
+
+generic<T> {
+    union Cell {
+        T value;
+        long bits;
+    };
+
+    T Circle::scaled(T k) { return (T)self->r * k; }
+}

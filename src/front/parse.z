@@ -3152,9 +3152,11 @@ static void parse_toplevel(FParser *p) {
             pl_push(p->a, &u->decls, d);
             continue;
         }
-        if (is(p, "import") && (peek_at(p, 1)->kind == TK_IDENT)) {
-            advance(p);
+        if ((is(p, "import") && peek_at(p, 1)->kind == TK_IDENT) ||
+            (is(p, "export") && is_at(p, 1, "import") && peek_at(p, 2)->kind == TK_IDENT)) {
             Decl *d = dc_new(p->a, D_IMPORT, loc);
+            if (accept(p, "export")) d->exported = 1;
+            advance(p);
             d->path = parse_path(p);
             if (accept(p, "as")) {
                 d->alias = parse_module_path(p);

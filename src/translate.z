@@ -1717,12 +1717,92 @@ static int translate_front_load_import(const TranslateInput *input, zc::front::a
     return 1;
 }
 
+// `export import M as R;` in module N exports `@reexport M R` (R is `::` or a
+// path): importers of N see M's names as `N::name` or `N::R::name`.
+static int translate_reexport_parts(const Thing *t, char **mod, char **alias) {
+    if (!t || t->type != THING_MACRO || !t->strg || string::ncmp(t->strg, "@reexport ", 10) != 0) return 0;
+    const char *p = t->strg + 10;
+    const char *sp = string::chr(p, ' ');
+    if (!sp || sp == p || !sp[1]) return 0;
+    *mod = string::ndup(p, (size_t)(sp - p));
+    *alias = string::dup(sp + 1);
+    return 1;
+}
+
+// The qualifier a re-export is reached through, given the one of the
+// re-exporting import (`::` for a root import).
+static char *translate_reexport_qualifier(const char *base, const char *alias) {
+    int base_root = string::cmp(base, "::") == 0;
+    if (string::cmp(alias, "::") == 0) return string::dup(base);
+    if (base_root) return string::dup(alias);
+    char *pre = string::concat(base, "::");
+    char *out = string::concat(pre, alias);
+    z::free(pre);
+    return out;
+}
+
+static SymFile *translate_find_load_sym(const TranslateInput *input, const char *ns_str) {
+    char *archive_ns = null;
+    char *sym_path = translate_find_sym_path(ns_str, input->search_dirs, input->num_search_dirs, input->project_ns,
+                                             &archive_ns, null);
+    SymFile *sf = null;
+    if (sym_path) {
+        sf = translate_load_sym(sym_path, archive_ns ? archive_ns : ns_str);
+        z::free(sym_path);
+    }
+    if (archive_ns) z::free(archive_ns);
+    return sf;
+}
+
+// Adds what the modules in loaded_syms[start..] re-export, renamed into the
+// re-exporting namespace, so the parser and macro expansion know `N::name`.
+static void translate_add_reexports(const TranslateInput *input, vec::Vec<Thing *> *loaded_syms, size_t start) {
+    vec::Vec<char *> seen = vec::Vec<char *>::new();
+    for (size_t i = start; i < loaded_syms->length; i++) {
+        char *mod = null;
+        char *alias = null;
+        if (!translate_reexport_parts(loaded_syms->data[i], &mod, &alias)) continue;
+        Namespace *owner_ns = loaded_syms->data[i]->ns;
+        char *owner = owner_ns ? ns_to_str(owner_ns) : string::dup("");
+        char *target = translate_reexport_qualifier(owner, alias);
+        char *pre = string::concat(mod, "\n");
+        char *key = string::concat(pre, target);
+        z::free(pre);
+        int dup = 0;
+        for (size_t k = 0; k < seen.length && !dup; k++) dup = string::cmp(seen.data[k], key) == 0;
+        SymFile *sf = dup ? null : translate_find_load_sym(input, mod);
+        if (dup) z::free(key);
+        else seen.push(key);
+        size_t mlen = string::len(mod);
+        for (size_t k = 0; sf && k < sf->num_things; k++) {
+            Thing *copy = thing_clone(sf->things[k]);
+            if (!copy) continue;
+            char *tns = copy->ns ? ns_to_str(copy->ns) : null;
+            if (tns && string::ncmp(tns, mod, mlen) == 0 && (!tns[mlen] || (tns[mlen] == ':' && tns[mlen + 1] == ':'))) {
+                char *renamed = string::concat(target, tns + mlen);
+                ns_free(copy->ns);
+                copy->ns = ns_new(renamed);
+                z::free(renamed);
+            }
+            if (tns) z::free(tns);
+            loaded_syms->push(copy);
+        }
+        z::free(target);
+        z::free(owner);
+        z::free(mod);
+        z::free(alias);
+    }
+    for (size_t k = 0; k < seen.length; k++) z::free(seen.data[k]);
+    seen.free();
+}
+
 static int translate_resolve_imports(const TranslateInput *input, vec::Vec<Thing *> *loaded_syms,
                                       vec::Vec<TranslateStructMap> *native_names,
                                       vec::Vec<TranslateImportEmission> *emissions, char **message) {
     SyntaxModuleScanner scanner;
     syntax_module_init(&scanner, input->source);
     const char *failure = null;
+    size_t first_loaded = loaded_syms->length;
     SyntaxExternal *external;
     while ((external = syntax_module_next(&scanner)) != null) {
         int kind = external->kind;
@@ -1860,6 +1940,7 @@ static int translate_resolve_imports(const TranslateInput *input, vec::Vec<Thing
         *message = string::dup(detail);
     }
     syntax_module_drop(&scanner);
+    if (!failure) translate_add_reexports(input, loaded_syms, first_loaded);
     if (failure && !*message) *message = string::dup(failure);
     return !failure;
 }
@@ -2622,6 +2703,51 @@ static zc::zir::ZMod *translate_front_end(const TranslateInput *input, const cha
             zc::front::ast::Decl *d = (zc::front::ast::Decl *)fu->decls.v[i];
             if (d->kind == 7) {
                 if (translate_front_load_import(input, &arena, d->path, d->alias, &ims[nim], &lerr)) nim++;
+            }
+        }
+        // Modules the imports re-export (`export import m as r;`), reached
+        // through the importing qualifier.
+        for (int i = 0; i < nim && !lerr; i++) {
+            if (ims[i].hidden) continue;
+            const char *base = ims[i].alias;
+            if (!base) {
+                base = ims[i].path;
+                for (const char *p = ims[i].path; *p; p++) {
+                    if (p[0] == ':' && p[1] == ':') base = p + 2;
+                }
+            }
+            for (size_t k = 0; k < ims[i].nthings && !lerr; k++) {
+                char *mod = null;
+                char *ralias = null;
+                if (!translate_reexport_parts(ims[i].things[k], &mod, &ralias)) continue;
+                char *q = translate_reexport_qualifier(base, ralias);
+                int have_ns = 0;
+                int have_alias = 0;
+                for (int j = 0; j < nim; j++) {
+                    if (string::cmp(ims[j].ns, mod) != 0) continue;
+                    have_ns = 1;
+                    if (!ims[j].hidden && ims[j].alias && string::cmp(ims[j].alias, q) == 0) have_alias = 1;
+                }
+                if (!have_alias) {
+                    if (nim + 1 >= cap) {
+                        int ncap = cap * 2;
+                        zc::front::check::FImport *grown = (zc::front::check::FImport *)zc::front::ast::fa_alloc(&arena, sizeof(zc::front::check::FImport) * (size_t)ncap);
+                        for (int j = 0; j < nim; j++) grown[j] = ims[j];
+                        ims = grown;
+                        cap = ncap;
+                    }
+                    if (translate_front_load_import(input, &arena, mod, q, &ims[nim], &lerr)) {
+                        // Already loaded: only the qualifier is new.
+                        if (have_ns) {
+                            ims[nim].nthings = 0;
+                            ims[nim].natives = null;
+                        }
+                        nim++;
+                    }
+                }
+                z::free(q);
+                z::free(mod);
+                z::free(ralias);
             }
         }
         // Modules that exported inline functions were written against.

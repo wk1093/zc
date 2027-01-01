@@ -89,7 +89,8 @@ Key points:
 - **It's C.** Statements, expressions, pointers, structs and the preprocessor all work as in C.
   You can write `Rect` instead of `struct Rect`. `bool` and `null` are built in.
 - **Modules.** `import a::b;` gives you `b::name`. `import a::b as x;` gives `x::name`, and
-  `import a::b as ::;` gives unqualified names. Non-`static` functions and globals are exported with
+  `import a::b as ::;` gives unqualified names. `export import a::b as ::;` re-exports `a::b`'s
+  names as part of the current module. Non-`static` functions and globals are exported with
   mangled names. See [Modules](./modules.md).
 - **C interop.** `cdep "stdio.h";` includes a header, and its contents are available as
   `c::printf` and so on. Names written `c::name` are never mangled. See

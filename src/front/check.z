@@ -1048,6 +1048,26 @@ static void export_record(Checker *ck, Record *r) {
 
 static void declare_function(Checker *ck, Decl *d);
 
+// `export import m as r;`: importers also see m's names under their qualifier
+// for this module (`r` is `::` or a path; it defaults to m's last component).
+static void export_reexport(Checker *ck, Decl *d) {
+    for (int i = 0; i < ck->nimports; i++) {
+        FImport *im = &ck->imports[i];
+        if (im->hidden || c::strcmp(im->path, d->path) != 0) continue;
+        if ((im->alias == null) != (d->alias == null) || (im->alias && c::strcmp(im->alias, d->alias) != 0)) continue;
+        const char *alias = d->alias;
+        if (!alias) {
+            alias = d->path;
+            for (const char *p = d->path; *p; p++) {
+                if (p[0] == ':' && p[1] == ':') alias = p + 2;
+            }
+        }
+        char *text = fa_fmt(ck->a, "@reexport %s %s", im->ns, alias);
+        pl_push(ck->a, &ck->exports, thing_new(THING_MACRO, text, ns_clone(ck->ns)));
+        return;
+    }
+}
+
 static void reset_after_decl_error(Checker *ck) {
     ck->fn = null;
     ck->fn_ret = null;
@@ -2720,7 +2740,7 @@ static int gen_is_struct(GenBlock *gb, const char *name) {
     if (!gb->proto) return 0;
     for (int i = 0; i < gb->proto->inner.n; i++) {
         Decl *d = (Decl *)gb->proto->inner.v[i];
-        if (d->kind == D_RECORD && d->name && !d->is_union && c::strcmp(d->name, name) == 0) return 1;
+        if (d->kind == D_RECORD && d->name && c::strcmp(d->name, name) == 0) return 1;
     }
     return 0;
 }
@@ -2780,9 +2800,8 @@ static char *gen_members(Checker *ck, GenBlock *gb, int nested) {
         Decl *d = (Decl *)gb->proto->inner.v[i];
         const char *bad = null;
         if (d->kind == D_RECORD) {
-            if (d->is_union) bad = "unions";
-            else if (!d->name) bad = "anonymous structs";
-            else if (nested) bad = "structs inside a nested `generic` block";
+            if (!d->name) bad = d->is_union ? "anonymous unions" : "anonymous structs";
+            else if (nested) bad = d->is_union ? "unions inside a nested `generic` block" : "structs inside a nested `generic` block";
             else if (d->has_body || d->members.n) {
                 if (b.len) b.push(",");
                 b.push("s:");
@@ -2819,7 +2838,7 @@ static char *gen_members(Checker *ck, GenBlock *gb, int nested) {
         else if (d->kind == D_ENUM) bad = "enums";
         else if (d->kind != D_TYPEDEF && d->kind != D_GENERIC && d->kind != D_STATIC_ASSERT) bad = "this declaration";
         if (bad && ck_error(ck, d->loc, "a `generic` block cannot contain %s", bad)) {
-            ck_help(ck, "a `generic` block holds structs, functions, methods, typedefs and nested `generic` blocks of methods");
+            ck_help(ck, "a `generic` block holds structs, unions, functions, methods, typedefs and nested `generic` blocks of methods");
         }
     }
     char *out = fa_str(ck->a, b.as_str());
@@ -3427,12 +3446,12 @@ static GenInst *gen_instantiate(Checker *ck, GenBlock *gb, Type **args, int narg
     }
     for (int i = 0; i < g->inner.n; i++) {
         Decl *d = (Decl *)g->inner.v[i];
-        if (d->kind != D_RECORD || !d->name || d->is_union || !(d->has_body || d->members.n)) continue;
+        if (d->kind != D_RECORD || !d->name || !(d->has_body || d->members.n)) continue;
         char *mname = fa_fmt(ck->a, "%s__G__%s", d->name, code);
         char *key = qkey(ck, gb->nsstr, mname);
         Record *r = record_by_key(ck, key);
         if (!r) {
-            r = new_record(ck, d->name, 0);
+            r = new_record(ck, d->name, d->is_union);
             r->mname = mname;
             r->ns = ns_clone(gb->ns);
             smap_put(&ck->tc->zrecords, key, r);
@@ -3442,7 +3461,7 @@ static GenInst *gen_instantiate(Checker *ck, GenBlock *gb, Type **args, int narg
         r->gargs = args;
         r->ngargs = nargs;
         r->ginst = gi;
-        smap_put(&gi->scope->tags, tag_key(ck, TN_STRUCT, d->name), r);
+        smap_put(&gi->scope->tags, tag_key(ck, d->is_union ? TN_UNION : TN_STRUCT, d->name), r);
         Sym *s = sym_new(ck->a, SY_RECORD, d->name);
         s->ty = ty_record(ck->tc, r);
         smap_put(&gi->scope->names, d->name, s);
@@ -3451,7 +3470,7 @@ static GenInst *gen_instantiate(Checker *ck, GenBlock *gb, Type **args, int narg
         Decl *d = (Decl *)g->inner.v[i];
         switch (d->kind) {
         case D_RECORD: {
-            Record *r = (Record *)smap_get(&gi->scope->tags, tag_key(ck, TN_STRUCT, d->name));
+            Record *r = (Record *)smap_get(&gi->scope->tags, tag_key(ck, d->is_union ? TN_UNION : TN_STRUCT, d->name));
             if (r && r->complete && !r->decl) {
                 // already defined by an import that instantiated it too
                 d->ty = ty_record(ck->tc, r);
@@ -3529,7 +3548,8 @@ static Record *gen_type(Checker *ck, TypeName *tn) {
     }
     GenInst *gi = gen_instantiate(ck, gb, args, n, tn->loc, ulen, last);
     if (!gi) return null;
-    return (Record *)smap_get(&gi->scope->tags, tag_key(ck, TN_STRUCT, last));
+    Record *r = (Record *)smap_get(&gi->scope->tags, tag_key(ck, TN_STRUCT, last));
+    return r ? r : (Record *)smap_get(&gi->scope->tags, tag_key(ck, TN_UNION, last));
 }
 
 // Checks the bodies of instance functions that are used, until no new ones are.
@@ -9495,8 +9515,10 @@ int check_unit(Checker *ck) {
         Decl *d = (Decl *)u->decls.v[i];
         switch (d->kind) {
         case D_NS:
-        case D_IMPORT:
         case D_CDEP:
+            break;
+        case D_IMPORT:
+            if (d->exported) export_reexport(ck, d);
             break;
         case D_USING:
         case D_GENERIC:

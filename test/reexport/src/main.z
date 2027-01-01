@@ -1,0 +1,13 @@
+import z::io;
+import shapes;
+import other;
+
+int c::main() {
+    shapes::Circle c = (shapes::Circle){ 3 };
+    shapes::Cell<int> cell;
+    cell.value = shapes::area(c);
+    io::println("{} {} {} {}", cell.value, shapes::u::twice(5), shapes::u::deep_fn(), shapes::unit_area());
+    io::println("{} {} {}", c.scaled<int>(4), shapes::SHAPES_VERSION, shapes::CIRCLE_SIDES);
+    io::println("{}", other::other_total());
+    return 0;
+}
