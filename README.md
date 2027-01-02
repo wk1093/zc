@@ -89,13 +89,22 @@ Notes for both backends:
 
 ### Recovering a Broken Native Build
 
-`bootstrap/` contains precompiled C sources for `zc` and `zstd` (generated with `backend = c`), so no existing `zc` binary is needed. From the repository root, compile the bootstrap compiler, then build the standard library and compiler normally:
+`bootstrap/` contains generated C sources for `zc` and `zstd` (generated with `backend = c`), so no existing `zc` binary is needed. The unpacked sources target x86-64 Linux. From the repository root, compile the bootstrap compiler, then build the standard library and compiler normally:
 
 ```sh
 make -C bootstrap -j
 ./bootstrap/zc build zstd
 ./bootstrap/zc build .
 ```
+
+On arm64 macOS, use the separate Darwin snapshot: extract `bootstrap/arm64-apple-darwin.tar.gz`
+into `bootstrap/build/macos/`, run `make -C bootstrap/build/macos -j CC=clang`, and use
+`./bootstrap/build/macos/zc` for the two `zc build` commands above. The generated C embeds
+target-specific libc layouts and cannot be reused across these platforms.
+
+To refresh the Darwin snapshot from a working compiler on macOS, run `zc build . --backend=c`
+and archive `Makefile` and the `.c` files under `src/` and `deps/` from the resulting
+`build/c/` directory. Do not include objects, binaries, or build caches.
 
 If a change to the front end miscompiles the compiler, rebuild it from `bootstrap/` and then with the result. `test/run.sh --selfhost` checks that the result reaches a fixpoint.
 

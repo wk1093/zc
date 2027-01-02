@@ -8,7 +8,7 @@ defines =
 
 allow =
 
-# Exclude system structs that would conflict with C library types
-deny = tm,itimerspec,timespec,CXFileUniqueID
+# Exclude conflicting system structs and the unsupported Blocks callback.
+deny = tm,itimerspec,timespec,CXFileUniqueID,clang_visitChildrenWithBlock
 
 prepend_comment = true

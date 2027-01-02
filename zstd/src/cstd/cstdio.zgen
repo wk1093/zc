@@ -8,6 +8,9 @@ defines =
 
 allow =
 
-deny = flushall
+# MinGW can define these in the header without separate prototypes.
+include_inline = printf,fprintf,snprintf,vprintf,vfprintf,vsnprintf
+
+deny = flushall,fcloseall,fread_s,gets_s
 
 prepend_comment = true

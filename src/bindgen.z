@@ -82,6 +82,7 @@ struct BindgenConfig {
     size_t num_defines;
     vec::Vec<BindgenPattern> allow;
     vec::Vec<BindgenPattern> deny;
+    vec::Vec<BindgenPattern> include_inline;
     vec::Vec<BindgenRename> renames;
     char **strip[4];
     size_t num_strip[4];
@@ -120,6 +121,7 @@ struct BindgenDoc {
 struct BindgenStatement {
     char *text;
     const char *doc;
+    int has_body;
 };
 
 struct BindgenTypedef {
@@ -350,6 +352,7 @@ static void bind_config_free(BindgenConfig *cfg) {
     if (cfg->defines) z::free(cfg->defines);
     bind_patterns_free(&cfg->allow);
     bind_patterns_free(&cfg->deny);
+    bind_patterns_free(&cfg->include_inline);
     for (size_t i = 0; i < cfg->renames.length; i++) {
         z::free(cfg->renames.data[i].pattern);
         z::free(cfg->renames.data[i].replacement);
@@ -403,6 +406,7 @@ static BindgenConfig *bind_load_config(const char *path, const char **out_error)
         else if (string::cmp(key, "defines") == 0) cfg->defines = bind_split_csv(value, &cfg->num_defines);
         else if (string::cmp(key, "allow") == 0) error = bind_add_patterns(&cfg->allow, "allow", value);
         else if (string::cmp(key, "deny") == 0) error = bind_add_patterns(&cfg->deny, "deny", value);
+        else if (string::cmp(key, "include_inline") == 0) error = bind_add_patterns(&cfg->include_inline, "include_inline", value);
         else if (string::cmp(key, "rename") == 0) {
             if (value[0]) error = bind_add_rename(&cfg->renames, value);
         }
@@ -935,9 +939,10 @@ static int bind_statement_has_tag_body(const char *s, size_t end) {
     return 1;
 }
 
-static int bind_next_statement(const char *src, size_t n, size_t *cursor, char **out_stmt, size_t *out_start) {
+static int bind_next_statement(const char *src, size_t n, size_t *cursor, char **out_stmt, size_t *out_start,
+                               int *has_body) {
     size_t start = *cursor;
-    int paren = 0, bracket = 0, brace = 0, skipping_body = 0;
+    int paren = 0, bracket = 0, brace = 0;
     char quote = 0;
     for (size_t i = start; i < n; i++) {
         char c = src[i];
@@ -953,7 +958,10 @@ static int bind_next_statement(const char *src, size_t n, size_t *cursor, char *
         if (c == ']' && bracket) { bracket--; continue; }
         if (c == '{' && !paren && !bracket && !brace) {
             if (!bind_statement_has_tag_body(src + start, i - start)) {
-                brace = 1; skipping_body = 1;
+                size_t end = i;
+                while (start < end && bind_is_space(src[start])) start++;
+                while (end > start && bind_is_space(src[end - 1])) end--;
+                brace = 1;
                 for (i++; i < n && brace; i++) {
                     if (src[i] == '"' || src[i] == '\'') {
                         char q = src[i++];
@@ -965,8 +973,15 @@ static int bind_next_statement(const char *src, size_t n, size_t *cursor, char *
                     } else if (src[i] == '{') brace++;
                     else if (src[i] == '}') brace--;
                 }
+                // Inline definitions can be the only declaration in a C header.
+                if (end > start && src[end - 1] == ')') {
+                    *out_start = start;
+                    *out_stmt = bind_slice(src + start, end - start);
+                    *cursor = i;
+                    *has_body = 1;
+                    return 1;
+                }
                 start = i;
-                paren = 0; bracket = 0; brace = 0; skipping_body = 0; quote = 0;
                 i--;
                 continue;
             }
@@ -982,6 +997,7 @@ static int bind_next_statement(const char *src, size_t n, size_t *cursor, char *
             *out_start = start;
             *out_stmt = bind_slice(src + start, end - start);
             *cursor = i + 1;
+            *has_body = 0;
             return 1;
         }
     }
@@ -1215,10 +1231,11 @@ static void bind_collect_typedef_names(
     size_t cursor = 0;
     size_t start = 0, doc = 0;
     char *stmt;
-    while (bind_next_statement(src, length, &cursor, &stmt, &start)) {
+    int has_body;
+    while (bind_next_statement(src, length, &cursor, &stmt, &start, &has_body)) {
         while (doc < docs->length && docs->data[doc].declaration < start) doc++;
         const char *comment = doc < docs->length && docs->data[doc].declaration == start ? docs->data[doc].text : null;
-        BindgenStatement statement = {stmt, comment};
+        BindgenStatement statement = {stmt, comment, has_body};
         statements->push(statement);
         if (string::ncmp(stmt, "typedef", 7) == 0) {
             size_t name_at = 0;
@@ -2237,6 +2254,8 @@ const char *bindgen_run(const char *config_path, const char *output_override, in
     vec::Vec<void *> globals = vec::Vec<void *>::new();
     for (size_t i = 0; i < statements.length; i++) {
         const char *stmt = statements.data[i].text;
+        int has_body = statements.data[i].has_body;
+        if (has_body && !cfg->include_inline.length) continue;
         if (string::ncmp(stmt, "typedef", 7) == 0) {
             bind_parse_typedef(stmt, typedef_names.data, typedef_names.length, null, 0, &typedefs);
             continue;
@@ -2244,6 +2263,10 @@ const char *bindgen_run(const char *config_path, const char *output_override, in
         if (string::find(stmt, "{")) continue;
         BindgenFunction fn;
         if (bind_parse_function(stmt, typedef_names.data, typedef_names.length, null, 0, &fn)) {
+            if (has_body && !bind_patterns_match(&cfg->include_inline, fn.name)) {
+                bind_free_function(&fn);
+                continue;
+            }
             fn.doc = statements.data[i].doc;
             int duplicate = 0;
             for (size_t j = 0; j < functions.length; j++) {
@@ -2265,7 +2288,7 @@ const char *bindgen_run(const char *config_path, const char *output_override, in
                 if (!stored) bind_free_function(&fn);
                 else { *stored = fn; functions.push((void *)stored); }
             }
-        } else {
+        } else if (!has_body) {
             bind_try_global(stmt, typedef_names.data, typedef_names.length, null, 0, &globals);
         }
     }

@@ -8,6 +8,8 @@ defines =
 
 allow =
 
-deny = ultoa
+include_inline = strtod
+
+deny = ultoa,atexit_b,onexit
 
 prepend_comment = true

@@ -105,10 +105,13 @@ jobs:
         run: |
           LLVM_PREFIX="$(brew --prefix llvm)"
           JSONC_PREFIX="$(brew --prefix json-c)"
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
           export LIBRARY_PATH="$LLVM_PREFIX/lib:$JSONC_PREFIX/lib"
-          export CPATH="$LLVM_PREFIX/include:$JSONC_PREFIX/include"
+          export CPATH="$LLVM_PREFIX/include:$JSONC_PREFIX/include:$SDKROOT/usr/include"
           export PATH="$LLVM_PREFIX/bin:$PATH"
-          make -C bootstrap -j"$(sysctl -n hw.ncpu)"
-          ./bootstrap/zc build zstd
-          ./bootstrap/zc build .
+          mkdir -p bootstrap/build/macos
+          tar -xzf bootstrap/arm64-apple-darwin.tar.gz -C bootstrap/build/macos
+          make -C bootstrap/build/macos -j"$(sysctl -n hw.ncpu)" CC=clang
+          ./bootstrap/build/macos/zc build zstd
+          ./bootstrap/build/macos/zc build .
           build/zc build zstd --backend=native

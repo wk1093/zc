@@ -11,7 +11,6 @@ typedef struct LIBpoint { int x; int y; } LIBpoint;
 typedef struct LIBhidden { int v; } LIBhidden;
 typedef struct LIBunused { int u; } LIBunused;
 typedef struct LIBdenied { int d; } LIBdenied;
-static inline int libAdd(int a, int b);
 static inline int libAdd(int a, int b) { return a + b; }
 static inline LIBenum libKind(void);
 static inline LIBenum libKind(void) { return 7u; }
@@ -45,6 +44,7 @@ cat > src/lib.zgen <<'EOF'
 module = lib
 headers = lib.h
 include_dirs = include
+include_inline = libAdd
 import_macros = true
 allow = ^lib[A-Z], ^LIB_, ^glx
 allow = ^extra(One|Other){1,1}$
