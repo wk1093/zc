@@ -62,7 +62,7 @@ git = https://github.com/madler/zlib#v1.3.1
 | `out` | `build` | Output directory. |
 | `include_dirs` | — | `-I` directories (csv) for `cdep` headers. |
 | `lib_dirs` | `$ZC_LIB_DIR`, else the [standard library next to `zc`](#cross-compiling) | Directories (csv) containing Z libraries. Archives without a library interface are treated as extra linker inputs. |
-| `dylib_dirs` | `$ZC_DYLIB_DIR`, else `/usr/local/lib/z, /usr/lib/z` for native builds only | Directories (csv) with installed Z libraries: `.so` + `.sym` at the root, and `zc install`'s layout (`lib*.a`/`lib*.so` + `sym/*.sym`). |
+| `dylib_dirs` | `$ZC_DYLIB_DIR`, else `~/.local/lib/z, /usr/local/lib/z, /usr/lib/z` for native builds only | Directories (csv) with installed Z libraries: `.so` + `.sym` at the root, and `zc install`'s layout (`lib*.a`/`lib*.so` + `sym/*.sym`). |
 | `linkage` | `dynamic` for a generic library | `static` or `dynamic`: selects the variant `zc build` produces for a generic library and, when explicitly set, prefers that linkage for its dependencies. |
 | `libs` | — | Extra linker inputs (csv): paths to `.a`/`.so` files, or raw flags if they start with `-` (e.g. `-lpthread`). `-lm` is always linked, because the standard library's math modules use it. |
 | `cflags` | — | Flags (space-separated). `-D` and `-U` define macros for Z sources and `cdep` headers, `-I` and `-std=` affect how headers are read, `-O` sets the optimization level (overriding the [profile](#profiles)'s), and the `c` backend passes the rest to the C compiler. |
@@ -613,10 +613,11 @@ int c::main() {
 ```sh
 zc build greet                 # greet/build/libgreet.so + greet/build/greet.sym
 zc install greet /opt/zlibs    # builds, installs the .so and .sym files, and lists installed paths
-zc install greet               # or into /usr/local/lib/z (+ sym/); --prefix=P for P/lib/z
+zc install greet               # or into ~/.local/lib/z (+ sym/), /usr/local/lib/z under sudo; --prefix=P for P/lib/z
 ```
 
-The consumer sets `dylib_dirs = /opt/zlibs` (or relies on the `/usr/local/lib/z` default) and imports
+The consumer sets `dylib_dirs = /opt/zlibs` (or relies on the default, which searches
+`~/.local/lib/z`, `/usr/local/lib/z` and `/usr/lib/z`) and imports
 the namespace. The `.so` is linked only if one of its namespaces is imported, and the executable
 gets an `rpath` to its directory.
 
@@ -628,6 +629,8 @@ unchanged are not rewritten, and changed ones are replaced rather than rewritten
 running programs that use them keep working. A plain `zc build` still rebuilds everything when
 the compiler changes.
 
+### API docs
+
 For static and shared libraries, `zc install` also writes documented API declarations from the
 available source and generated modules to `<lib-dir>/doc/<output>/<module>.z`. These files contain
 hover documentation, not function bodies, and are not used to compile or link programs. For
@@ -636,9 +639,26 @@ example, `zc install zstd --prefix=/opt/z` puts standard library docs under
 
 `[deps]` packages are built with `--emit-docs`, which writes the same kind of files to the
 dependency's build output as `<out>/doc/<output>/<module>.z`. Unlike installed docs, these also
-list undocumented functions and every exported macro, so the language server can show hover and
-go-to-definition for registry and git packages whose project files aren't kept. Pass
-`--emit-docs` to `zc build` to write them for your own library.
+list undocumented declarations, so the language server can show hover and go-to-definition for
+registry and git packages whose project files aren't kept. Pass `--emit-docs` to `zc build` to
+write them for your own library, or run `zc doc [project] [--dir=DIR]` to write them from the
+sources without building (to `DIR`, default `<out>/doc/<output>/`).
+
+An API doc file is valid Z source that lists each exported declaration, preceded by its doc
+comment converted to Markdown `//` lines:
+
+- function and method signatures (`static` methods, `operator` overloads and `c::` functions included)
+- structs, unions, enums and interfaces with their bodies
+- typedefs and `prop` declarations
+- globals, with the initializer kept only for single-line `const` values
+- `#Xdefine` macros, including continuation lines
+- `export import` re-exports
+
+Declarations inside `generic<...>` blocks are written inside the same blocks. A
+`// ---- Name ----` comment in the source is copied as a section heading before the next
+declaration. `static` functions, `#define` macros, function bodies, `test` blocks and `cextern`
+blocks are left out. The [`apidoc`](https://github.com/wk1093/zregistry/tree/main/packages/apidoc)
+registry package parses these files.
 
 Library targets are compiled as position-independent code with every backend, so a
 `dylib` can link static libraries such as `libzlang.a`.

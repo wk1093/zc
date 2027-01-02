@@ -8,6 +8,7 @@ ns zc::definition;
 import z;
 import z::string;
 import z::vec;
+import z::fs;
 import zc::syntax as ::;
 import zc::build as ::;
 cdep "stdio.h";
@@ -936,7 +937,10 @@ static char *def_doc_block(const char *text, const char *line) {
     }
 }
 
-// Leading Doxygen or ordinary line comments immediately above a declaration.
+static int def_section_marker(const char *p, const char *end);
+
+// Leading Doxygen or ordinary line comments immediately above a declaration,
+// after any `// ---- Section ----` line.
 static char *def_doc_comment(const char *text, size_t line) {
     size_t first = line;
     while (first > 1) {
@@ -944,6 +948,9 @@ static char *def_doc_comment(const char *text, size_t line) {
         while (p && (*p == ' ' || *p == '\t')) p++;
         if (!p || p[0] != '/' || p[1] != '/' ||
             ((p[2] == '/' || p[2] == '!') && p[3] == '<')) break;
+        const char *nl = p;
+        while (*nl && *nl != '\n') nl++;
+        if (def_section_marker(p, nl)) break;
         first--;
     }
     if (first == line) {
@@ -1116,49 +1123,6 @@ static void def_doc_lines(DefBuf *out, const char *doc) {
     }
 }
 
-// A macro, whose `#` is `hash`: its comment, if any, and directive line.
-static void def_doc_macro(DefBuf *out, const char *source, const SyntaxToken *hash) {
-    char *doc = def_doc_comment(source, hash->line);
-    if (doc) {
-        def_doc_lines(out, doc);
-        z::free(doc);
-    }
-    const char *start = source + hash->start;
-    const char *end = start;
-    while (*end && *end != '\n') end++;
-    dbuf_push_n(out, start, (size_t)(end - start));
-    dbuf_push(out, "\n\n");
-}
-
-// Appends a declaration with its doc comment; undocumented ones only with `all`.
-static void def_doc_declaration(DefBuf *out, const char *source, const vec::Vec<SyntaxToken> *tokens,
-                                size_t name, const char *open, const char *close, int method, int all) {
-    size_t first = name;
-    while (first) {
-        const SyntaxToken *prev = &tokens->data[first - 1];
-        if (prev->directive_id || def_is(source, prev, ";") || def_is(source, prev, "{") || def_is(source, prev, "}")) break;
-        if (def_is(source, prev, "=") || (!method && def_is(source, prev, "static"))) return;
-        first--;
-    }
-    if (first == name) return;
-    const SyntaxToken *begin = &tokens->data[first];
-    char *doc = def_doc_comment(source, begin->line);
-    if (!doc && !all) return;
-    int depth = 1;
-    for (size_t i = name + 2; i < tokens->length; i++) {
-        const SyntaxToken *t = &tokens->data[i];
-        if (def_is(source, t, open)) depth++;
-        if (!def_is(source, t, close) || --depth != 0) continue;
-        if (doc) def_doc_lines(out, doc);
-        char *decl = def_dedent(source + begin->start, source + t->start + t->length);
-        dbuf_push(out, decl);
-        dbuf_push(out, ";\n\n");
-        z::free(decl);
-        break;
-    }
-    if (doc) z::free(doc);
-}
-
 // The first token of the declaration whose name is token `name`.
 static size_t def_decl_first(const char *source, const vec::Vec<SyntaxToken> *tokens, size_t name) {
     size_t first = name;
@@ -1179,24 +1143,9 @@ static int def_is_prop(const char *source, const vec::Vec<SyntaxToken> *tokens, 
     return first < name && def_is(source, &tokens->data[first], "prop");
 }
 
-// A property's docs: its comment and `prop T Type::name;`.
-static void def_doc_prop(DefBuf *out, const char *source, const vec::Vec<SyntaxToken> *tokens, size_t name) {
-    const SyntaxToken *begin = &tokens->data[def_decl_first(source, tokens, name)];
-    const SyntaxToken *t = &tokens->data[name];
-    char *doc = def_doc_comment(source, begin->line);
-    if (doc) {
-        def_doc_lines(out, doc);
-        z::free(doc);
-    }
-    char *decl = def_dedent(source + begin->start, source + t->start + t->length);
-    dbuf_push(out, decl);
-    dbuf_push(out, ";\n\n");
-    z::free(decl);
-}
-
 // Top-level names of a file (`owner` null) or the fields, methods and
 // enumerators of type `owner`. Generic and cextern blocks are transparent.
-static void def_scan(const char *source, const char *owner, int instance, DefItems *list, DefBuf *docs, int docs_all) {
+static void def_scan(const char *source, const char *owner, int instance, DefItems *list) {
     vec::Vec<SyntaxToken> tokens = def_tokens(source);
     // For each open brace: 1 transparent, 2 record body, 3 enum body, 4 other.
     vec::Vec<int> braces = vec::Vec<int>::new();
@@ -1216,11 +1165,6 @@ static void def_scan(const char *source, const char *owner, int instance, DefIte
                 (def_is(source, t, "define") || def_is(source, t, "Xdefine")) && next &&
                 next->directive_id == t->directive_id && next->kind == 3) {
                 def_item_token(list, source, next, DEF_K_CONSTANT, 0);
-            }
-            if (docs && docs_all && !owner && depth == 0 && prev && def_is(source, prev, "#") &&
-                (def_is(source, t, "define") || def_is(source, t, "Xdefine")) && next &&
-                next->directive_id == t->directive_id && next->kind == 3) {
-                def_doc_macro(docs, source, prev);
             }
             continue;
         }
@@ -1265,19 +1209,7 @@ static void def_scan(const char *source, const char *owner, int instance, DefIte
             if (def_is(source, prev, "class")) pending_class = 1;
             pending_owned = owner && def_name_is(source, t, owner);
             if (!owner && depth == 0) {
-                if (list) def_item_token(list, source, t, pending == 3 ? DEF_K_ENUM : DEF_K_STRUCT, 0);
-                if (docs && def_is(source, next, "{")) def_doc_declaration(docs, source, &tokens, i, "{", "}", 0, 0);
-            }
-            continue;
-        }
-        if (docs) {
-            if (depth == 0 && !parens && qualified && def_is_prop(source, &tokens, i)) {
-                def_doc_prop(docs, source, &tokens, i);
-            } else if (depth == 0 && !parens && prev && def_is(source, next, "(")) {
-                int method = qualified && i >= 3 && !def_is(source, &tokens.data[i - 2], "c");
-                int function = !qualified && ((prev->kind == 3 && def_not_declarator_keyword(source, prev)) ||
-                                               def_is(source, prev, "*") || def_is(source, prev, ">"));
-                if (method || function) def_doc_declaration(docs, source, &tokens, i, "(", ")", method, docs_all);
+                def_item_token(list, source, t, pending == 3 ? DEF_K_ENUM : DEF_K_STRUCT, 0);
             }
             continue;
         }
@@ -1330,11 +1262,350 @@ static void def_scan(const char *source, const char *owner, int instance, DefIte
 }
 
 static void def_collect(const char *source, const char *owner, int instance, DefItems *list) {
-    def_scan(source, owner, instance, list, null, 0);
+    def_scan(source, owner, instance, list);
 }
 
-// Documented declarations per module; with `all`, undocumented functions and
-// macros too (the docs of built dependencies).
+// ---- API docs ----
+
+// `// ---- Name ----` at `p` (a comment line's text after its indentation).
+static int def_section_marker(const char *p, const char *end) {
+    if (p + 2 > end || p[0] != '/' || p[1] != '/') return 0;
+    p += 2;
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    while (end > p && def_space(end[-1])) end--;
+    return end - p >= 9 && string::ncmp(p, "----", 4) == 0 && string::ncmp(end - 4, "----", 4) == 0;
+}
+
+// An open `generic<...> {` block of the file being documented.
+struct DefDocFrame {
+    const char *header;    // `generic<...>`
+    size_t header_len;
+    int opened;            // its header has been written
+};
+
+struct DefDocState {
+    const char *source;
+    const vec::Vec<SyntaxToken> *tokens;
+    DefBuf *out;
+    int all;
+    vec::Vec<DefDocFrame> frames;
+    const char *section;   // the last `// ---- Name ----` line not written yet
+    size_t section_len;
+    const char *scanned;   // text before this has been searched for section markers
+    vec::Vec<char *> seen; // declarations written, to skip forward declarations
+};
+
+static void def_doc_indent(DefDocState *st, size_t levels) {
+    for (size_t i = 0; i < levels; i++) dbuf_push(st->out, "    ");
+}
+
+// Records the section markers in the text before `upto`.
+static void def_doc_sections(DefDocState *st, const char *upto) {
+    const char *p = st->scanned;
+    while (p < upto) {
+        const char *nl = p;
+        while (nl < upto && *nl != '\n') nl++;
+        const char *q = p;
+        while (q < nl && (*q == ' ' || *q == '\t')) q++;
+        if (def_section_marker(q, nl)) {
+            const char *e = nl;
+            while (e > q && def_space(e[-1])) e--;
+            st->section = q;
+            st->section_len = (size_t)(e - q);
+        }
+        p = nl < upto ? nl + 1 : nl;
+    }
+    if (upto > st->scanned) st->scanned = upto;
+}
+
+// Index of the token closing the `open` at token `i`, or the last token.
+static size_t def_doc_match(DefDocState *st, size_t i, const char *open, const char *close) {
+    int depth = 0;
+    for (size_t j = i; j < st->tokens->length; j++) {
+        const SyntaxToken *t = &st->tokens->data[j];
+        if (t->directive_id) continue;
+        if (def_is(st->source, t, open)) depth++;
+        else if (def_is(st->source, t, close) && --depth == 0) return j;
+    }
+    return st->tokens->length - 1;
+}
+
+// Index of the `;` ending the statement at `i`; braces, parens and brackets nest.
+static size_t def_doc_semicolon(DefDocState *st, size_t i) {
+    int depth = 0;
+    for (size_t j = i; j < st->tokens->length; j++) {
+        const SyntaxToken *t = &st->tokens->data[j];
+        if (t->directive_id) continue;
+        if (def_is(st->source, t, "{") || def_is(st->source, t, "(") || def_is(st->source, t, "[")) depth++;
+        else if (def_is(st->source, t, "}") || def_is(st->source, t, ")") || def_is(st->source, t, "]")) depth--;
+        else if (depth <= 0 && def_is(st->source, t, ";")) return j;
+        if (depth < 0) return j - 1;
+    }
+    return st->tokens->length - 1;
+}
+
+// Writes `[begin, end)` plus `suffix` as one declaration, with the comment
+// above the line of token `first`; undocumented declarations only with `all`.
+static void def_doc_emit(DefDocState *st, const SyntaxToken *first, const char *end, const char *suffix) {
+    const char *source = st->source;
+    const char *begin = source + first->start;
+    char *doc = def_doc_comment(source, first->line);
+    if (!doc && !st->all) return;
+    const char *line = begin;
+    while (line > source && (line[-1] == ' ' || line[-1] == '\t')) line--;
+    if (line != source && line[-1] != '\n') line = begin;
+    char *decl = def_dedent(line, end);
+    DefBuf text = {};
+    dbuf_push(&text, decl);
+    dbuf_push(&text, suffix);
+    z::free(decl);
+    for (size_t i = 0; i < st->seen.length; i++) {
+        if (string::cmp(st->seen.data[i], text.data) == 0) {
+            z::free(text.data);
+            if (doc) z::free(doc);
+            return;
+        }
+    }
+    st->seen.push(text.data);
+    if (st->section) {
+        size_t opened = 0;
+        while (opened < st->frames.length && st->frames.data[opened].opened) opened++;
+        def_doc_indent(st, opened);
+        dbuf_push_n(st->out, st->section, st->section_len);
+        dbuf_push(st->out, "\n\n");
+        st->section = null;
+    }
+    for (size_t i = 0; i < st->frames.length; i++) {
+        DefDocFrame *frame = &st->frames.data[i];
+        if (frame->opened) continue;
+        def_doc_indent(st, i);
+        dbuf_push_n(st->out, frame->header, frame->header_len);
+        dbuf_push(st->out, " {\n");
+        frame->opened = 1;
+    }
+    size_t levels = st->frames.length;
+    if (doc) {
+        for (const char *p = doc; *p;) {
+            const char *nl = p;
+            while (*nl && *nl != '\n') nl++;
+            def_doc_indent(st, levels);
+            dbuf_push(st->out, "// ");
+            dbuf_push_n(st->out, p, (size_t)(nl - p));
+            dbuf_push(st->out, "\n");
+            p = *nl ? nl + 1 : nl;
+        }
+        z::free(doc);
+    }
+    for (const char *p = text.data; *p;) {
+        const char *nl = p;
+        while (*nl && *nl != '\n') nl++;
+        if (nl > p) def_doc_indent(st, levels);
+        dbuf_push_n(st->out, p, (size_t)(nl - p));
+        dbuf_push(st->out, "\n");
+        p = *nl ? nl + 1 : nl;
+    }
+    dbuf_push(st->out, "\n");
+}
+
+static int def_doc_word(const char *source, const SyntaxToken *t) {
+    const char *words[] = {"export", "inline", "const", "static", "implicit", "volatile", "extern"};
+    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+        if (def_is(source, t, words[i])) return 1;
+    }
+    return 0;
+}
+
+// The declaration starting at token `i`; returns the index of its last token.
+static size_t def_doc_statement(DefDocState *st, size_t i) {
+    const char *source = st->source;
+    const vec::Vec<SyntaxToken> *tokens = st->tokens;
+    const SyntaxToken *first = &tokens->data[i];
+    size_t head = i;
+    int is_static = 0;
+    int is_const = 0;
+    while (head < tokens->length && def_doc_word(source, &tokens->data[head])) {
+        if (def_is(source, &tokens->data[head], "static")) is_static = 1;
+        if (def_is(source, &tokens->data[head], "const")) is_const = 1;
+        head++;
+    }
+    if (head >= tokens->length) return tokens->length - 1;
+    const SyntaxToken *h = &tokens->data[head];
+    if (def_is(source, h, "typedef")) {
+        size_t end = def_doc_semicolon(st, i);
+        if (!is_static) def_doc_emit(st, first, source + tokens->data[end].start, ";");
+        return end;
+    }
+    if (def_is(source, h, "prop")) {
+        size_t j = head;
+        while (j < tokens->length && !def_is(source, &tokens->data[j], "{") && !def_is(source, &tokens->data[j], ";")) j++;
+        if (j >= tokens->length) return tokens->length - 1;
+        const SyntaxToken *last = &tokens->data[j - 1];
+        if (!is_static) def_doc_emit(st, first, source + last->start + last->length, ";");
+        return def_is(source, &tokens->data[j], "{") ? def_doc_match(st, j, "{", "}") : j;
+    }
+    if (head + 1 < tokens->length && h->kind == 3 && def_is(source, &tokens->data[head + 1], "(")) {
+        // a macro invocation such as `_def_print_func(int, "d")`
+        size_t close = def_doc_match(st, head + 1, "(", ")");
+        if (close + 1 < tokens->length && def_is(source, &tokens->data[close + 1], ";")) close++;
+        return close;
+    }
+    int type_decl = def_is(source, h, "struct") || def_is(source, h, "union") || def_is(source, h, "enum") ||
+                    def_is(source, h, "interface");
+    // The first `(`, `{`, `=` or `;` outside parentheses.
+    size_t j = head;
+    int angle = 0;
+    while (j < tokens->length) {
+        const SyntaxToken *t = &tokens->data[j];
+        if (!t->directive_id) {
+            if (def_is(source, t, "<")) angle++;
+            else if (def_is(source, t, ">") && angle) angle--;
+            else if (def_is(source, t, ">>") && angle) angle = angle > 1 ? angle - 2 : 0;
+            if (def_is(source, t, "(") || def_is(source, t, "{") || def_is(source, t, "=") || def_is(source, t, ";")) break;
+        }
+        j++;
+    }
+    if (j >= tokens->length) return tokens->length - 1;
+    const SyntaxToken *stop = &tokens->data[j];
+    if (type_decl && def_is(source, stop, "{")) {
+        size_t close = def_doc_match(st, j, "{", "}");
+        size_t end = close;
+        if (close + 1 < tokens->length && tokens->data[close + 1].kind == 3 &&
+            tokens->data[close + 1].line == tokens->data[close].line) {
+            // `struct S { ... } s;`
+            end = def_doc_semicolon(st, close + 1);
+        } else if (close + 1 < tokens->length && def_is(source, &tokens->data[close + 1], ";")) {
+            end = close + 1;
+        }
+        const SyntaxToken *last = &tokens->data[end];
+        if (!is_static) {
+            if (def_is(source, last, ";")) def_doc_emit(st, first, source + last->start, ";");
+            else def_doc_emit(st, first, source + last->start + last->length, "");
+        }
+        return end;
+    }
+    if (def_is(source, stop, "(") && j > head) {
+        const SyntaxToken *name = &tokens->data[j - 1];
+        int named = name->kind == 3 && j - 1 > head && !def_is(source, name, "fn") && !def_is(source, name, "typeof");
+        int op = j >= 2 && def_is(source, &tokens->data[j - 2], "operator");
+        int pointer = j + 1 < tokens->length && def_is(source, &tokens->data[j + 1], "*");
+        if ((named || op) && !pointer) {
+            size_t close = def_doc_match(st, j, "(", ")");
+            size_t k = close + 1;
+            while (k < tokens->length && !def_is(source, &tokens->data[k], "{") && !def_is(source, &tokens->data[k], ";")) k++;
+            if (k >= tokens->length) return tokens->length - 1;
+            int body = def_is(source, &tokens->data[k], "{");
+            size_t end = body ? def_doc_match(st, k, "{", "}") : k;
+            const SyntaxToken *name_token = op ? &tokens->data[j - 2] : name;
+            int qualified = j >= 2 && def_is(source, &tokens->data[(op ? j - 2 : j - 1) - 1], "::");
+            int c_name = qualified && j >= 3 && def_is(source, &tokens->data[(op ? j - 2 : j - 1) - 2], "c");
+            int method = qualified && !c_name;
+            int is_main = !method && def_is(source, name_token, "main");
+            if (body && !is_main && (!is_static || method)) {
+                const SyntaxToken *last = &tokens->data[k - 1];
+                def_doc_emit(st, first, source + last->start + last->length, ";");
+            }
+            return end;
+        }
+    }
+    // A variable (or a forward declaration).
+    size_t end = def_doc_semicolon(st, i);
+    if (is_static || type_decl || j == head) return end;
+    if (def_is(source, stop, "=")) {
+        const SyntaxToken *last = &tokens->data[j - 1];
+        const char *value_end = source + tokens->data[end].start;
+        const char *value = source + stop->start;
+        int multiline = 0;
+        for (const char *p = value; p < value_end; p++) if (*p == '\n') multiline = 1;
+        if (is_const && !multiline) def_doc_emit(st, first, value_end, ";");
+        else def_doc_emit(st, first, source + last->start + last->length, ";");
+    } else if (def_is(source, &tokens->data[end], ";") && end > head) {
+        def_doc_emit(st, first, source + tokens->data[end].start, ";");
+    }
+    return end;
+}
+
+// The exported declarations of a file, with their doc comments, as Z source
+// the language server can read back: function and method signatures, types
+// with their bodies, typedefs, properties, globals, `#Xdefine` macros, re-exports
+// and the `generic<...>` blocks around them. With `all` unset only documented
+// declarations are written.
+static void def_doc_scan(const char *source, DefBuf *out, int all) {
+    vec::Vec<SyntaxToken> tokens = def_tokens(source);
+    DefDocState st = {};
+    st.source = source;
+    st.tokens = &tokens;
+    st.out = out;
+    st.all = all;
+    st.frames = vec::Vec<DefDocFrame>::new();
+    st.seen = vec::Vec<char *>::new();
+    st.scanned = source;
+    size_t i = 0;
+    while (i < tokens.length) {
+        const SyntaxToken *t = &tokens.data[i];
+        def_doc_sections(&st, source + t->start);
+        if (t->directive_id) {
+            size_t last = i;
+            while (last + 1 < tokens.length && tokens.data[last + 1].directive_id == t->directive_id) last++;
+            if (i + 2 <= last && def_is(source, t, "#") && def_is(source, &tokens.data[i + 1], "Xdefine") &&
+                tokens.data[i + 2].kind == 3) {
+                const char *end = source + tokens.data[last].start + tokens.data[last].length;
+                while (*end && *end != '\n') end++;
+                def_doc_emit(&st, t, end, "");
+            }
+            i = last + 1;
+        } else if (def_is(source, t, "}")) {
+            if (st.frames.length) {
+                st.frames.length--;
+                if (st.frames.data[st.frames.length].opened) {
+                    if (out->len >= 2 && out->data[out->len - 1] == '\n' && out->data[out->len - 2] == '\n') {
+                        out->data[--out->len] = 0;
+                    }
+                    def_doc_indent(&st, st.frames.length);
+                    dbuf_push(out, "}\n\n");
+                }
+            }
+            i++;
+        } else if (def_is(source, t, "generic")) {
+            size_t open = i;
+            while (open < tokens.length && !def_is(source, &tokens.data[open], "{")) open++;
+            if (open >= tokens.length) break;
+            const SyntaxToken *last = &tokens.data[open - 1];
+            DefDocFrame frame = {source + t->start, last->start + last->length - t->start, 0};
+            st.frames.push(frame);
+            i = open + 1;
+        } else if (def_is(source, t, "cextern") || def_is(source, t, "test")) {
+            size_t open = i;
+            while (open < tokens.length && !def_is(source, &tokens.data[open], "{") &&
+                   !def_is(source, &tokens.data[open], ";")) open++;
+            if (open >= tokens.length) break;
+            i = (def_is(source, &tokens.data[open], "{") ? def_doc_match(&st, open, "{", "}") : open) + 1;
+        } else if (def_is(source, t, "export") && i + 1 < tokens.length &&
+                   def_is(source, &tokens.data[i + 1], "import")) {
+            size_t end = def_doc_semicolon(&st, i);
+            def_doc_emit(&st, t, source + tokens.data[end].start, ";");
+            i = end + 1;
+        } else if (def_is(source, t, "import") || def_is(source, t, "cdep") || def_is(source, t, "ns") ||
+                   def_is(source, t, "using") || def_is(source, t, ";") ||
+                   (def_is(source, t, "export") && i + 1 < tokens.length &&
+                    def_is(source, &tokens.data[i + 1], "cdep"))) {
+            i = def_doc_semicolon(&st, i) + 1;
+        } else {
+            i = def_doc_statement(&st, i) + 1;
+        }
+        if (i > 0 && i <= tokens.length) {
+            const SyntaxToken *done = &tokens.data[i - 1];
+            const char *after = source + done->start + done->length;
+            if (after > st.scanned) st.scanned = after;
+        }
+    }
+    for (size_t k = 0; k < st.seen.length; k++) z::free(st.seen.data[k]);
+    st.seen.free();
+    st.frames.free();
+    tokens.free();
+}
+
+// Documented declarations per module; with `all`, every exported declaration
+// (the docs of built dependencies).
 static vec::Vec<InstallDoc> collect_docs(const ProjectConfig *cfg, int all) {
     vec::Vec<InstallDoc> docs = vec::Vec<InstallDoc>::new();
     if (string::cmp(cfg->target, "exe") == 0) return docs;
@@ -1344,7 +1615,7 @@ static vec::Vec<InstallDoc> collect_docs(const ProjectConfig *cfg, int all) {
     for (size_t i = 0; i < ws.files.length; i++) {
         const DefFile *file = &ws.files.data[i];
         DefBuf declarations = {};
-        def_scan(file->text, null, 0, null, &declarations, all);
+        def_doc_scan(file->text, &declarations, all);
         if (!declarations.len) continue;
         size_t pos = 0;
         while (pos < docs.length && string::cmp(docs.data[pos].module, file->ns) != 0) pos++;
@@ -1382,6 +1653,57 @@ int write_project_docs(const ProjectConfig *cfg) {
     }
     docs.free();
     return ok;
+}
+
+// `zc doc`: writes the API docs of every module of a library project to
+// `dir`/<namespace>.z (`::` as `.`) without building it, removing other `.z`
+// files there. Returns the number of modules written, or -1 on failure.
+int write_docs_dir(const ProjectConfig *cfg, const char *dir) {
+    vec::Vec<InstallDoc> docs = collect_docs(cfg, 1);
+    int count = fs::mkdir_all(dir).error ? -1 : 0;
+    vec::Vec<char *> written = vec::Vec<char *>::new();
+    for (size_t i = 0; count >= 0 && i < docs.length; i++) {
+        DefBuf path = {};
+        dbuf_push(&path, dir);
+        dbuf_push(&path, "/");
+        for (const char *p = docs.data[i].module; *p; p++) {
+            if (p[0] == ':' && p[1] == ':') {
+                dbuf_push(&path, ".");
+                p++;
+            } else {
+                dbuf_push_n(&path, p, 1);
+            }
+        }
+        dbuf_push(&path, ".z");
+        if (fs::write(path.data, docs.data[i].text).error) count = -1;
+        else count++;
+        written.push(path.data);
+    }
+    result<vec::Vec<char *>> names = fs::list(dir);
+    if (count >= 0 && !names.error) {
+        for (size_t i = 0; i < names.val.length; i++) {
+            const char *name = names.val.data[i];
+            size_t len = string::len(name);
+            if (len < 2 || string::cmp(name + len - 2, ".z") != 0) continue;
+            DefBuf path = {};
+            dbuf_push(&path, dir);
+            dbuf_push(&path, "/");
+            dbuf_push(&path, name);
+            int current = 0;
+            for (size_t k = 0; !current && k < written.length; k++) current = string::cmp(path.data, written.data[k]) == 0;
+            if (!current) fs::remove(path.data);
+            z::free(path.data);
+        }
+    }
+    if (!names.error) fs::free_list(&names.val);
+    for (size_t i = 0; i < written.length; i++) z::free(written.data[i]);
+    written.free();
+    for (size_t i = 0; i < docs.length; i++) {
+        z::free(docs.data[i].module);
+        z::free(docs.data[i].text);
+    }
+    docs.free();
+    return count;
 }
 
 // Parameters and block-scoped variables visible at token `cursor`.

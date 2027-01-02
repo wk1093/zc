@@ -31,11 +31,11 @@ sudo ./build/zc install zstd
 sudo ./build/zc install .
 ```
 
-By default this puts the compiler in `/usr/local/bin` and the standard library in
-`/usr/local/lib/z`. Make sure `/usr/local/bin` is on your `PATH`. Projects without explicit
-`lib_dirs` use the standard library next to the installed compiler. `install .` alone
-installs only the compiler. To install without `sudo`, pass `--prefix="$HOME/.local"` to
-both commands and put `$HOME/.local/bin` on your `PATH`.
+Under `sudo` (or as root) this puts the compiler in `/usr/local/bin` and the standard library in
+`/usr/local/lib/z`. Without `sudo`, the default prefix is `~/.local` instead (`~/.local/bin` and
+`~/.local/lib/z`). Make sure the `bin` directory is on your `PATH`; `zc install` prints a note when
+it isn't. Projects without explicit `lib_dirs` use the standard library next to the installed
+compiler. `install .` alone installs only the compiler.
 
 ### Prebuilt nightly
 
@@ -119,13 +119,14 @@ zc [-C dir] <command> [args]
 | `build [project.zproj\|dir]` | Build a project (default: `.`). |
 | `run [project.zproj\|dir] [-- args...]` | Build, then run the executable. Put compiler flags before `--`; everything after it is passed to the executable. For `lib`/`dylib` targets it only builds (with a warning) and rejects executable arguments. Reports `executable exited with a non-zero status.` and exits 1 if the program fails. |
 | `test [project] [--no-run] [filter...]` | Build the project's `test` blocks and run them ([Testing](./testing.md)). Exits 1 if a test fails. |
-| `install [project] [--prefix=P] [--destdir=D] [dir]` | Resolves declared `[deps]`, builds the project, installs it, and prints every installed path. Libraries go into `D P/lib/z` with their interfaces and API docs; a generic `lib` installs both variants. Executables go into `D P/bin`. Dependencies are prepared in the package cache, not installed into the prefix. `P` defaults to `$ZC_PREFIX`, else `/usr/local`. With `dir`, everything goes into that one directory. The installed files are recorded in `lib/z/.installed/<output>.files`. Under `sudo`, it first runs `zc build` as `$SUDO_USER` and installs what that build produced ([details](./build-system.md#install)). |
+| `install [project] [--prefix=P] [--destdir=D] [dir]` | Resolves declared `[deps]`, builds the project, installs it, and prints every installed path. Libraries go into `D P/lib/z` with their interfaces and API docs; a generic `lib` installs both variants. Executables go into `D P/bin`. Dependencies are prepared in the package cache, not installed into the prefix. `P` defaults to `$ZC_PREFIX`, else `/usr/local` as root (including `sudo`), else `~/.local`. With `dir`, everything goes into that one directory. The installed files are recorded in `lib/z/.installed/<output>.files`. Under `sudo`, it first runs `zc build` as `$SUDO_USER` and installs what that build produced ([details](./build-system.md#install)). `install z:NAME[@REQ]` installs a registry package instead of a local project ([details](./registry.md#installing-packages)). |
 | `uninstall [project\|name] [--prefix=P] [--destdir=D] [dir]` | Remove the files a previous `install` wrote. |
 | `add NAME[@REQ] [--path=DIR\|--git=URL[#rev]] [--registry=R] [--project=P]` | Add a [package dependency](./registry.md) to `[deps]` and update `zc.lock`. |
 | `update [NAME...] [--project=P]` | Re-resolve dependencies ignoring `zc.lock` (all of them, or just NAMEs). |
-| `fetch [project]` | Download and build every dependency. |
+| `fetch [project]` | Download and build every dependency. `fetch z:NAME[@REQ]` downloads a registry package and prints its directory. |
 | `package [project]` | Build `<out>/pkg/NAME-VERSION.zpkg` from a `lib`/`dylib` project. |
 | `publish [project] [--registry=R]` | Package the project and add it to a local registry. |
+| `doc [project] [--dir=DIR]` | Write a library's [API docs](./build-system.md#api-docs) (the `--emit-docs` files) to `DIR` without building it (default: `<out>/doc/<output>/`). |
 | `translate <file.z>` | Translate one Z file to C on standard output. |
 | `lsp [--stdio]` | Start the [language server](./tooling.md) on standard I/O. |
 | `bindgen <config.zgen> [--stdout]` | Generate Z bindings from C headers ([C Interop](./c-interop.md#bindgen)). |
@@ -150,7 +151,7 @@ These options are accepted by `build`, `run`, `test`, `install`, `fetch`, `packa
 | `--emit-llvm` | Use the `llvm` backend and keep `build/obj/<file>.ll`. Conflicts with other `--backend` values. |
 | `--triple=<target>` | Cross-compile for a target triple (see [Build System](./build-system.md#cross-compiling)). |
 | `--emit-zir` | Keep `build/obj/<file>.zir`. |
-| `--emit-docs` | For libraries, write API docs to `build/doc/<output>/` for the language server. Always on for `[deps]` builds. |
+| `--emit-docs` | For libraries, write [API docs](./build-system.md#api-docs) to `build/doc/<output>/` for the language server. Always on for `[deps]` builds. |
 | `-j N`, `-jN`, `--jobs=N` | Build up to `N` modules at once. Default: one per CPU core; `-j1` builds in a single process. |
 
 Options may appear before or after the project argument; unknown `--` options are errors.
@@ -170,8 +171,8 @@ keeps the same C in `build/obj/<file>.zir.c`.
 | Variable | Effect |
 |---|---|
 | `CC` | C compiler override when neither `--cc` nor `[build] cc` is set. |
-| `ZC_DYLIB_DIR` | Default for `dylib_dirs` (default `/usr/local/lib/z,/usr/lib/z`), and `zc install`'s library directory when no `--prefix` is given. |
-| `ZC_PREFIX` | Default `zc install` prefix (default `/usr/local`). |
+| `ZC_DYLIB_DIR` | Default for `dylib_dirs` (default `~/.local/lib/z,/usr/local/lib/z,/usr/lib/z`), and `zc install`'s library directory when no `--prefix` is given. |
+| `ZC_PREFIX` | Default `zc install` prefix (default `/usr/local` as root, else `~/.local`). |
 | `ZC_LIB_DIR` | Default `lib_dirs` (the bundled standard library). |
 | `ZC_REGISTRY` | URL or directory of the `default` package registry (built in: https://github.com/wk1093/zregistry.git). |
 | `ZC_CONFIG` | Directory holding the `registries` file (default `~/.config/z`). |

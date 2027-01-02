@@ -1108,18 +1108,39 @@ const char *find_compiler() {
     return "gcc";
 }
 
+// ~/.local (null without $HOME).
+static const char *user_prefix() {
+    static char *prefix = null;
+    if (!prefix) {
+        const char *home = io::env("HOME");
+        if (!home || !*home) return null;
+        prefix = string::concat(home, "/.local");
+    }
+    return prefix;
+}
+
 // Default search directories (csv) for installed Z libraries: $ZC_DYLIB_DIR,
-// else /usr/local/lib/z and /usr/lib/z. Each holds lib<name>.so / lib<name>.a
-// plus sym/<namespace>.sym (older installs put the .sym files at the root).
+// else ~/.local/lib/z, /usr/local/lib/z and /usr/lib/z. Each holds lib<name>.so /
+// lib<name>.a plus sym/<namespace>.sym (older installs put the .sym files at the root).
 const char *default_dylib_dirs() {
     const char *dir = io::env("ZC_DYLIB_DIR");
     if (dir && *dir) return dir;
-    return "/usr/local/lib/z,/usr/lib/z";
+    static char *dirs = null;
+    if (!dirs) {
+        const char *user = user_prefix();
+        dirs = user ? string::concat(user, "/lib/z,/usr/local/lib/z,/usr/lib/z") : string::dup("/usr/local/lib/z,/usr/lib/z");
+    }
+    return dirs;
 }
 
-// Default `zc install` prefix: $ZC_PREFIX, else /usr/local.
+// Default `zc install` prefix: $ZC_PREFIX, else /usr/local as root (`sudo zc install`),
+// else ~/.local.
 const char *default_install_prefix() {
     const char *p = io::env("ZC_PREFIX");
     if (p && *p) return p;
-    return "/usr/local";
+#ifndef _WIN32
+    if (c::geteuid() == 0) return "/usr/local";
+#endif
+    const char *user = user_prefix();
+    return user ? user : "/usr/local";
 }

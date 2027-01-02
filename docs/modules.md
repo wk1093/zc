@@ -157,7 +157,7 @@ When resolving `import` declarations for modules outside the project, `zc` searc
 
 1. each `lib_dirs` entry, its `sym/` and `_gen/` subdirectories, and the metadata embedded in
    `.a` archives found there;
-2. each `dylib_dirs` entry (default `$ZC_DYLIB_DIR`, else `/usr/local/lib/z` and `/usr/lib/z`) and
+2. each `dylib_dirs` entry (default `$ZC_DYLIB_DIR`, else `~/.local/lib/z`, `/usr/local/lib/z` and `/usr/lib/z`) and
    its `sym/` subdirectory, for installed `.sym` files and `lib*.so`/`lib*.a` files;
 3. the directories of the project's [package dependencies](./registry.md), which are added to
    `lib_dirs`.

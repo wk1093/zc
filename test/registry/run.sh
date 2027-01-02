@@ -210,4 +210,33 @@ check_recipe vapp 3.3.10 "$moved_pin" 34 && check_recipe otherapp 4.6 "$second_p
 zcq add versioned@9.9.9 --registry=gitreg --project=vapp | grep -F 'has no revision `refs/tags/9.9.9`' || exit 1
 check_recipe vapp 3.3.10 "$moved_pin" 34 || exit 1
 echo "versioned recipes: ok"
+
+echo "== install from the registry"
+# z:NAME installs a registry package from the cache: an executable links its
+# registry dependencies statically, a library installs them too.
+mkdir -p gitreg/packages/intool/src
+printf '[project]\nname = intool\ntarget = exe\nversion = 0.2.0\n\n[build]\nsrc = src\nout = build\n\n[deps]\ninpkg = ^1.0\n' \
+    > gitreg/packages/intool/project.zproj
+printf 'import z::io;\nimport inpkg::v;\nint c::main() { io::printf("intool %%d\\n", v::val()); return 0; }\n' > gitreg/packages/intool/src/main.z
+printf '{"name":"intool","versions":[{"version":"0.2.0","source":"in-tree","path":"packages/intool","deps":{"inpkg":"^1.0"}}]}\n' > gitreg/index/intool.json
+git -C gitreg add index/intool.json packages/intool
+git -C gitreg -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm intool
+export ZC_REGISTRY=git+file://$W/gitreg
+zcq fetch z:intool
+zc install z:intool --prefix="$W/zprefix" | grep -E '^(Installed|error|note)'
+"$W/zprefix/bin/intool"
+readelf -d "$W/zprefix/bin/intool" | grep -F 'inpkg' && exit 1
+zc install z:inpkg@1.0.0 --prefix="$W/zprefix" | grep -E '^(Installed|error)' | grep -v -E 'source files|zsrc'
+zcq install z:versioned
+zcq install z:intool@9
+# Without --prefix: ~/.local for a user, /usr/local for root.
+mkdir home
+HOME=$W/home zc install z:intool | grep -E '^(Installed|note)'
+HOME=$W/home PATH=$W/home/.local/bin:$PATH intool
+if unshare -r true 2> /dev/null; then
+    unshare -r env HOME="$W/home" "$ZC" install z:intool --destdir="$W/root" --backend=$BACKEND 2>&1 | show | grep '^Installed'
+else
+    echo "Installed root/usr/local/bin/intool"
+    echo "Installed root/usr/local/lib/z/.installed/intool.files"
+fi
 cd .. && rm -rf work

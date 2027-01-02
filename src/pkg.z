@@ -2370,8 +2370,8 @@ static char *lock_text(Ctx *x, vec::Vec<Pkg *> *pkgs) {
 static void ctx_init(Ctx *x, const ProjectConfig *cfg) {
     x->root = cfg;
     x->cache = cache_root();
-    x->triple = cfg->triple ? string::dup(cfg->triple) : llvmobj::host_triple();
-    x->lock_path = join(cfg->base_dir, "zc.lock");
+    x->triple = cfg && cfg->triple ? string::dup(cfg->triple) : llvmobj::host_triple();
+    x->lock_path = cfg ? join(cfg->base_dir, "zc.lock") : string::dup("");
     x->indexes = vec::Vec<Index>::new();
     x->git_regs = vec::Vec<GitReg>::new();
     x->locked = vec::Vec<char *>::new();
@@ -2859,6 +2859,44 @@ result<char *> add(ProjectConfig *cfg, const char *what, const char *path, const
     char *msg = fmt_str("{} = {}", name, spec);
     z::free(name); z::free(spec); if (req) z::free(req);
     return ok(msg);
+}
+
+// `zc install z:NAME[@REQ]`: the project directory of a registry package (the
+// newest version matching REQ, else the newest) in the package cache, fetched
+// or checked out if needed. Progress goes to stderr unless `quiet`.
+result<char *> locate(const char *what, int quiet) {
+    char *name = string::dup(what);
+    defer z::free(name);
+    char *at = string::chr(name, '@');
+    if (at) *at = '\0';
+    const char *req = at ? at + 1 : "*";
+    if (!*name) return err(string::dup("missing package name"));
+    Req r;
+    r.name = name;
+    r.from = (char *)"the command line";
+    r.generics = null;
+    char *error = null;
+    if (!spec_parse(*req ? req : "*", ".", &r.spec, &error)) return err(fmt_str("{}: {}", what, error));
+    defer spec_free(&r.spec);
+    if (r.spec.kind != DEP_REGISTRY) return err(fmt_str("{}: expected z:NAME or z:NAME@VERSION", what));
+    Ctx x;
+    ctx_init(&x, null);
+    defer ctx_free(&x);
+    x.quiet = 1;
+    if (!quiet) io::eprintf("    Resolving %s from registry `%s`\n", name, r.spec.registry ? r.spec.registry : "default");
+    vec::Vec<Req *> reqs = vec::Vec<Req *>::new();
+    defer reqs.free();
+    reqs.push(&r);
+    result<Pkg *> pr = pick(&x, name, &reqs, null);
+    if (pr.error) return err(pr.errmsg);
+    Pkg *p = pr.val;
+    defer pkg_free(p);
+    if (p->versioned) {
+        return err(fmt_str("`{}` is a versioned recipe that is only built as a dependency; add it with `zc add {}`", name, name));
+    }
+    if (!quiet) io::eprintf("    Found %s %s (%s)\n", p->name, p->version, p->source);
+    if (p->kind != DEP_REGISTRY) return ok(string::dup(p->src_dir));
+    return fetch_registry(&x, p);
 }
 
 // ---- zc package / zc publish ----

@@ -120,3 +120,27 @@ Added versioned = { version = "4.6", registry = "gitreg" }
 Resolved 1 package(s); zc.lock is up to date
 error: dependency versioned 9.9.9: [clib.native]: upstream has no revision `refs/tags/9.9.9`
 versioned recipes: ok
+== install from the registry
+    Resolving intool from registry `default`
+    Found intool 0.2.0 (registry+default+in-tree#HASH)
+cache/git/intool-HASH/packages/intool
+Installed zprefix/bin/intool
+Installed zprefix/lib/z/.installed/intool.files
+note: zprefix/bin is not on your PATH; add it to run intool by name
+intool 20
+Installed zprefix/lib/z/libinpkg.so
+Installed zprefix/lib/z/libinpkg.a
+Installed zprefix/lib/z/sym/inpkg.v.sym
+Installed zprefix/lib/z/.installed/inpkg.files
+    Resolving versioned from registry `default`
+error: `versioned` is a versioned recipe that is only built as a dependency; add it with `zc add versioned`
+    Resolving intool from registry `default`
+error: no version of `intool` satisfies every requirement:
+    the command line requires intool 9
+    (available: 0.2.0)
+Installed home/.local/bin/intool
+Installed home/.local/lib/z/.installed/intool.files
+note: home/.local/bin is not on your PATH; add it to run intool by name
+intool 20
+Installed root/usr/local/bin/intool
+Installed root/usr/local/lib/z/.installed/intool.files

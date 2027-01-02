@@ -12,17 +12,20 @@ For Rust interop examples, see [Rust crates](examples/rust-crates/README.md), wh
 
 The docs are published at <https://wklab.net/zc/> from `master` by CI.
 
-Build or preview the docs from the repository root with Python 3 and pip:
+The site is built from `docs/` by [docgen](https://github.com/wk1093/zregistry/tree/main/packages/docgen),
+a Z program from the package registry; `docs/site.toml` holds its configuration (title,
+navigation, the standard library API reference). Build it from the repository root with a
+built `zc`:
 
 ```sh
-python3 -m venv build/docs-venv
-build/docs-venv/bin/python -m pip install -r requirements-docs.txt
-build/docs-venv/bin/python -m mkdocs build --strict
-build/docs-venv/bin/python -m mkdocs serve
+git clone https://github.com/wk1093/zregistry.git build/zregistry
+build/zc build build/zregistry/packages/docgen
+build/zregistry/packages/docgen/build/docgen --zc build/zc --strict
+python3 -m http.server -d build/docs 8000    # preview at http://127.0.0.1:8000/
 ```
 
-The static site is written to `build/docs/`. `serve` previews it at <http://127.0.0.1:8000/>
-with live reload. CI also builds the site and attaches it as the `docs-site` artifact.
+The static site is written to `build/docs/`. `--strict` fails on broken links. CI also builds
+the site and attaches it as the `github-pages` artifact.
 
 ## The Problem It Solves
 

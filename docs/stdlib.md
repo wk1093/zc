@@ -5,7 +5,7 @@ The standard library lives in `zstd/` in the repository. It is a regular Z proje
 
 ```sh
 zc build zstd        # -> zstd/build/libzlang.so by default
-zc install zstd --prefix="$HOME/.local"  # installs libzlang.so and libzlang.a
+zc install zstd      # installs libzlang.so and libzlang.a into ~/.local/lib/z (/usr/local under sudo)
 ```
 
 To use it, add its build directory to `lib_dirs`:

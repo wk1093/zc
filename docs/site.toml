@@ -1,0 +1,61 @@
+# The documentation website, built by docgen (zregistry/packages/docgen):
+#
+#   docgen --config docs/site.toml --zc build/zc
+#
+# Paths are relative to this file. Every Markdown file under docs/ becomes a page
+# (`syntax.md` -> `syntax/`, `README.md` -> the home page); other files are copied as is.
+
+[site]
+name = "Z Language"
+description = "Documentation for Z, a headerless, C-compatible systems programming language."
+url = "https://wklab.net/zc/"
+repo = "https://github.com/wk1093/zc"
+edit = "https://github.com/wk1093/zc/edit/master/docs/"
+logo = "assets/z.svg"
+favicon = "assets/z.svg"
+out = "../build/docs"
+
+[[nav]]
+title = "Overview"
+page = "README.md"
+
+[[nav]]
+title = "Getting Started"
+page = "getting-started.md"
+
+[[nav]]
+title = "Language"
+pages = [
+    { title = "Syntax", page = "syntax.md" },
+    { title = "Modules", page = "modules.md" },
+    { title = "Types", page = "types.md" },
+    { title = "Functions", page = "functions.md" },
+    { title = "Typed Variadics", page = "variadics.md" },
+    { title = "Macros", page = "macros.md" },
+    { title = "Error Handling", page = "error-handling.md" },
+    { title = "C Interop", page = "c-interop.md" },
+    { title = "ABI", page = "abi.md" },
+]
+
+[[nav]]
+title = "Libraries"
+pages = [
+    { title = "Standard Library", page = "stdlib.md" },
+    { title = "Serialization", page = "serialization.md" },
+]
+
+[[nav]]
+title = "Tooling"
+pages = [
+    { title = "Build System", page = "build-system.md" },
+    { title = "Testing", page = "testing.md" },
+    { title = "Diagnostics", page = "diagnostics.md" },
+    { title = "Editor and CLI Tools", page = "tooling.md" },
+    { title = "Packages and Registries", page = "registry.md" },
+]
+
+# Reference pages generated from the standard library's sources with `zc doc`.
+[[api]]
+title = "Standard Library API"
+project = "../zstd"
+url = "api/"

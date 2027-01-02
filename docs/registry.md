@@ -346,6 +346,8 @@ commit and any Git `[clib]` commits (`clib_commits`, in declaration order).
 | `zc add-c NAME --git=URL[#rev]` | declare a `[clib.NAME]` C library, build it and write `src/NAME.zgen` (see [C libraries](./build-system.md#clibname-c-libraries)) |
 | `zc update [NAME...]` | re-resolve ignoring the lock (for every package or `[clib]` pin, or just NAMEs) and rewrite `zc.lock` |
 | `zc fetch [project]` | download and build every dependency (later builds work offline) |
+| `zc fetch z:NAME[@REQ]` | download a registry package into the cache and print its directory |
+| `zc install z:NAME[@REQ]` | build and install a registry package (see [below](#installing-packages)) |
 | `zc package [project]` | build and write `<out>/pkg/NAME-VERSION.zpkg`, printing its SHA-256 |
 | `zc publish [project] [--registry=R]` | package, copy the archive into a local registry and add its index entry |
 
@@ -361,13 +363,33 @@ files.
 
 ## Relationship to `zc install`
 
-`zc install` copies a library into a system prefix (`/usr/local/lib/z` with `sym/`, found through
+`zc install` copies a library into a prefix (`/usr/local/lib/z` or `~/.local/lib/z` with `sym/`, found through
 the default `dylib_dirs`) for every project on the machine. It stays the low-level mechanism for
 system-wide libraries. Packages are per project, pinned by `zc.lock`, and never written outside
 the cache. A project can opt in to installing its
 dependencies with it through `[install] deps = true` (see
 [`[install]`](./build-system.md#install)). `zc install` reuses what the last `zc build` resolved,
 so `zc build && sudo zc install` never resolves or fetches packages as root.
+
+### Installing packages
+
+`zc install z:NAME[@REQ]` installs a package straight from the registries, without a project
+that depends on it:
+
+```sh
+zc install z:docgen            # the newest version, into ~/.local
+zc install z:markdown@^0.1     # a library and its dependencies
+sudo zc install z:regsite      # into /usr/local
+```
+
+zc resolves `NAME` like a dependency (same registries and version requirements), fetches it
+into the cache and builds it there. An executable links its registry dependencies statically,
+so it keeps working when the cache is cleared. A library installs its dependencies along with
+it (as with `[install] deps = true`). Under `sudo`, the package is fetched and built as
+`$SUDO_USER`, and root only copies the files. Versioned recipes such as `glfw` can only be used
+as dependencies. `zc uninstall NAME` removes the package again.
+
+`zc fetch z:NAME[@REQ]` stops after fetching and prints the package's directory in the cache.
 
 ## Not implemented yet
 

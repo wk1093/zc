@@ -33,9 +33,10 @@ static void print_usage() {
         "  run [project] [-- args...]  build a project then run its executable\n"
         "  test [project] [filter...]  build the project's test blocks and run them\n"
         "                              (--no-run: only build build/test/<output>-test)\n"
-        "  install [project] [--prefix=P] [--destdir=D] [dir]\n"
+        "  install [project|z:NAME[@REQ]] [--prefix=P] [--destdir=D] [dir]\n"
         "                              build and install libraries into P/lib/z or an exe\n"
-        "                              into P/bin (default P: $ZC_PREFIX, else /usr/local)\n"
+        "                              into P/bin (default P: $ZC_PREFIX, else /usr/local as\n"
+        "                              root, else ~/.local); z:NAME installs a registry package\n"
         "                              (--target=T: non-host triples go to P/lib/z/T;\n"
         "                              under sudo it builds as $SUDO_USER first)\n"
         "  uninstall [project|name] [--prefix=P] [--destdir=D] [--target=T|all] [dir]\n"
@@ -49,7 +50,10 @@ static void print_usage() {
         "              [--header=a.h,b.h] add a [clib.NAME] C library, build it and write src/NAME.zgen\n"
         "  update [NAME...]            re-resolve dependencies (all, or NAMEs) ignoring zc.lock\n"
         "  fetch [project]             download and build every dependency\n"
+        "  fetch z:NAME[@REQ]          download a registry package's source; print its directory\n"
         "  package [project]           build OUT/pkg/NAME-VERSION.zpkg from a library project\n"
+        "  doc [project] [--dir=DIR]   write a library's API docs (the --emit-docs format) to DIR\n"
+        "                              (default: OUT/doc/<output>) without building it\n"
         "  publish [project] [--registry=R]\n"
         "                              package and add it to a local registry (default: $ZC_REGISTRY)\n"
         "  translate <file.z>          print the C backend output for one Z file (via ZIR)\n"
@@ -636,6 +640,56 @@ static int build_as_user(const char *user, const char *proj_arg, const vec::Vec<
     return 1;
 }
 
+// `sudo zc install z:NAME`: fetches the package into the cache of the user who
+// ran sudo (`zc fetch z:NAME` as them), so root's cache stays out of it.
+static char *locate_as_user(const char *user, const char *what) {
+    char *self = proc::proc_self_path();
+    if (!self) {
+        io::eprintf("error: cannot fetch %s as %s: zc's own path is unknown\n", what, user);
+        return null;
+    }
+    process::Command cmd = process::Command::new("sudo");
+    cmd.args("-u", user, "-i", "--", self, "fetch", what);
+    cmd.set_stderr(process::Stdio::STDIO_INHERIT);
+    result<process::Output> r = cmd.output();
+    cmd.free();
+    z::free(self);
+    if (r.error || !r.val.status.success()) {
+        io::eprintf("error: `zc fetch %s` as %s failed; nothing was installed\n", what, user);
+        if (!r.error) r.val.free();
+        return null;
+    }
+    // The directory is the last line (a login shell may print before it).
+    const char *out = r.val.out.cstr() ? r.val.out.cstr() : "";
+    size_t end = string::len(out);
+    while (end && (out[end - 1] == '\n' || out[end - 1] == '\r')) end--;
+    size_t start = end;
+    while (start && out[start - 1] != '\n') start--;
+    char *dir = end > start ? string::ndup(out + start, end - start) : null;
+    r.val.free();
+    if (!dir || !fs::is_dir(dir)) {
+        io::eprintf("error: `zc fetch %s` as %s did not print a package directory\n", what, user);
+        z::free(dir);
+        return null;
+    }
+    return dir;
+}
+
+// Whether `dir` is one of $PATH's entries.
+static int on_path(const char *dir) {
+    const char *path = io::env("PATH");
+    size_t n = string::len(dir);
+    while (path && *path) {
+        const char *colon = string::chr(path, ':');
+        size_t len = colon ? (size_t)(colon - path) : string::len(path);
+        size_t k = len;
+        while (k > 1 && path[k - 1] == '/') k--;
+        if (k == n && string::ncmp(path, dir, n) == 0) return 1;
+        path = colon ? colon + 1 : null;
+    }
+    return 0;
+}
+
 static int cmd_install(int argc, const char **argv) {
     vec::Vec<const char *> given = vec::Vec<const char *>::new();
     defer given.free();
@@ -647,6 +701,25 @@ static int cmd_install(int argc, const char **argv) {
     defer z::free(dirs.lib_dir);
     defer z::free(dirs.bin_dir);
     const char *proj_arg = argc > 0 ? argv[0] : ".";
+    const char *sudo_user = proc::proc_sudo_user();
+    // z:NAME[@REQ]: a registry package, from its checkout or archive in the package cache.
+    char *fetched = null;
+    defer { if (fetched) z::free(fetched); }
+    int from_registry = string::ncmp(proj_arg, "z:", 2) == 0;
+    if (from_registry) {
+        if (sudo_user) {
+            fetched = locate_as_user(sudo_user, proj_arg);
+            if (!fetched) return 1;
+        } else {
+            result<char *> dir = pkg::locate(proj_arg + 2, 0);
+            if (dir.error) {
+                diag::diag_simple("error", dir.errmsg);
+                return 1;
+            }
+            fetched = dir.val;
+        }
+        proj_arg = fetched;
+    }
     ProjectConfig *cfg = load_cli_project(proj_arg, &opts, 0);
     if (!cfg) return 1;
     defer project_config_free(cfg);
@@ -654,7 +727,17 @@ static int cmd_install(int argc, const char **argv) {
         io::eprintf("error: the C backend's output is a C package to compile with make; use `zc dist --backend=c` to archive it\n");
         return 1;
     }
-    const char *sudo_user = proc::proc_sudo_user();
+    int is_exe = string::cmp(cfg->target, "exe") == 0;
+    if (from_registry) {
+        // The cache is no place to load libraries from at run time: an executable links
+        // its registry dependencies statically, a library installs them next to itself.
+        if (is_exe && opts.link_mode == LinkMode::MODE_DEFAULT) {
+            opts.link_mode = LinkMode::MODE_STATIC;
+            cfg->link_mode = LinkMode::MODE_STATIC;
+            given.push("--static");
+        }
+        if (!is_exe) cfg->install_deps = 1;
+    }
     if (sudo_user && !build_as_user(sudo_user, proj_arg, &given, argv, argc)) return 1;
     // [install] deps = true: the dependencies' own build configs, to install them too.
     vec::Vec<ProjectConfig *> dep_cfgs = vec::Vec<ProjectConfig *>::new();
@@ -687,7 +770,12 @@ static int cmd_install(int argc, const char **argv) {
     for (size_t i = 0; i < dep_cfgs.length; i++) {
         if (!install_with_docs(dep_cfgs.data[i], &dirs)) return 1;
     }
-    return install_with_docs(cfg, &dirs) ? 0 : 1;
+    if (!install_with_docs(cfg, &dirs)) return 1;
+    if (is_exe && !dirs.explicit_dir && !on_path(dirs.bin_dir)) {
+        io::flush();
+        io::eprintf("note: %s is not on your PATH; add it to run %s by name\n", dirs.bin_dir, cfg->output ? cfg->output : cfg->name);
+    }
+    return 0;
 }
 
 // `zc uninstall [project|name] [dir] [--prefix=P] [--destdir=D]`
@@ -893,6 +981,16 @@ static int cmd_update(int argc, const char **argv) {
 
 // `zc fetch [project]`: resolve, download and build every dependency.
 static int cmd_fetch(int argc, const char **argv) {
+    if (argc == 1 && string::ncmp(argv[0], "z:", 2) == 0) {
+        result<char *> dir = pkg::locate(argv[0] + 2, 0);
+        if (dir.error) {
+            diag::diag_simple("error", dir.errmsg);
+            return 1;
+        }
+        io::printf("%s\n", dir.val);
+        z::free(dir.val);
+        return 0;
+    }
     BuildOptions opts;
     if (!parse_build_options(&argc, argv, &opts)) return 1;
     select_profile(&opts);
@@ -906,6 +1004,40 @@ static int cmd_fetch(int argc, const char **argv) {
     }
     io::printf("Fetched %d package(s)\n", r.val);
     return 0;
+}
+
+// `zc doc [project] [--dir=DIR]`: API docs from the sources, without building.
+static int cmd_doc(int argc, const char **argv) {
+    const char *dir = null;
+    int kept = 0;
+    for (int i = 0; i < argc; i++) {
+        if (string::ncmp(argv[i], "--dir=", 6) == 0 && argv[i][6]) dir = argv[i] + 6;
+        else argv[kept++] = argv[i];
+    }
+    argc = kept;
+    BuildOptions opts;
+    if (!parse_build_options(&argc, argv, &opts)) return 1;
+    select_profile(&opts);
+    ProjectConfig *cfg = load_cli_project(argc > 0 ? argv[0] : ".", &opts, 0);
+    if (!cfg) return 1;
+    if (string::cmp(cfg->target, "exe") == 0) {
+        io::eprintf("error: zc doc: '%s' is an executable project; only libraries have API docs\n", cfg->name);
+        project_config_free(cfg);
+        return 1;
+    }
+    char *fallback = null;
+    if (!dir) {
+        char *base = string::concat(cfg->out_dir, "/doc/");
+        fallback = string::concat(base, cfg->output);
+        z::free(base);
+        dir = fallback;
+    }
+    int count = definition::write_docs_dir(cfg, dir);
+    if (count < 0) io::eprintf("error: zc doc: cannot write %s\n", dir);
+    else io::printf("Wrote %d module(s) to %s\n", count, dir);
+    if (fallback) z::free(fallback);
+    project_config_free(cfg);
+    return count < 0 ? 1 : 0;
 }
 
 // `zc package [project]`
@@ -1361,6 +1493,7 @@ static int run_command(const char *cmd, int sub_argc, const char **sub_argv) {
     if (string::cmp(cmd, "update") == 0)    return cmd_update(sub_argc, sub_argv);
     if (string::cmp(cmd, "fetch") == 0)     return cmd_fetch(sub_argc, sub_argv);
     if (string::cmp(cmd, "package") == 0)   return cmd_package(sub_argc, sub_argv);
+    if (string::cmp(cmd, "doc") == 0)       return cmd_doc(sub_argc, sub_argv);
     if (string::cmp(cmd, "publish") == 0)   return cmd_publish(sub_argc, sub_argv);
     if (string::cmp(cmd, "translate") == 0) return cmd_translate(sub_argc, sub_argv);
     if (string::cmp(cmd, "fmt") == 0)       return cmd_fmt(sub_argc, sub_argv);
