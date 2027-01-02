@@ -93,7 +93,7 @@ jobs:
         run: |
           ZSTD_BACKEND=native test/run.sh --backends=native --triple=aarch64-linux-gnu \
             --cc=aarch64-linux-gnu-gcc --runner="qemu-aarch64 -L /usr/aarch64-linux-gnu" \
-            --no-lsp -v
+            --no-lsp cases/ -v
   macos-build:
     # Verifies the bootstrap compiler and standard library build on macOS arm64.
     runs-on: macos-latest

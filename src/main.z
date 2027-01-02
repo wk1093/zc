@@ -85,6 +85,7 @@ static void print_usage() {
         "  --dynamic                   build/link shared variants, falling back to archives with a warning\n"
         "  --force-static              require static variants of every library; fully static executable\n"
         "  --force-dynamic             never link anything statically\n"
+        "  --sanitize=<list>           pass -fsanitize=<list> (e.g. address,undefined) + -g to C compiler/linker\n"
         "  --release, --debug          build profile: [profile.release] (-O2, the default) or\n"
         "                              [profile.debug] (-O0) settings\n"
         "  -O0 .. -O3, -Os, -Ofast     optimization level (default: from cflags, else the profile's); also\n"
@@ -103,6 +104,7 @@ struct BuildOptions {
     int emit_docs;
     int jobs;
     const char *opt;
+    const char *sanitize;
     LinkMode link_mode;
     int profile;        // -1 unset, 0 --debug, 1 --release
     const char *out_dir;   // --out-dir: replaces [build] out
@@ -133,6 +135,7 @@ static int parse_build_options(int *argc, const char **argv, BuildOptions *opts)
     opts->emit_docs = 0;
     opts->jobs = 0;
     opts->opt = null;
+    opts->sanitize = null;
     opts->link_mode = LinkMode::MODE_DEFAULT;
     opts->profile = -1;
     opts->out_dir = null;
@@ -174,6 +177,12 @@ static int parse_build_options(int *argc, const char **argv, BuildOptions *opts)
             opts->out_dir = arg + 10;
             if (!*opts->out_dir) {
                 io::eprintf("error: --out-dir needs a directory\n");
+                return 0;
+            }
+        } else if (string::ncmp(arg, "--sanitize=", 11) == 0) {
+            opts->sanitize = arg + 11;
+            if (!*opts->sanitize) {
+                io::eprintf("error: --sanitize needs a sanitizer list, e.g. address,undefined\n");
                 return 0;
             }
         } else if (string::cmp(arg, "--c-dependency") == 0) {
@@ -258,6 +267,28 @@ static void apply_build_options(ProjectConfig *cfg, const BuildOptions *opts) {
         z::free(base);
     }
     if (opts->jobs) set_build_jobs(opts->jobs);
+    if (opts->sanitize) {
+        char *fs = string::concat("-fsanitize=", opts->sanitize);
+        char **nc = (char **)z::realloc(cfg->cflags, (cfg->num_cflags + 3) * sizeof(char *));
+        if (nc) {
+            cfg->cflags = nc;
+            cfg->cflags[cfg->num_cflags++] = string::dup(fs);
+            cfg->cflags[cfg->num_cflags++] = string::dup("-fno-omit-frame-pointer");
+            cfg->cflags[cfg->num_cflags++] = string::dup("-g");
+        }
+        char **nl = (char **)z::realloc(cfg->ldflags, (cfg->num_ldflags + 1) * sizeof(char *));
+        if (nl) {
+            cfg->ldflags = nl;
+            cfg->ldflags[cfg->num_ldflags++] = fs;
+        } else {
+            z::free(fs);
+        }
+        const char *be = opts->backend ? opts->backend : cfg->backend;
+        if (!be || string::cmp(be, "native") == 0) {
+            io::eprintf("warning: --sanitize=%s does not instrument native-backend code; use --backend=c for full ASan/UBSan coverage\n",
+                        opts->sanitize);
+        }
+    }
     if (opts->backend) {
         if (cfg->backend) z::free(cfg->backend);
         cfg->backend = string::dup(opts->backend);

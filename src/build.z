@@ -2503,10 +2503,16 @@ static void cc_system_includes(const char *cc, vec::Vec<char *> *flags) {
         if (string::find(buf, "End of search list.")) break;
         if (!in_list || buf[0] != ' ') continue;
         const char *dir = buf + 1;
-        if (string::find(dir, "/lib/gcc/") || string::find(dir, "/lib/gcc-cross/")) continue;
+        char *norm = absolute_path_dup(dir);
+        const char *check = norm ? norm : dir;
+        if (string::find(check, "/lib/gcc/") || string::find(check, "/lib/gcc-cross/")) {
+            if (norm) z::free(norm);
+            continue;
+        }
         if (!found) flags->push(string::dup("-nostdlibinc"));
         found = 1;
-        flags->push(string::concat("-isystem", dir));
+        flags->push(string::concat("-isystem", check));
+        if (norm) z::free(norm);
     }
     io::pclose(pipe);
 }

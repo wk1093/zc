@@ -2967,6 +2967,13 @@ result<char *> package(ProjectConfig *cfg) {
         meta.pushf("{}\"{}\"", ncd++ ? ", " : "", cfg->libs[i] + 2);
     }
     meta.push("]\n");
+    if (cfg->clibs.length > 0) {
+        meta.push("clibs = [");
+        for (size_t i = 0; i < cfg->clibs.length; i++) {
+            meta.pushf("{}\"{}\"", i ? ", " : "", cfg->clibs.data[i].name);
+        }
+        meta.push("]\n");
+    }
     meta.pushf("targets = [\"{}\"]\n", triple);
     char *meta_path = join(stage, "zpkg.toml");
     fs::write(meta_path, meta.cstr());

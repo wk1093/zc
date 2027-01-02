@@ -7,7 +7,11 @@ CFLAGS ?= -O1
 # The generated C assumes wrapping signed arithmetic and no type-based alias analysis;
 # it declares C functions with ZIR's types, which compilers may warn about.
 ZFLAGS ?= -w -fwrapv -fno-strict-aliasing -ffunction-sections -fdata-sections
+ifeq ($(shell uname -s),Darwin)
+LDFLAGS ?= -Wl,-dead_strip
+else
 LDFLAGS ?= -Wl,--gc-sections
+endif
 LDLIBS = \
 	-lclang \
 	-ljson-c \
