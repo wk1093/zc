@@ -827,7 +827,7 @@ error text.
 | `get_or(name, fallback)`, `has(name)` | the value or `fallback`; whether it is set |
 | `set(name, value)`, `unset(name)` | `result<void>`; a name that is empty or contains `=` is an error |
 | `vars()` | `vec::Vec<env::Var>` copy of every variable (`name`, `value`); release with `env::free_vars(&list)` |
-| `home_dir()` | `result<char *>`: `HOME`, or `USERPROFILE` on Windows |
+| `home_dir()` | `result<char *>`: `HOME` on Unix; `USERPROFILE` or `HOMEDRIVE` + `HOMEPATH` on Windows |
 | `config_dir()`, `cache_dir()` | `result<char *>`: XDG directories (`~/.config`, `~/.cache`), `~/Library/...` on macOS, `APPDATA` / `LOCALAPPDATA` on Windows |
 | `temp_dir()` | `char *`: `TMPDIR` or `/tmp`; `GetTempPath` on Windows (`fs::temp_dir` creates a fresh directory in it) |
 | `exe_path()` | `result<char *>`: absolute path of the running executable |

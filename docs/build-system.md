@@ -62,7 +62,7 @@ git = https://github.com/madler/zlib#v1.3.1
 | `out` | `build` | Output directory. |
 | `include_dirs` | — | `-I` directories (csv) for `cdep` headers. |
 | `lib_dirs` | `$ZC_LIB_DIR`, else the [standard library next to `zc`](#cross-compiling) (`../lib/z`, or `../zstd/build` for an uninstalled `build/zc` in a checkout) | Directories (csv) containing Z libraries. Archives without a library interface are treated as extra linker inputs. |
-| `dylib_dirs` | `$ZC_DYLIB_DIR`, else `~/.local/lib/z, /usr/local/lib/z, /usr/lib/z` for native builds only | Directories (csv) with installed Z libraries: `.so` + `.sym` at the root, and `zc install`'s layout (`lib*.a`/`lib*.so` + `sym/*.sym`). |
+| `dylib_dirs` | `$ZC_DYLIB_DIR`, else `~/.local/lib/z` on Windows and `~/.local/lib/z, /usr/local/lib/z, /usr/lib/z` on Unix, for native builds only | Directories (csv) with installed Z libraries: `.so` + `.sym` at the root, and `zc install`'s layout (`lib*.a`/`lib*.so` + `sym/*.sym`). |
 | `linkage` | `dynamic` for a generic library | `static` or `dynamic`: selects the variant `zc build` produces for a generic library and, when explicitly set, prefers that linkage for its dependencies. |
 | `libs` | — | Extra linker inputs (csv): paths to `.a`/`.so` files, or raw flags if they start with `-` (e.g. `-lpthread`). `-lm` is always linked, because the standard library's math modules use it. |
 | `cflags` | — | Flags (space-separated). `-D` and `-U` define macros for Z sources and `cdep` headers, `-I` and `-std=` affect how headers are read, `-O` sets the optimization level (overriding the [profile](#profiles)'s), and the `c` backend passes the rest to the C compiler. |

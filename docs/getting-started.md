@@ -37,6 +37,11 @@ Under `sudo` (or as root) this puts the compiler in `/usr/local/bin` and the sta
 it isn't. Projects without explicit `lib_dirs` use the standard library next to the installed
 compiler. `install .` alone installs only the compiler.
 
+When running `zc` on Windows, `zc install` uses `%HOME%\.local` if `HOME` is nonempty, otherwise
+`%USERPROFILE%\.local` (or `HOMEDRIVE` + `HOMEPATH` if `USERPROFILE` is unset). Add that
+prefix's `bin` directory to your **user Path** once to run installed commands. Libraries go
+under the same prefix's `lib/z`. Use `--prefix` or `ZC_PREFIX` to choose a different prefix.
+
 ### Prebuilt nightly
 
 The `nightly` workflow publishes an x86_64 Linux build of the latest commit as the
@@ -119,7 +124,7 @@ zc [-C dir] <command> [args]
 | `build [project.zproj\|dir]` | Build a project (default: `.`). |
 | `run [project.zproj\|dir] [-- args...]` | Build, then run the executable. Put compiler flags before `--`; everything after it is passed to the executable. For `lib`/`dylib` targets it only builds (with a warning) and rejects executable arguments. Reports `executable exited with a non-zero status.` and exits 1 if the program fails. |
 | `test [project] [--no-run] [filter...]` | Build the project's `test` blocks and run them ([Testing](./testing.md)). Exits 1 if a test fails. |
-| `install [project] [--prefix=P] [--destdir=D] [dir]` | Resolves declared `[deps]`, builds the project, installs it, and prints every installed path. Libraries go into `D P/lib/z` with their interfaces and API docs; a generic `lib` installs both variants. Executables go into `D P/bin`. Dependencies are prepared in the package cache, not installed into the prefix. `P` defaults to `$ZC_PREFIX`, else `/usr/local` as root (including `sudo`), else `~/.local`. With `dir`, everything goes into that one directory. The installed files are recorded in `lib/z/.installed/<output>.files`. Under `sudo`, it first runs `zc build` as `$SUDO_USER` and installs what that build produced ([details](./build-system.md#install)). `install z:NAME[@REQ]` installs a registry package instead of a local project ([details](./registry.md#installing-packages)). |
+| `install [project] [--prefix=P] [--destdir=D] [dir]` | Resolves declared `[deps]`, builds the project, installs it, and prints every installed path. Libraries go into `D P/lib/z` with their interfaces and API docs; a generic `lib` installs both variants. Executables go into `D P/bin`. Dependencies are prepared in the package cache, not installed into the prefix. `P` defaults to `$ZC_PREFIX`, else `/usr/local` as root on Unix (including `sudo`), else `~/.local`. With `dir`, everything goes into that one directory. The installed files are recorded in `lib/z/.installed/<output>.files`. Under `sudo`, it first runs `zc build` as `$SUDO_USER` and installs what that build produced ([details](./build-system.md#install)). `install z:NAME[@REQ]` installs a registry package instead of a local project ([details](./registry.md#installing-packages)). |
 | `uninstall [project\|name] [--prefix=P] [--destdir=D] [dir]` | Remove the files a previous `install` wrote. |
 | `add NAME[@REQ] [--path=DIR\|--git=URL[#rev]] [--registry=R] [--project=P]` | Add a [package dependency](./registry.md) to `[deps]` and update `zc.lock`. |
 | `update [NAME...] [--project=P]` | Re-resolve dependencies ignoring `zc.lock` (all of them, or just NAMEs). |
@@ -171,8 +176,8 @@ keeps the same C in `build/obj/<file>.zir.c`.
 | Variable | Effect |
 |---|---|
 | `CC` | C compiler override when neither `--cc` nor `[build] cc` is set. |
-| `ZC_DYLIB_DIR` | Default for `dylib_dirs` (default `~/.local/lib/z,/usr/local/lib/z,/usr/lib/z`), and `zc install`'s library directory when no `--prefix` is given. |
-| `ZC_PREFIX` | Default `zc install` prefix (default `/usr/local` as root, else `~/.local`). |
+| `ZC_DYLIB_DIR` | Default for `dylib_dirs` (`~/.local/lib/z` on Windows; also `/usr/local/lib/z` and `/usr/lib/z` on Unix), and `zc install`'s library directory when no `--prefix` is given. |
+| `ZC_PREFIX` | Default `zc install` prefix (`/usr/local` as root on Unix, else `~/.local`). |
 | `ZC_LIB_DIR` | Default `lib_dirs` (default: the standard library next to `zc`, or the checkout's `zstd/build` when running `build/zc` from the source tree). |
 | `ZC_REGISTRY` | URL or directory of the `default` package registry (built in: https://github.com/wk1093/zregistry.git). |
 | `ZC_CONFIG` | Directory holding the `registries` file (default `~/.config/z`). |

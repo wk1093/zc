@@ -423,6 +423,9 @@ static char **split_spaces(const char *s, size_t *out_count) {
 static char *resolve_path(const char *base_dir, const char *rel) {
     if (!rel || !*rel) return string::dup(base_dir);
     if (rel[0] == '/') return string::dup(rel); // already absolute
+#ifdef _WIN32
+    if (rel[0] == '\\' || (rel[1] == ':' && (rel[2] == '/' || rel[2] == '\\'))) return string::dup(rel);
+#endif
     mangle::StrBuf buf; buf.init();
     buf.push(base_dir);
     if (base_dir[string::len(base_dir)-1] != '/') buf.push_char('/');

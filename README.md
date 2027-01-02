@@ -254,7 +254,7 @@ include_dirs = include
 backend  = llvm            ; llvm | c (see Backends)
 cc       = clang           ; optional C compiler / linker driver
 lib_dirs = ../mylib/build   ; directories containing .sym / .a files
-dylib_dirs = /usr/local/lib/z ; installed libraries (default /usr/local/lib/z, /usr/lib/z)
+dylib_dirs = /usr/local/lib/z ; installed library search directories
 libs     = ../vendor/libtinyregex.a, /usr/lib/libsomething.so
 
 [deps]                      ; packages, pinned in zc.lock (docs/registry.md)
@@ -295,9 +295,9 @@ FUNCTION _ZN5mylib4math_F3addiPiiE
 
 The root of a project's output directory holds only what consumers need — the executable, the static archive, or the shared object plus its `.sym` files. Everything else (`c/`, `obj/`, `_gen/`, and `sym/` for `exe`/`lib` targets) is intermediate.
 
-Both `lib_dirs` and `dylib_dirs` are scanned for shared libraries, so pointing `lib_dirs` at another project's `build` directory is enough to link against it. `dylib_dirs` defaults to `/usr/local/lib/z` and `/usr/lib/z` (override with `$ZC_DYLIB_DIR`).
+Both `lib_dirs` and `dylib_dirs` are scanned for shared libraries, so pointing `lib_dirs` at another project's `build` directory is enough to link against it. For native builds, `dylib_dirs` defaults to `~/.local/lib/z`, plus `/usr/local/lib/z` and `/usr/lib/z` on Unix (override with `$ZC_DYLIB_DIR`).
 
-`zc install [project] [--prefix=P]` installs a library into `P/lib/z` (`lib*.a` / `lib*.so`, with the `.sym` files in `sym/`) or an executable into `P/bin`; `P` defaults to `/usr/local`. `zc uninstall` removes what it wrote.
+`zc install [project] [--prefix=P]` installs a library into `P/lib/z` (`lib*.a` / `lib*.so`, with the `.sym` files in `sym/`) or an executable into `P/bin`. The default prefix is `$ZC_PREFIX` if set, `/usr/local` as root on Unix, or `~/.local` otherwise. See [Getting Started](./docs/getting-started.md#building-zc) for the Windows home directory and `Path` setup. `zc uninstall` removes what it wrote.
 
 ### Packages
 

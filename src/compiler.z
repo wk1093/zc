@@ -9,6 +9,9 @@ import z::fs;
 import z::io;
 import z::string;
 import z::vec;
+#ifdef _WIN32
+import z::env;
+#endif
 import zc::mangle as ::;
 
 using namespace z;
@@ -1071,39 +1074,56 @@ const char *find_compiler() {
     return "gcc";
 }
 
-// ~/.local (null without $HOME).
+// ~/.local, using the Windows user profile when HOME is unset.
 static const char *user_prefix() {
     static char *prefix = null;
     if (!prefix) {
         const char *home = io::env("HOME");
+#ifdef _WIN32
+        char *profile = null;
+        defer z::free(profile);
+        if (!home || !*home) {
+            result<char *> native_home = env::home_dir();
+            if (native_home.error) return null;
+            home = profile = native_home.val;
+        }
+#endif
         if (!home || !*home) return null;
         prefix = string::concat(home, "/.local");
+#ifdef _WIN32
+        for (char *p = prefix; p && *p; p++) if (*p == '\\') *p = '/';
+#endif
     }
     return prefix;
 }
 
 // Default search directories (csv) for installed Z libraries: $ZC_DYLIB_DIR,
-// else ~/.local/lib/z, /usr/local/lib/z and /usr/lib/z. Each holds lib<name>.so /
-// lib<name>.a plus sym/<namespace>.sym (older installs put the .sym files at the root).
+// else ~/.local/lib/z, followed by /usr/local/lib/z and /usr/lib/z on Unix.
 const char *default_dylib_dirs() {
     const char *dir = io::env("ZC_DYLIB_DIR");
     if (dir && *dir) return dir;
     static char *dirs = null;
     if (!dirs) {
         const char *user = user_prefix();
+#ifdef _WIN32
+        dirs = user ? string::concat(user, "/lib/z") : string::dup("");
+#else
         dirs = user ? string::concat(user, "/lib/z,/usr/local/lib/z,/usr/lib/z") : string::dup("/usr/local/lib/z,/usr/lib/z");
+#endif
     }
     return dirs;
 }
 
 // Default `zc install` prefix: $ZC_PREFIX, else /usr/local as root (`sudo zc install`),
-// else ~/.local.
+// else ~/.local. Windows has no system fallback if the home is unknown.
 const char *default_install_prefix() {
     const char *p = io::env("ZC_PREFIX");
     if (p && *p) return p;
-#ifndef _WIN32
+#ifdef _WIN32
+    return user_prefix();
+#else
     if (c::geteuid() == 0) return "/usr/local";
-#endif
     const char *user = user_prefix();
     return user ? user : "/usr/local";
+#endif
 }

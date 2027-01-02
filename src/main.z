@@ -15,9 +15,13 @@ import zc::proc;
 import zc::dist;
 import z::process;
 import z::fs;
+import z::os;
 import z::vec;
 import z::alloc;
 cdep "stdio.h";
+#ifdef _WIN32
+cdep "string.h";
+#endif
 
 using namespace z;
 using namespace zc;
@@ -35,8 +39,9 @@ static void print_usage() {
         "                              (--no-run: only build build/test/<output>-test)\n"
         "  install [project|z:NAME[@REQ]] [--prefix=P] [--destdir=D] [dir]\n"
         "                              build and install libraries into P/lib/z or an exe\n"
-        "                              into P/bin (default P: $ZC_PREFIX, else /usr/local as\n"
-        "                              root, else ~/.local); z:NAME installs a registry package\n"
+        "                              into P/bin (default P: $ZC_PREFIX, else ~/.local,\n"
+        "                              or /usr/local as root on Unix)\n"
+        "                              z:NAME installs a registry package\n"
         "                              (--target=T: non-host triples go to P/lib/z/T;\n"
         "                              under sudo it builds as $SUDO_USER first)\n"
         "  uninstall [project|name] [--prefix=P] [--destdir=D] [--target=T|all] [dir]\n"
@@ -571,17 +576,14 @@ static int parse_install_dirs(int *argc, const char **argv, InstallDirs *out, Bu
         out->bin_dir = string::dup(explicit_dir);
         return 1;
     }
-    const char *env = io::env("ZC_DYLIB_DIR");
-    if (!prefix && env && *env) {
-        out->lib_dir = string::dup(env);
-        char *base = string::concat(default_install_prefix(), "/bin");
-        out->bin_dir = string::concat(destdir, base);
-        z::free(base);
-        return 1;
-    }
+    const char *lib_override = prefix ? null : io::env("ZC_DYLIB_DIR");
     if (!prefix) prefix = default_install_prefix();
+    if (!prefix) {
+        io::eprintf("error: cannot determine your home directory; pass --prefix or set ZC_PREFIX\n");
+        return 0;
+    }
     char *root = string::concat(destdir, prefix);
-    out->lib_dir = string::concat(root, "/lib/z");
+    out->lib_dir = lib_override && *lib_override ? string::dup(lib_override) : string::concat(root, "/lib/z");
     out->bin_dir = string::concat(root, "/bin");
     z::free(root);
     return 1;
@@ -709,14 +711,34 @@ static char *locate_as_user(const char *user, const char *what) {
 // Whether `dir` is one of $PATH's entries.
 static int on_path(const char *dir) {
     const char *path = io::env("PATH");
+    char separator = os::path_list_separator();
+#ifdef _WIN32
+    result<char *> canonical = fs::canonical(dir);
+    if (canonical.error) return 0;
+    defer z::free(canonical.val);
+#else
     size_t n = string::len(dir);
+#endif
     while (path && *path) {
-        const char *colon = string::chr(path, ':');
-        size_t len = colon ? (size_t)(colon - path) : string::len(path);
-        size_t k = len;
+        const char *end = string::chr(path, separator);
+        size_t k = end ? (size_t)(end - path) : string::len(path);
+#ifdef _WIN32
+        if (k) {
+            while (k > 3 && (path[k - 1] == '/' || path[k - 1] == '\\')) k--;
+            char *entry = string::ndup(path, k);
+            result<char *> candidate = fs::canonical(entry);
+            z::free(entry);
+            if (!candidate.error) {
+                int matches = c::_stricmp(candidate.val, canonical.val) == 0;
+                z::free(candidate.val);
+                if (matches) return 1;
+            }
+        }
+#else
         while (k > 1 && path[k - 1] == '/') k--;
         if (k == n && string::ncmp(path, dir, n) == 0) return 1;
-        path = colon ? colon + 1 : null;
+#endif
+        path = end ? end + 1 : null;
     }
     return 0;
 }
