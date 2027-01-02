@@ -213,6 +213,18 @@ struct XW {
     int fwd_v;
     int fwd_reg;
     size_t fwd_pc;
+    // per-basic-block register cache: what each GP register currently holds
+    int sc_active;
+    unsigned int sc_mask;
+    unsigned int sc_slot_mask;
+    int sc_kind[16];      // 0: empty, 1: VH_SLOT value index, 2: local non-TLS global sym
+    int sc_val[16];
+    // per-basic-block bitmask of immutable csv indices already saved since the last label
+    unsigned long long csv_saved;
+    // the fused compare whose flags are still live after a cmov
+    int sel_cmp_v;
+    int sel_cmp_cc;
+    int sel_cmp_inst;
     int cappatch;
     long long sret_off;   // frame slot holding the incoming sret pointer
     long long rsa_off;    // System V varargs register save area
@@ -380,11 +392,90 @@ static unsigned long long encoded_writes(int pfx, unsigned int opc, int reg, XOp
     return ~0ULL;
 }
 
+static int enc_writes_mem(unsigned int opc, int reg) {
+    if (opc < 0x38 && (opc & 7) < 4 && !(opc & 2)) return 1;
+    if (opc >= 0x0F90 && opc <= 0x0F9F) return 1;
+    switch (opc) {
+    case 0x80: case 0x81: case 0x83: return reg != ALU_CMP;
+    case 0x88: case 0x89: case 0xC0: case 0xC1: case 0xC6: case 0xC7:
+    case 0xD0: case 0xD1: case 0xD2: case 0xD3: case 0xFE:
+    case 0x0FA5: case 0x0FAD: case 0x0FBA:
+    case 0x86: case 0x87: case 0x0FC0: case 0x0FC1:
+    case 0x0FB0: case 0x0FB1:
+    case 0x0F11: case 0x0F7F: case 0x0FD6: case 0x0F71: case 0x0F72: case 0x0F73:
+        return 1;
+    case 0xFF: return reg < 2;
+    case 0xF6: case 0xF7: return reg >= 2 && reg < 4;
+    case 0x0F7E: return 1;
+    }
+    return 0;
+}
+
+static void sc_clear(XW *w) {
+    w->sc_mask = 0;
+    w->sc_slot_mask = 0;
+    w->csv_saved = 0;
+}
+
+static void sc_clobber(XW *w, unsigned long long mask) {
+    unsigned int hit = w->sc_mask & (unsigned int)mask;
+    if (hit) {
+        w->sc_mask &= ~hit;
+        w->sc_slot_mask &= ~hit;
+    }
+}
+
+static void sc_inval_slots(XW *w) {
+    w->sc_mask &= ~w->sc_slot_mask;
+    w->sc_slot_mask = 0;
+}
+
+static void sc_inval_slot_off(XW *w, long long disp) {
+    unsigned int m = w->sc_slot_mask;
+    for (int r = 0; m; r++, m >>= 1) {
+        if (!(m & 1u)) continue;
+        long long o = w->off[w->sc_val[r]];
+        if (o <= disp + 15 && disp <= o + 15) {
+            unsigned int bit = 1u << r;
+            w->sc_mask &= ~bit;
+            w->sc_slot_mask &= ~bit;
+        }
+    }
+}
+
+static void sc_set(XW *w, int r, int kind, int val) {
+    if (!w->sc_active || r < 0 || r >= 16 || r == RSP || r == RBP) return;
+    unsigned int bit = 1u << r;
+    w->sc_mask |= bit;
+    if (kind == 1) w->sc_slot_mask |= bit;
+    else w->sc_slot_mask &= ~bit;
+    w->sc_kind[r] = kind;
+    w->sc_val[r] = val;
+}
+
+static int sc_find(XW *w, int kind, int val) {
+    unsigned int m = kind == 1 ? w->sc_slot_mask : (w->sc_mask & ~w->sc_slot_mask);
+    for (int r = 0; m; r++, m >>= 1) {
+        if ((m & 1u) && w->sc_val[r] == val) return r;
+    }
+    return -1;
+}
+
 // Emits [pfx] [66] [REX] opcode modrm [sib] [disp]. `size` 8 sets REX.W, 2 the
 // operand-size prefix, 1 forces a REX for spl/bpl/sil/dil. `tail` is the
 // number of immediate bytes that follow (for rip-relative displacements).
 static void enc(XW *w, int pfx, int size, unsigned int opc, int oplen, int reg, XOp rm, int tail) {
-    if (w->c_mask) w->writes |= encoded_writes(pfx, opc, reg, rm);
+    if (w->c_mask || w->sc_mask) {
+        unsigned long long wr = encoded_writes(pfx, opc, reg, rm);
+        if (w->c_mask) w->writes |= wr;
+        if (w->sc_mask) {
+            if (wr) sc_clobber(w, wr);
+            if (w->sc_slot_mask && rm.kind == OK_MEM && rm.base == RBP && enc_writes_mem(opc, reg) && !(opc == 0x0F7E && pfx == 0xF3)) {
+                if (rm.index < 0) sc_inval_slot_off(w, rm.disp);
+                else sc_inval_slots(w);
+            }
+        }
+    }
     if (size == 2) b1(w, 0x66);
     if (pfx) b1(w, (unsigned int)pfx);
     int r = reg & 15;
@@ -492,6 +583,7 @@ static void lea(XW *w, int dst, XOp m) {
 
 static void mov_ri(XW *w, int dst, long long imm) {
     if (w->c_mask) w->writes |= 1ULL << dst;
+    if (w->sc_mask && dst >= 0 && dst < 16) sc_clobber(w, 1ULL << dst);
     int r = dst & 15;
     if (imm == 0) {
         enc(w, 0, 4, 0x31, 1, dst, R(dst), 0);
@@ -513,6 +605,7 @@ static void mov_ri(XW *w, int dst, long long imm) {
 static void mov_ri_keep(XW *w, int dst, long long imm) {
     if (imm == 0) {
         if (w->c_mask) w->writes |= 1ULL << dst;
+        if (w->sc_mask && dst >= 0 && dst < 16) sc_clobber(w, 1ULL << dst);
         int r = dst & 15;
         if (r >= 8) b1(w, 0x41);
         b1(w, 0xB8 + (unsigned int)(r & 7));
@@ -671,6 +764,7 @@ static void push(XW *w, int r) {
 }
 
 static void pop(XW *w, int r) {
+    if (w->sc_mask && r >= 0 && r < 16) sc_clobber(w, 1ULL << r);
     if (r >= 8) b1(w, 0x41);
     b1(w, 0x58 + (unsigned int)(r & 7));
 }
@@ -846,7 +940,17 @@ static void sym_addr(XW *w, int r, int i) {
         return;
     }
     if (sym_local(w, i)) {
+        if (w->sc_mask && r >= 0 && r < 16) {
+            if ((w->sc_mask & (1u << r)) && !(w->sc_slot_mask & (1u << r)) && w->sc_val[r] == i) return;
+            int q = sc_find(w, 2, i);
+            if (q >= 0) {
+                mov_rr(w, 8, r, q);
+                sc_set(w, r, 2, i);
+                return;
+            }
+        }
         lea(w, r, RIP(osym(w, i), 0, NR_X64_PC32));
+        sc_set(w, r, 2, i);
     } else if (w->win) {
         // MinGW: data that may live in a DLL is reached through a pointer the runtime pseudo-relocator patches
         if (w->refptr[i] < 0) {
@@ -908,13 +1012,24 @@ static void gp_to(XW *w, int r, ZV v) {
         else movq_rx(w, r, w->ra.loc[i], 1);
         return;
     case VH_SLOT:
+        if (w->sc_slot_mask && r >= 0 && r < 16) {
+            if ((w->sc_slot_mask & (1u << r)) && w->sc_val[r] == i) return;
+            int q = sc_find(w, 1, i);
+            if (q >= 0) {
+                mov_rr(w, 8, r, q);
+                sc_set(w, r, 1, i);
+                return;
+            }
+        }
         if (w->fwd_v == i && pc(w) == w->fwd_pc) {
             // still in the register it was just stored from
             if (r != w->fwd_reg) mov_rr(w, 8, r, w->fwd_reg);
             w->fwd_pc = pc(w);
+            sc_set(w, r, 1, i);
             return;
         }
         load(w, 8, r, M(RBP, w->off[i]));
+        sc_set(w, r, 1, i);
         return;
     case VH_ADDR:
         lea(w, r, M(RBP, w->off[i]));
@@ -939,7 +1054,11 @@ static XOp gp_src(XW *w, ZV v, int scratch) {
     if (v.k == ZV_TMP || v.k == ZV_PARAM) {
         int i = vindex(w, v);
         if (w->home[i] == VH_REG && is_gp(w->ra.loc[i])) return R(w->ra.loc[i]);
-        if (w->home[i] == VH_SLOT) return M(RBP, w->off[i]);
+        if (w->home[i] == VH_SLOT) {
+            int cr = sc_find(w, 1, i);
+            if (cr >= 0) return R(cr);
+            return M(RBP, w->off[i]);
+        }
     }
     gp_to(w, scratch, v);
     return R(scratch);
@@ -963,6 +1082,7 @@ static void gp_done(XW *w, int t, int r) {
         if (w->ra.loc[t] != r) mov_rr(w, 8, w->ra.loc[t], r);
     } else if (w->home[t] == VH_SLOT) {
         store(w, 8, M(RBP, w->off[t]), r);
+        sc_set(w, r, 1, t);
         w->fwd_v = t;
         w->fwd_reg = r;
         w->fwd_pc = pc(w);
@@ -1066,6 +1186,35 @@ static XOp wide_op(XW *w, ZV v, int k) {
 
 // ---- Addresses ----
 
+static int is_noreturn_sym(ZSym *s) {
+    if (!s->is_func || s->defined) return 0;
+    const char *nm = sym_name(s);
+    return !c::strcmp(nm, "abort") || !c::strcmp(nm, "exit") ||
+           !c::strcmp(nm, "_exit") || !c::strcmp(nm, "_Exit") ||
+           !c::strcmp(nm, "__assert_fail");
+}
+
+static int is_cold_print_sym(ZSym *s) {
+    if (!s->is_func || s->defined) return 0;
+    const char *nm = sym_name(s);
+    return !c::strcmp(nm, "fprintf") || !c::strcmp(nm, "fputs") || !c::strcmp(nm, "fwrite");
+}
+
+static int inst_uses_vreg_val(ZInst *x) {
+    if (x->a.k == ZV_TMP || x->a.k == ZV_PARAM || x->a.k == ZV_ALLOCA) return 1;
+    if (x->b.k == ZV_TMP || x->b.k == ZV_PARAM || x->b.k == ZV_ALLOCA) return 1;
+    if (x->c.k == ZV_TMP || x->c.k == ZV_PARAM || x->c.k == ZV_ALLOCA) return 1;
+    for (int i = 0; i < x->nargs; i++) {
+        int k = x->args[i].k;
+        if (k == ZV_TMP || k == ZV_PARAM || k == ZV_ALLOCA) return 1;
+    }
+    return 0;
+}
+
+static int is_cs_reg(int r) {
+    return r == RBX || r == R12 || r == R13 || r == R14 || r == R15;
+}
+
 // Memory operand addressing what pointer value v points at.
 static XOp addr_op(XW *w, ZV v, int scratch) {
     if (v.k == ZV_ALLOCA) return M(RBP, w->aoff[v.n]);
@@ -1106,6 +1255,22 @@ static XOp addr_op(XW *w, ZV v, int scratch) {
         }
         m.disp += disp;
         return m;
+    }
+    if (v.k == ZV_TMP && !w->folded[v.n] && w->def[v.n] >= 0) {
+        ZInst *p = &w->f->insts[w->def[v.n]];
+        if (p->op == ZI_PTRADD && p->b.k == ZV_INT) {
+            long long disp = p->b.n * p->imm;
+            if (fits32(disp) && (p->imm == 0 || disp / p->imm == p->b.n)) {
+                if (p->a.k == ZV_ALLOCA && !w->areg[p->a.n]) return M(RBP, w->aoff[p->a.n] + disp);
+                if (p->a.k == ZV_PARAM || (p->a.k == ZV_TMP && w->alias[p->a.n] < 0)) {
+                    int ai = vindex(w, p->a);
+                    int br = w->home[ai] == VH_REG ? w->ra.loc[ai] : -1;
+                    if (br >= 0 && is_cs_reg(br) && w->ra.start[ai] <= w->cur && w->cur <= w->ra.end[ai]) {
+                        return M(br, disp);
+                    }
+                }
+            }
+        }
     }
     if (v.k == ZV_TMP || v.k == ZV_PARAM) {
         int i = vindex(w, v);
@@ -1175,6 +1340,8 @@ static void par_moves(XW *w, Mv *mv, int n, int scratch) {
 
 static void def_label(XW *w, int label) {
     w->fwd_v = -1;
+    w->sel_cmp_v = -1;
+    sc_clear(w);
     if (label >= 0 && label < w->nlabels) w->labeloff[label] = (long long)pc(w);
 }
 
@@ -1260,6 +1427,8 @@ static size_t jmp8(XW *w) {
 
 static void here8(XW *w, size_t at) {
     w->fwd_v = -1;
+    w->sel_cmp_v = -1;
+    sc_clear(w);
     long long rel = (long long)pc(w) - ((long long)at + 1);
     if (!fits8(rel)) xfail(w, "internal error: short branch out of range");
     rec_fix(w, at, -1, (long long)pc(w), FX_SHORT);
@@ -1485,6 +1654,8 @@ static void copy_mem(XW *w, XOp d, XOp s, long long n) {
     mov_ri(w, RCX, n / 8);
     size_t top = pc(w);
     w->fwd_v = -1;
+    w->sel_cmp_v = -1;
+    sc_clear(w);
     load(w, 8, RAX, M(R11, 0));
     store(w, 8, M(RDX, 0), RAX);
     alu_ri(w, ALU_ADD, 8, R(R11), 8);
@@ -1501,6 +1672,18 @@ static void copy_mem(XW *w, XOp d, XOp s, long long n) {
 // Fills n bytes with the byte pattern in rax (replicated to 8 bytes). d must
 // not use rax or rcx.
 static void fill_mem(XW *w, XOp d, long long n) {
+    if (n >= 16 && n <= 256) {
+        int x = w->fs0;
+        movq_xr(w, x, RAX, 1);
+        sse(w, 0x66, 0, 0x0F6C, x, R(x));           // punpcklqdq x, x
+        long long o = 0;
+        while (n - o >= 16) { store16(w, moff(d, o), x); o += 16; }
+        if (n - o >= 8) { store(w, 8, moff(d, o), RAX); o += 8; }
+        if (n - o >= 4) { store(w, 4, moff(d, o), RAX); o += 4; }
+        if (n - o >= 2) { store(w, 2, moff(d, o), RAX); o += 2; }
+        if (n - o >= 1) store(w, 1, moff(d, o), RAX);
+        return;
+    }
     if (n <= 128) {
         long long o = 0;
         while (n - o >= 8) { store(w, 8, moff(d, o), RAX); o += 8; }
@@ -1513,6 +1696,8 @@ static void fill_mem(XW *w, XOp d, long long n) {
     mov_ri(w, RCX, n / 8);
     size_t top = pc(w);
     w->fwd_v = -1;
+    w->sel_cmp_v = -1;
+    sc_clear(w);
     store(w, 8, M(RDX, 0), RAX);
     alu_ri(w, ALU_ADD, 8, R(RDX), 8);
     alu_ri(w, ALU_SUB, 8, R(RCX), 1);
@@ -1713,6 +1898,15 @@ static int is_frame_op(XOp m) {
     return m.kind == OK_MEM && m.index < 0 && (m.base == RBP || m.base < 0);
 }
 
+// Memory operand whose base/index cannot be overwritten by outgoing call argument setup.
+static int is_safe_late_op(XOp m) {
+    if (is_frame_op(m)) return 1;
+    if (m.kind != OK_MEM || m.sym >= 0) return 0;
+    if (m.base < 0 || !is_cs_reg(m.base)) return 0;
+    if (m.index >= 0 && !is_cs_reg(m.index)) return 0;
+    return 1;
+}
+
 static int ext_from(XW *w, ZAbi *a) {
     if (a->kind != ABI_DIRECT || a->ext == AX_NONE) return 0;
     int size = isz(w, a->ty);
@@ -1766,7 +1960,7 @@ static void gen_call(XW *w, ZInst *in) {
             for (int p = 0; 8 * p < a->size; p++) {
                 XOp m = moff(base, 8 * p);
                 int size = a->size - 8 * p < 8 ? (int)(a->size - 8 * p) : 8;
-                if (!is_frame_op(m)) {
+                if (!is_safe_late_op(m)) {
                     XOp to = M(RBP, scratch(w, w->stage_off) + 8LL * stage++);
                     load_n(w, RAX, m, size, RDX);
                     store(w, 8, to, RAX);
@@ -1834,7 +2028,7 @@ static void gen_call(XW *w, ZInst *in) {
                 XOp m = moff(base, a->piece_off[p]);
                 int size = (int)a->piece_size[p];
                 int fp = abi_piece_is_fp(&w->at, a, p);
-                if (L->reg[p] >= 0 && is_frame_op(m)) {
+                if (L->reg[p] >= 0 && is_safe_late_op(m)) {
                     late[nl].dst = L->reg[p];
                     late[nl].kind = LS_MEM;
                     late[nl].m = m;
@@ -1872,7 +2066,7 @@ static void gen_call(XW *w, ZInst *in) {
                 copy_mem(w, M(RSP, L->stk[0]), m, 16);
                 continue;
             }
-            if (!is_frame_op(m)) {
+            if (!is_safe_late_op(m)) {
                 copy_mem(w, M(RBP, scratch(w, w->stage_off) + 8LL * stage), m, 16);
                 m = M(RBP, scratch(w, w->stage_off) + 8LL * stage);
                 stage += 2;
@@ -1998,6 +2192,7 @@ static void gen_call(XW *w, ZInst *in) {
             enc(w, 0, 4, 0xFF, 1, 4, R(R11), 0);
         }
         w->writes |= ci->clobbers;
+        sc_clear(w);
         return;
     }
     if (direct) {
@@ -2009,6 +2204,7 @@ static void gen_call(XW *w, ZInst *in) {
         enc(w, 0, 4, 0xFF, 1, 2, R(R11), 0);
     }
     w->writes |= ci->clobbers;
+    sc_clear(w);
     // the result
     ZAbi *ra = &ci->ret;
     int t = in->dst;
@@ -2068,6 +2264,10 @@ static void caller_saves(XW *w, int k, int restore) {
         if (d >= 0 && (d == v || w->alias[d] == v)) continue;
         int r = w->ra.loc[v];
         if (w->call_mask && !(w->call_mask[k] & (1ULL << r))) continue;
+        if (!restore && v < w->nt + w->np && i < 64) {
+            if (w->csv_saved & (1ULL << i)) continue;
+            w->csv_saved |= 1ULL << i;
+        }
         XOp m = M(RBP, w->off[v]);
         if (w->cls[v] == RC_FP) {
             if (restore) load16(w, r, m);
@@ -2093,6 +2293,8 @@ static void enter_splits(XW *w, int k) {
         w->home[v] = VH_REG;
         w->ra.loc[v] = r;
         w->fwd_v = -1;
+    w->sel_cmp_v = -1;
+    sc_clear(w);
     }
 }
 
@@ -2104,6 +2306,8 @@ static void leave_splits(XW *w, int k) {
         w->home[v] = VH_SLOT;
         w->ra.loc[v] = RA_SPILL;
         w->fwd_v = -1;
+    w->sel_cmp_v = -1;
+    sc_clear(w);
     }
 }
 
@@ -2133,6 +2337,7 @@ static void gen_prologue(XW *w) {
         mov_ri(w, RAX, sub);
         size_t top = pc(w);
         w->fwd_v = -1;
+    w->sel_cmp_v = -1;
         alu_ri(w, ALU_SUB, 8, R(RSP), 4096);
         alu_ri(w, ALU_OR, 8, M(RSP, 0), 0);
         alu_ri(w, ALU_SUB, 8, R(RAX), 4096);
@@ -2222,7 +2427,10 @@ static void gen_prologue(XW *w) {
         }
         if (h == VH_SLOT) {
             if (L->reg[0] >= 16) storef(w, 8, M(RBP, w->off[t]), L->reg[0]);
-            else store(w, 8, M(RBP, w->off[t]), L->reg[0]);
+            else {
+                store(w, 8, M(RBP, w->off[t]), L->reg[0]);
+                sc_set(w, L->reg[0], 1, t);
+            }
         } else if (h == VH_REG) {
             int r = w->ra.loc[t];
             if ((r >= 16) != (L->reg[0] >= 16)) {
@@ -2295,6 +2503,7 @@ static void gen_bin_gp(XW *w, ZInst *in) {
         if (sgn) {
             if (s32 == 8) { b1(w, 0x48); b1(w, 0x99); }   // cqo
             else b1(w, 0x99);                             // cdq
+            sc_clobber(w, 1ULL << RDX);
         } else {
             alu_rr(w, ALU_XOR, 4, RDX, RDX);
         }
@@ -2454,6 +2663,7 @@ static void wide_call2(XW *w, int helper_slot, const char *name, XOp a, XOp b) {
     b1(w, 0xE8);
     obj_reloc(w->o, w->sec, (long long)pc(w), helper(w, helper_slot, name), NR_X64_PLT32, -4);
     b4(w, 0);
+    sc_clear(w);
 }
 
 static void gen_bin_i128(XW *w, ZInst *in) {
@@ -2724,12 +2934,20 @@ static void gen_select(XW *w, ZInst *in) {
     }
     int cc;
     if (a.k == ZV_TMP && w->fused[a.n] == 1) {
-        cc = gen_cmp_flags(w, &w->f->insts[w->def[a.n]]);
+        if (w->sel_cmp_v == (int)a.n && w->sel_cmp_inst == w->cur - 1) {
+            cc = w->sel_cmp_cc;
+        } else {
+            cc = gen_cmp_flags(w, &w->f->insts[w->def[a.n]]);
+        }
+        w->sel_cmp_v = (int)a.n;
+        w->sel_cmp_cc = cc;
+        w->sel_cmp_inst = w->cur;
     } else {
         XOp o = gp_src(w, a, RAX);
         if (o.kind == OK_REG) test_rr(w, 1, o.reg, o.reg);
         else alu_ri(w, ALU_CMP, 1, o, 0);
         cc = CC_NE;
+        w->sel_cmp_v = -1;
     }
     // 32-bit cmov always zero-extends, so a narrow result's upper half is zero
     int csz = tyof(w, in->ty)->size <= 4 ? 4 : 8;
@@ -3087,10 +3305,20 @@ static void gen_cast(XW *w, ZInst *in) {
         int bool_src = tyof(w, from)->kind == ZT_INT && tyof(w, from)->bits == 1;
         if (((sub == ZK_SEXT && !bool_src) || (sub == ZK_ZEXT && fsize < 8)) &&
             (a.k == ZV_TMP || a.k == ZV_PARAM) && w->home[vindex(w, a)] == VH_SLOT) {
-            // extend straight from the spill slot
-            XOp m = M(RBP, w->off[vindex(w, a)]);
-            if (sub == ZK_SEXT) load_sx(w, fsize, d, m);
-            else load(w, fsize, d, m);
+            int vi = vindex(w, a);
+            if (w->fwd_v == vi && pc(w) == w->fwd_pc) {
+                if (sub == ZK_SEXT) movsx(w, fsize, d, w->fwd_reg);
+                else movzx(w, fsize, d, w->fwd_reg);
+            } else if (sc_find(w, 1, vi) >= 0) {
+                int cr = sc_find(w, 1, vi);
+                if (sub == ZK_SEXT) movsx(w, fsize, d, cr);
+                else movzx(w, fsize, d, cr);
+            } else {
+                // extend straight from the spill slot
+                XOp m = M(RBP, w->off[vi]);
+                if (sub == ZK_SEXT) load_sx(w, fsize, d, m);
+                else load(w, fsize, d, m);
+            }
             gp_done(w, t, d);
             return;
         }
@@ -3336,7 +3564,11 @@ static void gen_store(XW *w, ZInst *in) {
         } else {
             if (h == VH_REG) gp_to(w, w->ra.loc[vi], b);
             else if (imm_ok(b, 8)) store_imm(w, 8, M(RBP, w->off[vi]), cval(b));
-            else store(w, 8, M(RBP, w->off[vi]), gp_in(w, b, RAX));
+            else {
+                int sr = gp_in(w, b, RAX);
+                store(w, 8, M(RBP, w->off[vi]), sr);
+                sc_set(w, sr, 1, vi);
+            }
         }
         return;
     }
@@ -3597,6 +3829,7 @@ static void gen_intrin(XW *w, ZInst *in) {
             if (size == 8) b1(w, 0x48);
             b1(w, 0x0F);
             b1(w, 0xC8);                              // bswap eax/rax
+            sc_clobber(w, 1ULL << RAX);
         }
         break;
     case ZN_CTLZ:
@@ -3700,6 +3933,7 @@ static void switch_tree(XW *w, Case *c, int lo, int hi, int def) {
     switch_tree(w, c, lo, mid, def);
     w->fix[fi].tgt = (long long)pc(w);
     w->fwd_v = -1;
+    w->sel_cmp_v = -1;
     switch_tree(w, c, mid, hi, def);
 }
 
@@ -3846,6 +4080,7 @@ static void gen_atomic(XW *w, ZInst *in) {
         load(w, size, RAX, m);
         size_t top = pc(w);
         w->fwd_v = -1;
+    w->sel_cmp_v = -1;
         mov_rr(w, 8, RCX, RAX);
         int op = in->sub == ZA_OR ? ALU_OR : (in->sub == ZA_XOR ? ALU_XOR : ALU_AND);
         alu_rr(w, op, 8, RCX, R11);
@@ -3878,6 +4113,7 @@ static void tls_operand(XW *w, ZV v) {
         b1(w, 0x65); b1(w, 0x48); b1(w, 0x8B); b1(w, 0x0C); b1(w, 0x25); b4(w, 0x58);  // mov rcx, gs:[0x58]
         b1(w, 0x48); b1(w, 0x8B); b1(w, 0x0C); b1(w, 0xC1);                           // mov rcx, [rcx + rax*8]
         b1(w, 0x48); b1(w, 0x8D); b1(w, 0x81);                                        // lea rax, [rcx + sym@secrel]
+        sc_clobber(w, (1ULL << RAX) | (1ULL << RCX));
         obj_reloc(w->o, w->sec, (long long)pc(w), osym(w, (int)v.n), NR_SECREL32, 0);
         b4(w, 0);
         long long off = w->tls_base + 8LL * w->ntls;
@@ -3892,6 +4128,7 @@ static void tls_operand(XW *w, ZV v) {
         enc(w, 0, 8, 0x8B, 1, RDI, RIP(osym(w, (int)v.n), 0, NR_X64_TLV), 0);
         b1(w, 0xFF);
         b1(w, 0x17);    // call [rdi]
+        sc_clear(w);
         long long off = w->tls_base + 8LL * w->ntls;
         store(w, 8, M(RBP, off), RAX);
         w->tls_sym[w->ntls] = (int)v.n;
@@ -3908,6 +4145,7 @@ static void tls_operand(XW *w, ZV v) {
     b1(w, 0xE8);
     obj_reloc(w->o, w->sec, (long long)pc(w), helper(w, H_TLS_GET_ADDR, "__tls_get_addr"), NR_X64_PLT32, -4);
     b4(w, 0);
+    sc_clear(w);
     long long off = w->tls_base + 8LL * w->ntls;
     store(w, 8, M(RBP, off), RAX);
     w->tls_sym[w->ntls] = (int)v.n;
@@ -4954,6 +5192,53 @@ static void gen_function(XW *w, int symi, int fast) {
         if (na2 > 16) xfail(w, "the native backend supports at most 16 arguments per call for now");
         w->calls[k] = ci;
     }
+    // Cold terminating calls (abort/exit/...) never return to outer code, so
+    // they need no caller-saves and do not clobber outer intervals or IPRA masks.
+    // Tail calls also never return to this function (keep ci->clobbers for IPRA).
+    int tail_pre_ok = !w->win && !sig->variadic;
+    for (int i = 0; i < na && tail_pre_ok; i++) {
+        if (!w->areg[i] && aused[i]) tail_pre_ok = 0;
+    }
+    for (int i = 0; i < np && tail_pre_ok; i++) {
+        ZAbi *a = &sa->params[i];
+        if (a->kind == ABI_MEMORY || a->kind == ABI_COERCE || a->kind == ABI_INDIRECT) tail_pre_ok = 0;
+    }
+    for (int k = 0; k < n && tail_pre_ok; k++) {
+        ZInst *x = &f->insts[k];
+        if (x->op == ZI_DYNALLOCA || (x->op == ZI_INTRIN && x->sub == ZN_STACKRESTORE)) tail_pre_ok = 0;
+    }
+    if (w->call_mask) {
+        for (int k = 0; k < n; k++) {
+            ZInst *x = &f->insts[k];
+            if (x->op != ZI_CALL || w->clob_use[k]) continue;
+            if (tail_pre_ok && tail_ret(w, k) >= 0) {
+                w->call_mask[k] = 0;
+                has_ipra = 1;
+                continue;
+            }
+            if (x->a.k != ZV_GLOBAL) continue;
+            if (!is_noreturn_sym(&m->syms[x->a.n])) continue;
+            w->call_mask[k] = 0;
+            w->calls[k]->clobbers = 0;
+            has_ipra = 1;
+            int live_after = 0;
+            for (int j = k; j >= 0; j--) {
+                ZInst *y = &f->insts[j];
+                if (y->op < 0) continue;
+                if (y->op == ZI_LABEL) break;
+                if (j < k) {
+                    if (y->op == ZI_BR || y->op == ZI_CONDBR || y->op == ZI_SWITCH ||
+                        y->op == ZI_RET || y->op == ZI_UNREACHABLE) break;
+                    if (y->op == ZI_CALL && !w->clob_use[j] && !live_after &&
+                        y->a.k == ZV_GLOBAL && is_cold_print_sym(&m->syms[y->a.n])) {
+                        w->call_mask[j] = 0;
+                        w->calls[j]->clobbers = 0;
+                    }
+                }
+                if (inst_uses_vreg_val(y)) live_after = 1;
+            }
+        }
+    }
     if (w->win && outgoing < 32) {
         for (int k = 0; k < n; k++) {
             // fast entries take no shadow space
@@ -4996,6 +5281,7 @@ static void gen_function(XW *w, int symi, int fast) {
         int op = x->op;
         if (op < 0 || (x->dst >= 0 && x->dst < nt && w->folded[x->dst])) continue;
         int sc = op <= ZI_SELECT ? SCR_OP[op] : 1;
+        if (op == ZI_CALL && w->call_mask && w->call_mask[k] == 0 && !w->clob_use[k]) sc = 0;
         w->scr[k] = (unsigned char)(sc == 2 ? scr_inst(w, x, 0, need_wide) : sc);
     }
     // register allocation
@@ -5019,10 +5305,10 @@ static void gen_function(XW *w, int symi, int fast) {
     in.caller_save[RC_FP] = 1;
     // scalars may be reloaded into a register for a loop (vectors use 16-byte slots)
     unsigned char *splittable = (unsigned char *)xcalloc((size_t)nv + 1, 1);
-    for (int v = 0; v < nt + np; v++) {
+    for (int v = 0; v < nv; v++) {
         int cl = w->vcls[v];
         if (cl == RC_NONE || (v < nt && (w->alias[v] >= 0 || w->folded[v]))) continue;
-        int ty = v < nt ? f->temp_ty[v] : sa->params[v - nt].ty;
+        int ty = v < nt ? f->temp_ty[v] : (v < nt + np ? sa->params[v - nt].ty : vty[v - nt - np]);
         if (cl == RC_FP && is_vec(w, ty)) continue;
         splittable[v] = 1;
     }
@@ -5138,16 +5424,39 @@ static void gen_function(XW *w, int symi, int fast) {
     long long total = align_up(w->frame + outgoing, 16);
     w->probe = total - 8LL * w->nsaved;
     w->moves_sp = 0;
+    // Tail calls leave the frame first: nothing in it may be reachable.
+    int tail_ok = w->opt_level >= 2 && !w->win;
+    for (int i = 0; i < na && tail_ok; i++) {
+        if (!w->areg[i] && aused[i]) tail_ok = 0;
+    }
+    for (int v = nt; v < nt + np && tail_ok; v++) {
+        if (w->home[v] == VH_ADDR) tail_ok = 0;
+    }
     int leaf = 1;
+    int tail_only = tail_ok && w->nsaved == 0;
+    int any_tail = 0;
     for (int k = 0; k < n; k++) {
         ZInst *x = &f->insts[k];
         if (x->op == ZI_DYNALLOCA || (x->op == ZI_INTRIN && x->sub == ZN_STACKRESTORE)) w->moves_sp = 1;
-        if (w->is_call[k] || w->clob_use[k]) leaf = 0;
+        if (w->clob_use[k]) {
+            leaf = 0;
+            tail_only = 0;
+        } else if (w->is_call[k]) {
+            leaf = 0;
+            if (tail_only) {
+                if (tail_ret(w, k) < 0) tail_only = 0;
+                else any_tail = 1;
+            }
+        }
     }
-    // A leaf that never addresses its frame needs neither rbp nor an aligned
-    // rsp (ELF/Mach-O: no unwind tables describe the native frames).
-    w->noframe = w->c_mask && !w->win && leaf && !w->moves_sp && !sig->variadic && outgoing == 0 && pstk == 0 &&
-        w->frame == 8LL * w->nsaved;
+    if (w->moves_sp) {
+        tail_ok = 0;
+        tail_only = 0;
+    }
+    // A leaf (-O3) or pure tail-call trampoline (-O2+) that never addresses
+    // its frame needs neither rbp nor an aligned rsp.
+    w->noframe = !w->win && ((w->c_mask && leaf) || (w->opt_level >= 2 && tail_only && any_tail)) &&
+        !w->moves_sp && !sig->variadic && outgoing == 0 && pstk == 0 && w->frame == 8LL * w->nsaved;
     if (w->noframe) w->probe = 0;
     // code
     int bind;
@@ -5165,15 +5474,10 @@ static void gen_function(XW *w, int symi, int fast) {
     w->nln = 0;
     w->writes = 0;
     w->fwd_v = -1;
+    w->sel_cmp_v = -1;
+    w->sc_active = 1;
+    sc_clear(w);
     if (!w->error) gen_prologue(w);
-    // Tail calls leave the frame first: nothing in it may be reachable.
-    int tail_ok = w->c_mask && !w->win && !w->moves_sp;
-    for (int i = 0; i < na && tail_ok; i++) {
-        if (!w->areg[i] && aused[i]) tail_ok = 0;
-    }
-    for (int v = nt; v < nt + np && tail_ok; v++) {
-        if (w->home[v] == VH_ADDR) tail_ok = 0;
-    }
     for (int k = 0; k < n && !w->error; k++) {
         ZInst *x = &f->insts[k];
         if (x->op < 0) continue;

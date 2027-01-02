@@ -384,22 +384,32 @@ static unsigned long long range_mask(unsigned long long *tree, int n, int lo, in
 
 // How many times operand `op` reads value `v`, looking through folded and
 // aliased temporaries.
-static int reads_value(Live *l, int u, int v) {
-    if (u < 0) return 0;
-    if (u < l->ntemps && l->in->alias && l->in->alias[u] >= 0) return reads_value(l, l->in->alias[u], v);
-    if (u < l->ntemps && l->in->folded[u]) {
-        return reads_value(l, l->in->fold_a[u], v) + reads_value(l, l->in->fold_b[u], v);
+static void add_gain(Live *l, unsigned char *is_cand, long long *gain, int u, long long w, int *counted) {
+    if (u < 0) return;
+    if (u < l->ntemps && l->in->alias && l->in->alias[u] >= 0) {
+        add_gain(l, is_cand, gain, l->in->alias[u], w, counted);
+        return;
     }
-    return u == v ? 1 : 0;
+    if (u < l->ntemps && l->in->folded[u]) {
+        add_gain(l, is_cand, gain, l->in->fold_a[u], w, counted);
+        add_gain(l, is_cand, gain, l->in->fold_b[u], w, counted);
+        return;
+    }
+    if (is_cand[u]) {
+        if (gain[u] >= 0) gain[u] += w;
+        *counted = 1;
+    }
 }
 
-static int inst_reads(Live *l, ZInst *x, int v) {
+static void add_inst_gain(Live *l, ZInst *x, unsigned char *is_cand, long long *gain, long long w, int *counted) {
     ZFunc *f = l->in->f;
     ZSig *sig = l->in->sig;
-    int c = reads_value(l, ra_value(f, sig, x->a), v) + reads_value(l, ra_value(f, sig, x->b), v) +
-            reads_value(l, ra_value(f, sig, x->c), v);
-    for (int i = 0; i < x->nargs; i++) c += reads_value(l, ra_value(f, sig, x->args[i]), v);
-    return c;
+    add_gain(l, is_cand, gain, ra_value(f, sig, x->a), w, counted);
+    add_gain(l, is_cand, gain, ra_value(f, sig, x->b), w, counted);
+    add_gain(l, is_cand, gain, ra_value(f, sig, x->c), w, counted);
+    for (int i = 0; i < x->nargs; i++) {
+        add_gain(l, is_cand, gain, ra_value(f, sig, x->args[i]), w, counted);
+    }
 }
 
 // Positions of the labels instruction `x` may branch to (up to `cap`).
@@ -500,8 +510,10 @@ static void split_loops(RaInput *in, RaResult *out, Live *l, Loop *loops, int nl
     out->split_head = (int *)ra_calloc((size_t)cap, sizeof(int));
     out->split_tail = (int *)ra_calloc((size_t)cap, sizeof(int));
     unsigned char *done = (unsigned char *)ra_calloc((size_t)nv + 1, 1);
+    unsigned char *is_cand = (unsigned char *)ra_calloc((size_t)nv + 1, 1);
     long long *gain = (long long *)ra_calloc((size_t)nv + 1, sizeof(long long));
     int *cand = (int *)ra_calloc((size_t)nv + 1, sizeof(int));
+    int nt_np = f->ntemps + in->sig->nparams;
     for (int r = 0; r < nr; r++) {
         int head = rh[r];
         int tail = rt[r];
@@ -512,6 +524,7 @@ static void split_loops(RaInput *in, RaResult *out, Live *l, Loop *loops, int nl
             if (out->loc[v] != RA_SPILL || !in->splittable[v] || done[v]) continue;
             if (out->start[v] >= entry_at || out->end[v] < head) continue;
             gain[v] = 0;
+            is_cand[v] = 1;
             cand[ncand++] = v;
         }
         if (ncand == 0) continue;
@@ -519,14 +532,17 @@ static void split_loops(RaInput *in, RaResult *out, Live *l, Loop *loops, int nl
         for (int k = entry_at; k <= tail; k++) {
             ZInst *x = &f->insts[k];
             if (x->op < 0 || x->op == ZI_LABEL) continue;
-            for (int c = 0; c < ncand; c++) {
-                int uses = inst_reads(l, x, cand[c]);
-                if (uses) {
-                    gain[cand[c]] += uses * pw[k];
-                    counted = 1;
-                }
+            if (x->op == ZI_STORE && x->a.k == ZV_ALLOCA && f->allocas[x->a.n].promo) {
+                int wv = nt_np + (int)x->a.n;
+                if (is_cand[wv]) gain[wv] = -(1LL << 60);
             }
+            if (x->dst >= 0 && x->dst < f->ntemps && in->alias) {
+                int av = in->alias[x->dst];
+                if (av >= nt_np && is_cand[av]) gain[av] = -(1LL << 60);
+            }
+            add_inst_gain(l, x, is_cand, gain, pw[k], &counted);
         }
+        for (int c = 0; c < ncand; c++) is_cand[cand[c]] = 0;
         if (!counted) continue;
         // registers taken somewhere in the loop
         unsigned long long busy = 0;
@@ -593,6 +609,7 @@ static void split_loops(RaInput *in, RaResult *out, Live *l, Loop *loops, int nl
     z::free(rh);
     z::free(rt);
     z::free(done);
+    z::free(is_cand);
     z::free(gain);
     z::free(cand);
 }
@@ -779,7 +796,8 @@ void ra_run(RaInput *in, RaResult *out) {
             long long w = 1LL << (3 * (d < 0 ? 0 : (d > 3 ? 3 : d)));
             pw[k] = w;
             ZInst *x = &f->insts[k];
-            wcalls[k + 1] = wcalls[k] + (in->is_call[k] || in->clob_use[k] ? w : 0);
+            int isc = in->is_call[k] && (!in->call_mask || in->call_mask[k] != 0);
+            wcalls[k + 1] = wcalls[k] + (isc || in->clob_use[k] ? w : 0);
             if (x->op < 0 || x->op == ZI_LABEL) continue;
             weigh_val(&l, wt, x->a, w);
             weigh_val(&l, wt, x->b, w);
@@ -797,9 +815,10 @@ void ra_run(RaInput *in, RaResult *out) {
     int *clobs = (int *)ra_calloc((size_t)n + 2, sizeof(int));
     int *scrs = (int *)ra_calloc((size_t)n + 2, sizeof(int));
     for (int k = 0; k < n; k++) {
-        calls[k + 1] = calls[k] + (in->is_call[k] || in->clob_use[k] ? 1 : 0);
+        int isc = in->is_call[k] && (!in->call_mask || in->call_mask[k] != 0);
+        calls[k + 1] = calls[k] + (isc || in->clob_use[k] ? 1 : 0);
         clobs[k + 1] = clobs[k] + (in->clob_use[k] ? 1 : 0);
-        scrs[k + 1] = scrs[k] + (!in->scr || in->scr[k] || in->is_call[k] || in->clob_use[k] ? 1 : 0);
+        scrs[k + 1] = scrs[k] + (!in->scr || in->scr[k] || isc || in->clob_use[k] ? 1 : 0);
     }
     int *idx = (int *)ra_calloc((size_t)nv + 1, sizeof(int));
     int *tmp = (int *)ra_calloc((size_t)nv + 1, sizeof(int));
@@ -904,6 +923,7 @@ void ra_run(RaInput *in, RaResult *out) {
                 if ((bad & (1ULL << out->loc[u])) && !csok[v] && !is_callee(rr, out->loc[u])) continue;
                 if (!condok[v] && is_cond(rr, out->loc[u])) continue;
                 long long ulen = (long long)(out->end[u] - out->start[u]) + 1;
+                if (ulen > 64) ulen = 64;
                 if (victim < 0 || wt[u] * best_len < best * ulen) {
                     victim = j;
                     best = wt[u];
@@ -911,6 +931,7 @@ void ra_run(RaInput *in, RaResult *out) {
                 }
             }
             long long vlen = (long long)(out->end[v] - out->start[v]) + 1;
+            if (vlen > 64) vlen = 64;
             if (victim >= 0 && best * vlen <= wt[v] * best_len) {
                 int u = active[victim];
                 reg = out->loc[u];

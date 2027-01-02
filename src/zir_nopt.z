@@ -39,6 +39,8 @@ using namespace zc;
 #define INLINE_SMALL_O1 30
 #define INLINE_SMALL_O2 60
 #define INLINE_SINGLE   400
+#define INLINE_SINGLE_O3 1200
+#define INLINE_SINGLE_MAX_SUM 1600
 #define INLINE_CONST_ARG 10
 #define INLINE_LOOP_O1  20
 #define INLINE_LOOP_O2  60
@@ -202,7 +204,13 @@ static int should_inline(Nopt *o, ZFunc *caller, int self, ZInst *in, int hot) {
         int k = in->args[i].k;
         if (k == ZV_INT || k == ZV_GLOBAL || k == ZV_NULL || k == ZV_FLT) limit += INLINE_CONST_ARG;
     }
-    if ((cs->linkage == ZL_INTERNAL || cs->linkage == ZL_PRIVATE) && o->ncalls[callee] == 1) limit = INLINE_SINGLE;
+    if ((cs->linkage == ZL_INTERNAL || cs->linkage == ZL_PRIVATE) && o->ncalls[callee] == 1) {
+        if (o->level >= 3 && fn_size(caller) + o->size[callee] <= INLINE_SINGLE_MAX_SUM) {
+            limit = INLINE_SINGLE_O3;
+        } else {
+            limit = INLINE_SINGLE;
+        }
+    }
     return o->size[callee] <= limit;
 }
 
@@ -2473,6 +2481,7 @@ static int cse_function(ZMod *m, ZFunc *f, Cfg *g) {
 // cleanup with the shared optimizer.
 static int vectorize_function(Nopt *o, ZSym *s);
 static int widen_ivs(Nopt *o, ZSym *s);
+static int lsr_function(Nopt *o, ZSym *s, Cfg *gp);
 static int merge_twin_allocas(ZFunc *f);
 static int merge_copies(ZMod *m, ZFunc *f);
 
@@ -2932,6 +2941,11 @@ static void loop_opt(Nopt *o, ZSym *s) {
             cfg_build(&g, m, f);
         }
         if (split_indexes(o, f, &g)) {
+            changed = 1;
+            cfg_free(&g);
+            cfg_build(&g, m, f);
+        }
+        if (o->level >= 2 && lsr_function(o, s, &g)) {
             changed = 1;
             cfg_free(&g);
             cfg_build(&g, m, f);
@@ -3797,8 +3811,11 @@ static int narrow_function(ZMod *m, ZFunc *f) {
 static int merge_twin_allocas(ZFunc *f) {
     int na = f->nallocas;
     if (na < 2) return 0;
-    int *cand = (int *)ncalloc((size_t)na + 1, sizeof(int));
-    for (int i = 0; i < na; i++) cand[i] = -1;    // -1 not stored yet, -2 none
+    // Track up to 4 twin candidates per alloca so an entry block storing 0 to
+    // several variables does not lock onto the wrong partner before the loop.
+    int *cand = (int *)ncalloc((size_t)na * 4 + 4, sizeof(int));
+    unsigned char *state = (unsigned char *)ncalloc((size_t)na + 1, 1); // 0 unseen, 1 active, 2 none
+    for (int i = 0; i < na * 4; i++) cand[i] = -1;
     size_t k = 0;
     while (k < f->n) {
         ZInst *in = &f->insts[k];
@@ -3810,17 +3827,36 @@ static int merge_twin_allocas(ZFunc *f) {
             ZInst *x = &f->insts[i];
             if (x->a.k != ZV_ALLOCA) continue;
             int a = (int)x->a.n;
-            if (!f->allocas[a].promo || x->vol) { cand[a] = -2; continue; }
-            if (cand[a] == -2) continue;
-            int want = cand[a];
-            int found = -1;
-            for (size_t j = k; j < e; j++) {
-                ZInst *y = &f->insts[j];
-                if (j == i || y->a.k != ZV_ALLOCA || (int)y->a.n == a || y->ty != x->ty || y->vol) continue;
-                if (!same_value(y->b, x->b)) continue;
-                if (want >= 0 ? (int)y->a.n == want : found < 0) found = (int)y->a.n;
+            if (!f->allocas[a].promo || x->vol) { state[a] = 2; continue; }
+            if (state[a] == 2) continue;
+            if (state[a] == 0) {
+                int nc = 0;
+                for (size_t j = k; j < e && nc < 4; j++) {
+                    ZInst *y = &f->insts[j];
+                    if (j == i || y->a.k != ZV_ALLOCA || (int)y->a.n == a || y->ty != x->ty || y->vol) continue;
+                    if (!same_value(y->b, x->b)) continue;
+                    int b = (int)y->a.n;
+                    int dup = 0;
+                    for (int t = 0; t < nc; t++) if (cand[a * 4 + t] == b) dup = 1;
+                    if (!dup) cand[a * 4 + nc++] = b;
+                }
+                state[a] = nc > 0 ? 1 : 2;
+            } else {
+                int alive = 0;
+                for (int t = 0; t < 4; t++) {
+                    int b = cand[a * 4 + t];
+                    if (b < 0) continue;
+                    int ok = 0;
+                    for (size_t j = k; j < e && !ok; j++) {
+                        ZInst *y = &f->insts[j];
+                        if (j == i || y->a.k != ZV_ALLOCA || (int)y->a.n != b || y->ty != x->ty || y->vol) continue;
+                        if (same_value(y->b, x->b)) ok = 1;
+                    }
+                    if (!ok) cand[a * 4 + t] = -1;
+                    else alive = 1;
+                }
+                if (!alive) state[a] = 2;
             }
-            cand[a] = found >= 0 && (want < 0 || found == want) ? found : -2;
         }
         k = e;
     }
@@ -3828,10 +3864,18 @@ static int merge_twin_allocas(ZFunc *f) {
     int *to = (int *)ncalloc((size_t)na + 1, sizeof(int));
     for (int i = 0; i < na; i++) to[i] = -1;
     for (int i = 0; i < na; i++) {
-        int b = cand[i];
-        // keep the lower numbered one of a mutual pair
-        if (b > i && b < na && cand[b] == i && f->allocas[b].promo) { to[b] = i; any = 1; }
+        if (state[i] != 1) continue;
+        for (int t = 0; t < 4; t++) {
+            int b = cand[i * 4 + t];
+            // keep the lower numbered one of a mutual pair
+            if (b > i && b < na && state[b] == 1 && f->allocas[b].promo && to[b] < 0) {
+                int mutual = 0;
+                for (int u = 0; u < 4; u++) if (cand[b * 4 + u] == i) mutual = 1;
+                if (mutual) { to[b] = i; any = 1; }
+            }
+        }
     }
+    z::free(state);
     for (int i = 0; i < na && any; i++) {
         if (to[i] >= 0 && to[to[i]] >= 0) to[i] = -1;
     }
@@ -4578,6 +4622,260 @@ static int widen_ivs(Nopt *o, ZSym *s) {
     c::free(who);
     c::free(defblk);
     cfg_free(&g);
+    return 1;
+}
+
+// ---- Loop strength reduction (-O2 and above) ----
+//
+// Replaces `ptradd(base, load iv, stride)` (stride > 8, e.g. ZInst 168B) in
+// a counted loop with a promoted pointer variable initialized to
+// `ptradd(base, init_iv, stride)` in the preheader and stepped by
+// `step * stride` right after the single store to `iv` in the latch.
+struct LsrCand {
+    int li;
+    int pre;
+    int latch;
+    int st_k;
+    int iv;
+    int ivty;
+    int ptr_ty;
+    ZV base;
+    long long stride;
+    long long step;
+    int pv;
+    int replaced;
+};
+
+#define LSR_MAX 16
+
+static int lsr_function(Nopt *o, ZSym *s, Cfg *gp) {
+    ZMod *m = o->m;
+    ZFunc *f = s->fn;
+    int has_strided = 0;
+    for (size_t k = 0; k < f->n && !has_strided; k++) {
+        ZInst *in = &f->insts[k];
+        if (in->op == ZI_PTRADD && in->dst >= 0 && in->b.k == ZV_TMP && in->imm > 8 && in->imm <= 4096) {
+            has_strided = 1;
+        }
+    }
+    if (!has_strided) return 0;
+    Cfg g = *gp;
+    int nt = f->ntemps;
+    int *defblk = (int *)ncalloc((size_t)nt + 1, sizeof(int));
+    int *defk = (int *)ncalloc((size_t)nt + 1, sizeof(int));
+    for (int i = 0; i < nt; i++) {
+        defblk[i] = -1;
+        defk[i] = -1;
+    }
+    int cur = 0;
+    for (size_t k = 0; k < f->n; k++) {
+        ZInst *in = &f->insts[k];
+        if (in->op == ZI_LABEL) cur = in->t1;
+        else if (in->dst >= 0) {
+            defblk[in->dst] = cur;
+            defk[in->dst] = (int)k;
+        }
+    }
+    LsrCand cands[LSR_MAX];
+    int nc = 0;
+    int *repl = (int *)ncalloc(f->n + 1, sizeof(int));
+    int i64 = zt_int(m, 64);
+    for (int li = 0; li < g.nloops; li++) {
+        LoopInfo *L = &g.loops[li];
+        int h = L->head;
+        int pre = -1;
+        int latch = -1;
+        int ok = 1;
+        for (int p = g.pred_off[h]; p < g.pred_off[h + 1]; p++) {
+            int q = g.pred[p];
+            if (in_loop(&g, li, q)) {
+                if (latch >= 0) { ok = 0; break; }
+                latch = q;
+            } else {
+                if (pre >= 0) { ok = 0; break; }
+                pre = q;
+            }
+        }
+        if (!ok || pre < 0 || latch < 0) continue;
+        if (f->insts[g.term[pre]].op != ZI_BR || g.pos[pre] > g.pos[h]) continue;
+        for (int j = 0; j < L->nbody; j++) {
+            int b = L->body[j];
+            for (int k = g.start[b] + 1; k < g.term[b]; k++) {
+                ZInst *in = &f->insts[k];
+                if (in->op != ZI_PTRADD || in->dst < 0 || in->b.k != ZV_TMP) continue;
+                if (in->imm <= 8 || in->imm > 4096) continue;
+                if (in->a.k == ZV_TMP) {
+                    int db = defblk[in->a.n];
+                    if (db < 0 || in_loop(&g, li, db)) continue;
+                }
+                int bv = (int)in->b.n;
+                if (defblk[bv] < 0 || !in_loop(&g, li, defblk[bv])) continue;
+                ZInst *ld = &f->insts[defk[bv]];
+                if (ld->op != ZI_LOAD || ld->vol || ld->a.k != ZV_ALLOCA) continue;
+                int iv = (int)ld->a.n;
+                int ivty = ld->ty;
+                if (!f->allocas[iv].promo || m->types[ivty].kind != ZT_INT || m->types[ivty].bits != 64) continue;
+                // Find the unique store to iv inside this loop; must be in latch as iv += const.
+                int nst = 0;
+                int st_k = -1;
+                long long step = 0;
+                int st_ok = 1;
+                for (int jj = 0; jj < L->nbody && st_ok; jj++) {
+                    int bb = L->body[jj];
+                    for (int kk = g.start[bb] + 1; kk < g.term[bb]; kk++) {
+                        ZInst *x = &f->insts[kk];
+                        if (x->op == ZI_STORE && x->a.k == ZV_ALLOCA && (int)x->a.n == iv) {
+                            if (x->vol || bb != latch || x->b.k != ZV_TMP) { st_ok = 0; break; }
+                            nst++;
+                            st_k = kk;
+                            int yv = (int)x->b.n;
+                            if (defblk[yv] < 0) { st_ok = 0; break; }
+                            ZInst *add = &f->insts[defk[yv]];
+                            if (add->op != ZI_BIN || add->sub != ZB_ADD) { st_ok = 0; break; }
+                            ZV lv = zv_none();
+                            ZV sv = zv_none();
+                            if (add->b.k == ZV_INT) { lv = add->a; sv = add->b; }
+                            else if (add->a.k == ZV_INT) { lv = add->b; sv = add->a; }
+                            else { st_ok = 0; break; }
+                            if (lv.k != ZV_TMP || defk[lv.n] < 0) { st_ok = 0; break; }
+                            ZInst *l2 = &f->insts[defk[lv.n]];
+                            if (l2->op != ZI_LOAD || l2->vol || l2->a.k != ZV_ALLOCA || (int)l2->a.n != iv) {
+                                st_ok = 0;
+                                break;
+                            }
+                            step = sv.n;
+                        }
+                    }
+                }
+                if (!st_ok || nst != 1 || st_k < 0 || step == 0 || step < -64 || step > 64) continue;
+                if (b == latch && k > st_k) continue;
+                int ci = -1;
+                for (int i = 0; i < nc; i++) {
+                    LsrCand *c = &cands[i];
+                    if (c->li == li && c->iv == iv && c->stride == in->imm &&
+                        c->base.k == in->a.k && c->base.n == in->a.n && c->ptr_ty == in->ty) {
+                        ci = i;
+                        break;
+                    }
+                }
+                if (ci < 0) {
+                    if (nc >= LSR_MAX) continue;
+                    ci = nc++;
+                    LsrCand *c = &cands[ci];
+                    c->li = li;
+                    c->pre = pre;
+                    c->latch = latch;
+                    c->st_k = st_k;
+                    c->iv = iv;
+                    c->ivty = ivty;
+                    c->ptr_ty = in->ty;
+                    c->base = in->a;
+                    c->stride = in->imm;
+                    c->step = step;
+                    c->pv = -1;
+                    c->replaced = 0;
+                }
+                repl[k] = ci + 1;
+                cands[ci].replaced++;
+            }
+        }
+    }
+    int any = 0;
+    for (int i = 0; i < nc; i++) {
+        if (cands[i].replaced > 0) {
+            cands[i].pv = zir_new_alloca(m, f, 8, 8);
+            f->allocas[cands[i].pv].promo = 1;
+            any = 1;
+        }
+    }
+    if (!any) {
+        c::free(repl);
+        c::free(defblk);
+        c::free(defk);
+        return 0;
+    }
+    int ptr = zt_ptr(m);
+    IBuf out;
+    ib_init(&out, f->n + (size_t)nc * 8);
+    cur = 0;
+    for (size_t k = 0; k < f->n; k++) {
+        ZInst *in = &f->insts[k];
+        if (in->op == ZI_LABEL) {
+            cur = in->t1;
+            ib_copy(&out, in);
+            continue;
+        }
+        int line = in->line;
+        if (is_term(in->op)) {
+            for (int i = 0; i < nc; i++) {
+                LsrCand *c = &cands[i];
+                if (c->pre != cur) continue;
+                int t0 = zir_new_temp(m, f, c->ivty);
+                ZInst *ld = ib_push(&out, ZI_LOAD);
+                ld->dst = t0;
+                ld->ty = c->ivty;
+                ld->a = zv_make(ZV_ALLOCA, ptr, c->iv);
+                ld->imm = 8;
+                ld->line = line;
+                int p0 = zir_new_temp(m, f, c->ptr_ty);
+                ZInst *pa = ib_push(&out, ZI_PTRADD);
+                pa->dst = p0;
+                pa->ty = c->ptr_ty;
+                pa->a = c->base;
+                pa->b = zv_make(ZV_TMP, c->ivty, t0);
+                pa->imm = c->stride;
+                pa->line = line;
+                ZInst *st = ib_push(&out, ZI_STORE);
+                st->ty = c->ptr_ty;
+                st->a = zv_make(ZV_ALLOCA, ptr, c->pv);
+                st->b = zv_make(ZV_TMP, c->ptr_ty, p0);
+                st->imm = 8;
+                st->line = line;
+            }
+            ib_copy(&out, in);
+            continue;
+        }
+        if (repl[k] > 0) {
+            LsrCand *c = &cands[repl[k] - 1];
+            ZInst *ld = ib_push(&out, ZI_LOAD);
+            ld->dst = in->dst;
+            ld->ty = in->ty;
+            ld->a = zv_make(ZV_ALLOCA, ptr, c->pv);
+            ld->imm = 8;
+            ld->line = line;
+            continue;
+        }
+        ib_copy(&out, in);
+        for (int i = 0; i < nc; i++) {
+            LsrCand *c = &cands[i];
+            if (c->st_k != (int)k) continue;
+            int pc = zir_new_temp(m, f, c->ptr_ty);
+            ZInst *ld = ib_push(&out, ZI_LOAD);
+            ld->dst = pc;
+            ld->ty = c->ptr_ty;
+            ld->a = zv_make(ZV_ALLOCA, ptr, c->pv);
+            ld->imm = 8;
+            ld->line = line;
+            int pn = zir_new_temp(m, f, c->ptr_ty);
+            ZInst *pa = ib_push(&out, ZI_PTRADD);
+            pa->dst = pn;
+            pa->ty = c->ptr_ty;
+            pa->a = zv_make(ZV_TMP, c->ptr_ty, pc);
+            pa->b = zv_int(m, i64, c->step * c->stride);
+            pa->imm = 1;
+            pa->line = line;
+            ZInst *st = ib_push(&out, ZI_STORE);
+            st->ty = c->ptr_ty;
+            st->a = zv_make(ZV_ALLOCA, ptr, c->pv);
+            st->b = zv_make(ZV_TMP, c->ptr_ty, pn);
+            st->imm = 8;
+            st->line = line;
+        }
+    }
+    ib_commit(m, f, &out);
+    c::free(repl);
+    c::free(defblk);
+    c::free(defk);
     return 1;
 }
 
@@ -6111,6 +6409,81 @@ static void specialize_calls(Nopt *o) {
     c::free(attempts);
 }
 
+// Hoists non-TLS global addresses used repeatedly with non-constant indices
+// (e.g. lexer lookup tables such as SYNTAX_CLASS) to the function entry block,
+// avoiding repeated `lea sym(%rip)` inside loops. Runs after the last
+// zir_optimize_fn so simplify_ptradd cannot fold `ptradd(global, 0)` back.
+static void hoist_globals(Nopt *o, ZFunc *f) {
+    if (!may_loop(f)) return;
+    ZMod *m = o->m;
+    int gsym[8];
+    int gcnt[8];
+    int gty[8];
+    int gtmp[8];
+    int ng = 0;
+    for (size_t k = 0; k < f->n; k++) {
+        ZInst *in = &f->insts[k];
+        if (in->op != ZI_PTRADD || in->a.k != ZV_GLOBAL || in->b.k == ZV_INT) continue;
+        int sym = (int)in->a.n;
+        if (m->syms[sym].tls) continue;
+        int idx = -1;
+        for (int i = 0; i < ng; i++) {
+            if (gsym[i] == sym) { idx = i; break; }
+        }
+        if (idx < 0) {
+            if (ng >= 8) continue;
+            idx = ng++;
+            gsym[idx] = sym;
+            gcnt[idx] = 0;
+            gty[idx] = in->ty;
+            gtmp[idx] = -1;
+        }
+        gcnt[idx]++;
+    }
+    int n_hoist = 0;
+    for (int i = 0; i < ng; i++) {
+        if (gcnt[i] >= 3) n_hoist++;
+    }
+    if (n_hoist == 0) return;
+    int first_lab = -1;
+    for (size_t k = 0; k < f->n; k++) {
+        if (f->insts[k].op < 0) continue;
+        if (f->insts[k].op == ZI_LABEL) first_lab = (int)k;
+        break;
+    }
+    if (first_lab < 0) return;
+    int i64 = zt_int(m, 64);
+    IBuf out;
+    ib_init(&out, f->n + (size_t)n_hoist);
+    for (size_t k = 0; k < f->n; k++) {
+        ZInst *in = &f->insts[k];
+        ib_copy(&out, in);
+        if ((int)k == first_lab) {
+            for (int i = 0; i < ng; i++) {
+                if (gcnt[i] < 3) continue;
+                int gt = zir_new_temp(m, f, gty[i]);
+                gtmp[i] = gt;
+                ZInst *ho = ib_push(&out, ZI_PTRADD);
+                ho->dst = gt;
+                ho->ty = gty[i];
+                ho->a = zv_make(ZV_GLOBAL, gty[i], gsym[i]);
+                ho->b = zv_int(m, i64, 0);
+                ho->imm = 1;
+                ho->line = in->line;
+            }
+        } else if (in->op == ZI_PTRADD && in->a.k == ZV_GLOBAL && in->b.k != ZV_INT) {
+            int sym = (int)in->a.n;
+            for (int i = 0; i < ng; i++) {
+                if (gsym[i] == sym && gtmp[i] >= 0) {
+                    out.p[out.n - 1].a = zv_make(ZV_TMP, in->ty, gtmp[i]);
+                    break;
+                }
+            }
+        }
+    }
+    ib_commit(m, f, &out);
+}
+
 // Runs the native optimizer over every function of `m` at optimization level
 // `level` (nothing below 1). Returns null, or (only when ZC_ZIR_VERIFY is
 // set and the result is malformed) a heap allocated verifier message.
@@ -6155,7 +6528,8 @@ char *zir_optimize_native(ZMod *m, int level) {
         form_rotates(m, s->fn);
         nonneg_exts(m, s->fn);
         narrow_cmps(m, s->fn);
-        hoist_consts(&o, s->fn);
+        if (o.a64) hoist_consts(&o, s->fn);
+        hoist_globals(&o, s->fn);
         cold_layout(m, s->fn);
         latch_layout(m, s->fn);
     }
