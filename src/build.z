@@ -643,6 +643,18 @@ static int cflags_want_debug_info(const char *cflags) {
     return want;
 }
 
+static int target_is_native(const char *triple) {
+    if (!triple) return 1;
+    char *host = llvmobj::host_triple();
+    const char *a = string::chr(triple, '-');
+    const char *b = string::chr(host, '-');
+    int same = string::cmp(triple, host) == 0 ||
+        (a && b && a - triple == b - host && string::ncmp(triple, host, (size_t)(a - triple)) == 0
+         && string::cmp(target_system(triple), target_system(host)) == 0);
+    z::free(host);
+    return same;
+}
+
 // Picks a faster linker than the C compiler's default unless the project
 // chose one: mold or lld on ELF (GNU ld is several times slower on large
 // links). On MinGW, GNU ld keeps every function that has unwind data (its
@@ -655,6 +667,8 @@ static void fast_linker_ldflags(const ProjectConfig *cfg, const char *cc, vec::V
     }
     ObjectFormat format = target_object_format(cfg->triple);
     if (format == ObjectFormat::FORMAT_ELF) {
+        // A linker on PATH need not be discoverable by a cross GCC driver.
+        if (!target_is_native(cfg->triple)) return;
         const char *tool[] = {"mold", "ld.lld"};
         const char *flag[] = {"-fuse-ld=mold", "-fuse-ld=lld"};
         for (int i = 0; i < 2; i++) {
@@ -673,18 +687,6 @@ static void fast_linker_ldflags(const ProjectConfig *cfg, const char *cc, vec::V
     if (lld.error) return;
     z::free(lld.val);
     extra_ld->push(string::dup("-fuse-ld=lld"));
-}
-
-static int target_is_native(const char *triple) {
-    if (!triple) return 1;
-    char *host = llvmobj::host_triple();
-    const char *a = string::chr(triple, '-');
-    const char *b = string::chr(host, '-');
-    int same = string::cmp(triple, host) == 0 ||
-        (a && b && a - triple == b - host && string::ncmp(triple, host, (size_t)(a - triple)) == 0
-         && string::cmp(target_system(triple), target_system(host)) == 0);
-    z::free(host);
-    return same;
 }
 
 int triple_is_host(const char *triple) { return target_is_native(triple); }
@@ -2323,17 +2325,26 @@ static result<void *> bundle_c_archives(const ProjectConfig *cfg, const char *li
 // imports, so a static link can be fully static; `quiet` repeats a selection
 // without its warnings. Returns whether the executable is linked with -static.
 static int link_arguments(const ProjectConfig *cfg, const vec::Vec<BuildEntry> *entries,
-                          const vec::Vec<DylibRef> *dylibs, const char *link_target, const char *cc, int shared,
+                          const vec::Vec<DylibRef> *dylibs, const char *link_target, const char *cc, const char *shared_name,
                           int strict, int quiet, vec::Vec<char *> *extra_ld, vec::Vec<char *> *link_inputs, int *ok) {
     if (link_target) extra_ld->push(string::dup(link_target));
+    ObjectFormat format = target_object_format(cfg->triple);
+    int macho = format == ObjectFormat::FORMAT_MACHO;
+    if (shared_name) {
+        extra_ld->push(string::dup(macho ? "-dynamiclib" : "-shared"));
+        if (format != ObjectFormat::FORMAT_COFF) {
+            char *arg = string::concat(macho ? "-Wl,-install_name,@rpath/" : "-Wl,-soname,", shared_name);
+            extra_ld->push(quote_link_arg(arg));
+            z::free(arg);
+        }
+    }
     int any_shared = 0;
     if (!collect_link_libraries(cfg, entries, dylibs, extra_ld, link_inputs, &any_shared, strict, quiet)) *ok = 0;
     // C libraries built from source are part of the project. A shared library
     // keeps every member so importers can call the C API through it.
-    int macho = target_object_format(cfg->triple) == ObjectFormat::FORMAT_MACHO;
     for (size_t i = 0; i < cfg->clib_archives.length; i++) {
         const char *archive = cfg->clib_archives.data[i];
-        if (!shared) {
+        if (!shared_name) {
             add_link_input(extra_ld, link_inputs, archive);
         } else if (macho) {
             char *arg = string::concat("-Wl,-force_load,", archive);
@@ -2354,12 +2365,12 @@ static int link_arguments(const ProjectConfig *cfg, const vec::Vec<BuildEntry> *
     // Shared objects keep their C dependencies shared: system archives are
     // rarely position independent.
     int all_static = !any_shared;
-    if (!shared || link_mode_dynamic(cfg->link_mode)) {
+    if (!shared_name || link_mode_dynamic(cfg->link_mode)) {
         if (!select_c_libraries(cfg, cc, extra_ld, c_from, &all_static, quiet)) *ok = 0;
     }
     int full_static = strict && (cfg->link_mode == LinkMode::MODE_FORCE_STATIC || all_static);
     if (full_static) extra_ld->push(string::dup("-static"));
-    if (!shared) dead_code_ldflags(cfg, extra_ld);
+    if (!shared_name) dead_code_ldflags(cfg, extra_ld);
     strip_ldflags(cfg, extra_ld);
     fast_linker_ldflags(cfg, cc, extra_ld);
     return full_static;
@@ -5842,12 +5853,12 @@ static result<void *> build_project_outputs(const ProjectConfig *cfg) {
         // --static first tries a fully static link without shared libraries that
         // nothing imports; --force-static only ever does that.
         int strict = !shared && link_mode_static(cfg->link_mode);
-        int full_static = link_arguments(cfg, &entries, &dylibs, link_target, cc, shared, strict, 0, &extra_ld,
+        int full_static = link_arguments(cfg, &entries, &dylibs, link_target, cc, shared ? library_name : null, strict, 0, &extra_ld,
                                          &link_inputs, &libraries_ok);
         if (strict && !full_static && cfg->link_mode == LinkMode::MODE_STATIC) {
             free_link_arguments(&extra_ld, &link_inputs);
             libraries_ok = 1;
-            link_arguments(cfg, &entries, &dylibs, link_target, cc, shared, 0, 1, &extra_ld, &link_inputs, &libraries_ok);
+            link_arguments(cfg, &entries, &dylibs, link_target, cc, null, 0, 1, &extra_ld, &link_inputs, &libraries_ok);
             io::eprintf("warning: --static: some libraries are only available as shared objects; the executable is linked dynamically\n");
         }
 
@@ -5882,15 +5893,9 @@ static result<void *> build_project_outputs(const ProjectConfig *cfg) {
             lr = err("could not select library linkage");
         } else if (link_fresh) {
             lr = ok(null);
-        } else if (shared) {
-            c::remove(link_stamp_path);
-            lr = link_shared(
-                (const char **)obj_files.data, obj_files.length,
-                out_path, library_name, cc,
-                (const char **)extra_ld.data, extra_ld.length);
         } else {
             c::remove(link_stamp_path);
-            lr = link_executable(
+            lr = link_objects(
                 (const char **)obj_files.data, obj_files.length,
                 out_path, cc,
                 (const char **)extra_ld.data, extra_ld.length);
@@ -5898,9 +5903,9 @@ static result<void *> build_project_outputs(const ProjectConfig *cfg) {
                 // Usually a C runtime without static archives (e.g. no libc.a).
                 io::eprintf("warning: --static: a fully static link failed; linking dynamically\n");
                 free_link_arguments(&extra_ld, &link_inputs);
-                link_arguments(cfg, &entries, &dylibs, link_target, cc, shared, 0, 1, &extra_ld, &link_inputs,
+                link_arguments(cfg, &entries, &dylibs, link_target, cc, null, 0, 1, &extra_ld, &link_inputs,
                                &libraries_ok);
-                lr = link_executable(
+                lr = link_objects(
                     (const char **)obj_files.data, obj_files.length,
                     out_path, cc,
                     (const char **)extra_ld.data, extra_ld.length);

@@ -902,7 +902,7 @@ result<void *> compile_c_to_obj(const char *c_file, const char *out_path, const 
     return ok(null);
 }
 
-result<void *> link_executable(const char **obj_files, size_t num_objs, const char *output, const char *cc, const char **ldflags, size_t num_ldflags) {
+result<void *> link_objects(const char **obj_files, size_t num_objs, const char *output, const char *cc, const char **ldflags, size_t num_ldflags) {
     if (!cc || !*cc) cc = "gcc";
 
     mangle::StrBuf cmd; cmd.init();
@@ -958,50 +958,6 @@ result<void *> link_archive(const char **obj_files, size_t num_objs, const char 
     if (status != 0) return err(out.take());
     out.drop();
     if (c::rename(temp, output) != 0) return err("could not replace the archive");
-    return ok(null);
-}
-
-result<void *> link_shared(const char **obj_files, size_t num_objs, const char *output, const char *soname, const char *cc, const char **ldflags, size_t num_ldflags) {
-    if (!cc || !*cc) cc = "gcc";
-
-    mangle::StrBuf cmd; cmd.init();
-    cmd.push(cc);
-    cmd.push(" -shared");
-    if (soname && *soname) {
-        int is_win = string::find(cc, "mingw") || string::find(cc, "windows");
-        int is_mac = string::find(cc, "darwin") || string::find(cc, "apple");
-        if (is_mac) {
-            cmd.push(" -Wl,-install_name,@rpath/");
-            cmd.push(soname);
-        } else if (!is_win) {
-            cmd.push(" -Wl,-soname,");
-            cmd.push(soname);
-        }
-    }
-    for (size_t i = 0; i < num_objs; i++) {
-        cmd.push(" \""); cmd.push(obj_files[i]); cmd.push("\"");
-    }
-    cmd.push(" -o \""); cmd.push(output); cmd.push("\"");
-    for (size_t i = 0; i < num_ldflags; i++) {
-        cmd.push_char(' '); cmd.push(ldflags[i]);
-    }
-    cmd.push(" 2>&1");
-
-    char *full_cmd = cmd.take();
-    void *pipe = io::popen(full_cmd, "r");
-    z::free(full_cmd);
-    if (!pipe) return err("failed to run linker");
-
-    mangle::StrBuf out; out.init();
-    char tmp[4096];
-    while (io::readline(pipe, tmp, sizeof(tmp)) > 0) { out.push(tmp); }
-    int status = io::pclose(pipe);
-
-    if (status != 0) {
-        char *msg = out.take();
-        return err(msg ? msg : "shared link failed");
-    }
-    out.drop();
     return ok(null);
 }
 

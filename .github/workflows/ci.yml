@@ -115,3 +115,4 @@ jobs:
           ./bootstrap/build/macos/zc build zstd
           ./bootstrap/build/macos/zc build .
           build/zc build zstd --backend=native
+          otool -D zstd/build/libzlang.so | grep -Fx '@rpath/libzlang.so'

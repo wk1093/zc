@@ -191,8 +191,9 @@ only the code a program reaches: a hello world that imports `z::io` from `libzla
 The C backend passes `-ffunction-sections -fdata-sections` to the C compiler instead, except on
 Mach-O, where objects are already split at symbols.
 
-Unless `ldflags` chooses a linker (`-fuse-ld=...`), ELF links use `mold` or, failing that,
+Unless `ldflags` chooses a linker (`-fuse-ld=...`), host ELF links use `mold` or, failing that,
 `ld.lld` when either is on `PATH`, since GNU ld is several times slower on large links.
+ELF cross-builds use the target compiler driver's default linker unless explicitly overridden.
 
 GNU ld keeps every Windows function that has unwind data, so MinGW executables built from
 LLVM- or native-generated objects (the LLVM and native backends, or the C backend with clang) link with
