@@ -3,6 +3,7 @@ name = z
 target = lib
 output = zlang
 version = 0.1.0
+license = MIT
 
 [build]
 src = src

@@ -333,3 +333,7 @@ A shared library is linked (`-L`, `-l`, `-Wl,-rpath`, all with absolute paths) o
 ---
 
 See [TODO.md](TODO.md) for planned language features and tooling improvements.
+
+## License
+
+zc and the Z standard library are released under the [MIT License](LICENSE).

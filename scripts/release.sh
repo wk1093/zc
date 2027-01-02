@@ -107,6 +107,7 @@ for t in "${TRIPLES[@]}"; do
     fi
 
     cp -r "$ROOT/docs/." "$pkg/share/doc/z/"
+    cp "$ROOT/LICENSE" "$pkg/share/doc/z/LICENSE"
     tar -C "$stage" -czf "$OUT/zc-$VERSION-$t.tar.gz" "zc-$VERSION-$t"
     log "$t" "wrote $OUT/zc-$VERSION-$t.tar.gz"
 done

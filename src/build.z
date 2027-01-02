@@ -707,17 +707,30 @@ static char *bundled_lib_dir(const char *triple) {
     char *slash = string::rchr(exe, '/');
     if (!slash) { z::free(exe); return null; }
     *slash = 0;
-    char *root = string::concat(exe, "/../lib/z");
-    z::free(exe);
+    char *exe_dir = exe;
+    char *root = string::concat(exe_dir, "/../lib/z");
     if (triple) {
         char *dir = string::concat(root, "/");
         char *target = string::concat(dir, triple);
         z::free(dir);
-        if (dir_has_stdlib(target)) { z::free(root); return target; }
+        if (dir_has_stdlib(target)) { z::free(root); z::free(exe_dir); return target; }
         z::free(target);
     }
-    if (target_is_native(triple) && dir_has_stdlib(root)) return root;
+    if (target_is_native(triple) && dir_has_stdlib(root)) { z::free(exe_dir); return root; }
     z::free(root);
+    // An uninstalled compiler in a source checkout (build/zc, bootstrap/zc)
+    // uses the checkout's standard library build, zstd/build[/<triple>].
+    char *checkout = string::concat(exe_dir, "/../zstd/build");
+    z::free(exe_dir);
+    if (triple) {
+        char *dir = string::concat(checkout, "/");
+        char *target = string::concat(dir, triple);
+        z::free(dir);
+        if (dir_has_stdlib(target)) { z::free(checkout); return target; }
+        z::free(target);
+    }
+    if (target_is_native(triple) && dir_has_stdlib(checkout)) return checkout;
+    z::free(checkout);
     return null;
 }
 

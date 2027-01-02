@@ -3,6 +3,7 @@ name   = zc
 target = exe
 output = zc
 version = 0.1.0
+license = MIT
 
 [build]
 src      = src

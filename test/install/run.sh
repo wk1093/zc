@@ -188,4 +188,16 @@ echo "== target-specific standard library"
     "$sdk/bin/zc" run target-app --triple="$triple" --cc=gcc --backend="$BACKEND" > target.log 2>&1 || { cat target.log; exit 1; }
     tail -1 target.log
 )
+echo "== source checkout standard library"
+(
+    set -e
+    unset ZC_LIB_DIR
+    mkdir -p checkout/build checkout/zstd checkout-app/src
+    cp "$ZC" checkout/build/zc
+    cp -r "$ZSTD" checkout/zstd/build
+    printf '[project]\nname = checkoutapp\n\n[build]\ndylib_dirs = empty\n' > checkout-app/project.zproj
+    printf 'import z::io;\nint c::main() { io::println("checkout stdlib"); return 0; }\n' > checkout-app/src/main.z
+    checkout/build/zc run checkout-app --backend="$BACKEND" > checkout.log 2>&1 || { cat checkout.log; exit 1; }
+    tail -1 checkout.log
+)
 cd .. && rm -rf work

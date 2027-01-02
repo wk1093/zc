@@ -108,3 +108,5 @@ error loading project: unknown key in [install]: bogus
 == target-specific standard library
 missing target stdlib diagnosed
 target stdlib
+== source checkout standard library
+checkout stdlib
