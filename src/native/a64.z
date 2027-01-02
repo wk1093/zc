@@ -145,6 +145,9 @@ struct AW {
     unsigned long long *fast_mask;  // emitted fast entries
     unsigned char *fast_only;       // internal functions only called directly: no C entry
     unsigned int *fast_ro;          // fast entries: read-only by-value aggregates
+    int **fast_lay;                 // fast entries: chosen incoming argument register per param
+    unsigned char *lay_fixed;       // once emitted or called, layout cannot change
+    int symi;                       // symbol index of current function
     unsigned char *no_writes;       // functions that write no memory but their allocas
     unsigned long long *call_mask;  // per instruction: registers it clobbers
     unsigned long long writes;      // registers written by the current function's code
@@ -202,6 +205,12 @@ struct AW {
     int cfi_save[12];     // code offset after each callee-saved GP store
     int cfi_xsave[8];     // code offset after each callee-saved FP store
     int eh_sec;           // ELF .eh_frame section index (-1 if unused)
+    int cu_sec;           // Mach-O __compact_unwind section index (-1 if unused)
+    int dline_sec;        // ELF DWARF .debug_line section index (-1 if unused)
+    int *ln_off;
+    unsigned int *ln_line;
+    int nln;
+    int capln;
     long long va_stack;
     int cur;              // index of the instruction being lowered
     int next_label;       // label laid out right after the current instruction, or -1
@@ -1896,6 +1905,69 @@ static void caller_saves(AW *w, int k, int restore) {
     }
 }
 
+static void apply_layout(AW *w, int symi, ALoc *loc, int n) {
+    if (!w->fast_lay) return;
+    w->lay_fixed[symi] = 1;
+    int *lay = w->fast_lay[symi];
+    for (int i = 0; lay && i < n; i++) {
+        if (lay[i] >= 0) loc[i].reg[0] = lay[i];
+    }
+}
+
+static void choose_layout(AW *w, int symi) {
+    if (!w->fast_lay || w->lay_fixed[symi]) return;
+    int np = w->np;
+    ALoc *loc = (ALoc *)xcalloc((size_t)np + 1, sizeof(ALoc));
+    int sret;
+    int ngp;
+    int nfp;
+    assign_args(w, 1, &w->sa->ret, w->sa->params, np, np, loc, &sret, &ngp, &nfp);
+    unsigned long long ok = 0;
+    for (int j = 0; j < FAST_NGP; j++) ok |= 1ULL << FAST_GP[j];
+    for (int j = 0; j < FAST_NFP; j++) ok |= 1ULL << FAST_FP[j];
+    int *lay = (int *)xcalloc((size_t)np + 1, sizeof(int));
+    int bad = sret >= 0;
+    unsigned long long used = 0;
+    for (int i = 0; i < np; i++) {
+        lay[i] = -1;
+        ZAbi *a = &w->sa->params[i];
+        if (a->kind == ABI_IGNORE || loc[i].reg[0] < 0) continue;
+        if (a->kind != ABI_DIRECT || loc[i].reg[1] >= 0) bad = 1;
+    }
+    for (int i = 0; i < np && !bad; i++) {
+        int d = loc[i].reg[0];
+        if (d < 0 || w->sa->params[i].kind != ABI_DIRECT || w->home[w->nt + i] != VH_REG) continue;
+        int r = w->ra.loc[w->nt + i];
+        if (r < 0 || !((ok >> r) & 1) || ((used >> r) & 1) || (r >= V0) != (d >= V0)) continue;
+        lay[i] = r;
+        used |= 1ULL << r;
+    }
+    int changed = 0;
+    for (int i = 0; i < np && !bad; i++) {
+        int d = loc[i].reg[0];
+        if (d < 0 || w->sa->params[i].kind != ABI_DIRECT) continue;
+        if (lay[i] < 0) {
+            int r = d;
+            if ((used >> r) & 1) {
+                r = -1;
+                for (int j = 0; j < 64 && r < 0; j++) {
+                    if (((ok >> j) & 1) && !((used >> j) & 1) && (j >= V0) == (d >= V0)) r = j;
+                }
+            }
+            if (r < 0) bad = 1;
+            lay[i] = r;
+            used |= r >= 0 ? 1ULL << r : 0;
+        }
+        if (lay[i] != d) changed = 1;
+    }
+    z::free(loc);
+    if (bad || !changed) {
+        z::free(lay);
+        return;
+    }
+    w->fast_lay[symi] = lay;
+}
+
 static void gen_prologue(AW *w) {
     if (!w->noframe) {
         ins(w, 0xA9BF7BFD);     // stp x29, x30, [sp, #-16]!
@@ -1918,6 +1990,7 @@ static void gen_prologue(AW *w) {
     int ngp;
     int nfp;
     long long stk = assign_args(w, w->fast, &sa->ret, sa->params, np, np, loc, &sret, &ngp, &nfp);
+    if (w->fast) apply_layout(w, w->symi, loc, np);
     w->va_gp = ngp;
     w->va_fp = nfp;
     w->va_stack = stk;
@@ -3709,6 +3782,161 @@ static void a64_eh_fde(AW *w, int osi) {
     buf_set32(b, start, (unsigned int)(b->n - start - 4));
 }
 
+// Mach-O compact unwind entry (32 bytes in __LD,__compact_unwind) for arm64.
+static void a64_macho_compact_unwind(AW *w, int osi) {
+    if (w->cu_sec < 0) w->cu_sec = obj_section(w->o, "__compact_unwind", SK_COMPACT_UNWIND, 8, -1);
+    int cs = w->cu_sec;
+    Buf *b = &w->o->secs[cs].data;
+    size_t start = b->n;
+    unsigned int enc = 0;
+    if (!w->noframe) {
+        // UNWIND_ARM64_MODE_FRAME (0x04000000)
+        enc = 0x04000000u;
+        for (int i = 0; i < w->nsaved; i++) {
+            int r = w->saved[i];
+            if (r == 19 || r == 20) enc |= (1u << 0);
+            else if (r == 21 || r == 22) enc |= (1u << 1);
+            else if (r == 23 || r == 24) enc |= (1u << 2);
+            else if (r == 25 || r == 26) enc |= (1u << 3);
+            else if (r == 27 || r == 28) enc |= (1u << 4);
+        }
+        for (int i = 0; i < w->nxsaved; i++) {
+            int r = w->xsaved[i] - V0;
+            if (r == 8 || r == 9) enc |= (1u << 8);
+            else if (r == 10 || r == 11) enc |= (1u << 9);
+            else if (r == 12 || r == 13) enc |= (1u << 10);
+            else if (r == 14 || r == 15) enc |= (1u << 11);
+        }
+    } else {
+        // UNWIND_ARM64_MODE_FRAMELESS (0x02000000), stack size 0
+        enc = 0x02000000u;
+    }
+    obj_reloc(w->o, cs, (long long)start, osi, NR_ABS64, 0);
+    buf_u64(b, 0);                                      // functionStart
+    buf_u32(b, (unsigned int)w->o->secs[w->sec].data.n);// functionLength
+    buf_u32(b, enc);                                    // compactUnwindEncoding
+    buf_u64(b, 0);                                      // personalityFunction
+    buf_u64(b, 0);                                      // lsda
+}
+
+static void a64_eh_sleb(Buf *b, long long v) {
+    int more = 1;
+    while (more) {
+        unsigned int byte = (unsigned int)(v & 0x7f);
+        v >>= 7;
+        int sign = (byte & 0x40) != 0;
+        if ((v == 0 && !sign) || (v == -1 && sign)) more = 0;
+        else byte |= 0x80;
+        buf_u8(b, byte);
+    }
+}
+
+static void a64_dbg_record_line(AW *w, unsigned int line) {
+    if (!w->m->debug || !w->m->source_name || w->darwin || line == 0) return;
+    if (w->nln > 0 && w->ln_line[w->nln - 1] == line) return;
+    if (w->nln == w->capln) {
+        w->capln = w->capln ? w->capln * 2 : 64;
+        w->ln_off = (int *)c::realloc(w->ln_off, (size_t)w->capln * sizeof(int));
+        w->ln_line = (unsigned int *)c::realloc(w->ln_line, (size_t)w->capln * sizeof(unsigned int));
+    }
+    w->ln_off[w->nln] = (int)w->code->n;
+    w->ln_line[w->nln] = line;
+    w->nln++;
+}
+
+static void a64_dbg_init_line(AW *w) {
+    if (w->dline_sec >= 0) return;
+    w->dline_sec = obj_section(w->o, ".debug_line", SK_DEBUG, 1, -1);
+    Buf *b = &w->o->secs[w->dline_sec].data;
+    buf_u32(b, 0);
+    buf_u16(b, 4);
+    size_t hl = b->n;
+    buf_u32(b, 0);
+    size_t hs = b->n;
+    buf_u8(b, 4);             // minimum_instruction_length = 4 on AArch64
+    buf_u8(b, 1);
+    buf_u8(b, 1);
+    buf_u8(b, 0xfb);
+    buf_u8(b, 14);
+    buf_u8(b, 13);
+    unsigned char lens[12] = {0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1};
+    buf_put(b, lens, 12);
+    buf_u8(b, 0);
+    const char *src = w->m->source_name;
+    buf_put(b, src, c::strlen(src) + 1);
+    buf_u8(b, 0);
+    buf_u8(b, 0);
+    buf_u8(b, 0);
+    buf_u8(b, 0);
+    buf_set32(b, hl, (unsigned int)(b->n - hs));
+}
+
+static void a64_dbg_emit_func(AW *w) {
+    if (w->nln == 0 || !w->m->debug || !w->m->source_name || w->darwin) return;
+    a64_dbg_init_line(w);
+    int ds = w->dline_sec;
+    Buf *b = &w->o->secs[ds].data;
+    int fsym = obj_symbol(w->o, "", w->sec, 0, 0, SB_LOCAL, ST_NOTYPE);
+    buf_u8(b, 0); buf_u8(b, 9); buf_u8(b, 2);
+    obj_reloc(w->o, ds, (long long)b->n, fsym, NR_ABS64, 0);
+    buf_u64(b, 0);
+    int cur_pc = 0;
+    int cur_line = 1;
+    for (int i = 0; i < w->nln; i++) {
+        int dpc = w->ln_off[i] - cur_pc;
+        int dln = (int)w->ln_line[i] - cur_line;
+        if (dpc < 0) continue;
+        if (dpc > 0) {
+            buf_u8(b, 2);
+            a64_eh_uleb(b, (unsigned long long)(dpc / 4));
+            cur_pc = w->ln_off[i];
+        }
+        if (dln != 0) {
+            buf_u8(b, 3);
+            a64_eh_sleb(b, (long long)dln);
+            cur_line = (int)w->ln_line[i];
+        }
+        buf_u8(b, 1);
+    }
+    int fsize = (int)w->o->secs[w->sec].data.n;
+    if (fsize > cur_pc) {
+        buf_u8(b, 2);
+        a64_eh_uleb(b, (unsigned long long)((fsize - cur_pc) / 4));
+    }
+    buf_u8(b, 0); buf_u8(b, 1); buf_u8(b, 1);
+}
+
+static void a64_dbg_finish(AW *w) {
+    if (w->dline_sec < 0) return;
+    int ls = w->dline_sec;
+    Buf *lb = &w->o->secs[ls].data;
+    buf_set32(lb, 0, (unsigned int)(lb->n - 4));
+    int as = obj_section(w->o, ".debug_abbrev", SK_DEBUG, 1, -1);
+    Buf *ab = &w->o->secs[as].data;
+    buf_u8(ab, 1); buf_u8(ab, 0x11); buf_u8(ab, 0);
+    buf_u8(ab, 0x25); buf_u8(ab, 0x08);
+    buf_u8(ab, 0x03); buf_u8(ab, 0x08);
+    buf_u8(ab, 0x10); buf_u8(ab, 0x17);
+    buf_u8(ab, 0); buf_u8(ab, 0);
+    buf_u8(ab, 0);
+    int is = obj_section(w->o, ".debug_info", SK_DEBUG, 1, -1);
+    int asym = obj_symbol(w->o, "", as, 0, 0, SB_LOCAL, ST_NOTYPE);
+    int lsym = obj_symbol(w->o, "", ls, 0, 0, SB_LOCAL, ST_NOTYPE);
+    Buf *ib = &w->o->secs[is].data;
+    buf_u32(ib, 0);
+    buf_u16(ib, 4);
+    obj_reloc(w->o, is, (long long)ib->n, asym, NR_ABS32, 0);
+    buf_u32(ib, 0);
+    buf_u8(ib, 8);
+    buf_u8(ib, 1);
+    buf_put(ib, "zc", 3);
+    const char *src = w->m->source_name;
+    buf_put(ib, src, c::strlen(src) + 1);
+    obj_reloc(w->o, is, (long long)ib->n, lsym, NR_ABS32, 0);
+    buf_u32(ib, 0);
+    buf_set32(ib, 0, (unsigned int)(ib->n - 4));
+}
+
 static void gen_function(AW *w, int symi, int fast) {
     ZMod *m = w->m;
     ZSym *s = &m->syms[symi];
@@ -3720,6 +3948,7 @@ static void gen_function(AW *w, int symi, int fast) {
     ZSigAbi abi = *abi_sig(&w->at, s->sig);
     ZAbi *fparams = null;
     w->fast = fast;
+    w->symi = symi;
     if (fast) {
         fast_return(w, &abi.ret);
         fparams = (ZAbi *)xcalloc((size_t)sig->nparams + 1, sizeof(ZAbi));
@@ -3936,6 +4165,7 @@ static void gen_function(AW *w, int symi, int fast) {
         int nfp;
         ci->stack = assign_args(w, ci->target >= 0, &ci->ret, ci->abis, na2, m->sigs[x->sig].nparams, ci->loc,
                                 &ci->sret_reg, &ngp, &nfp);
+        if (ci->target >= 0) apply_layout(w, callee, ci->loc, na2);
         ci->clobbers = ~0ULL;
         if (w->call_mask && !w->clob_use[k]) {
             unsigned long long mask = callee < 0 ? ~0ULL : (ci->target >= 0 ? w->fast_mask[callee] : w->c_mask[callee]);
@@ -4152,8 +4382,10 @@ static void gen_function(AW *w, int symi, int fast) {
     w->labeloff = (long long *)xcalloc((size_t)w->nlabels + 1, sizeof(long long));
     for (int i = 0; i <= w->nlabels; i++) w->labeloff[i] = -1;
     w->nfix = 0;
+    w->nln = 0;
     w->writes = 0;
     w->call_clob = ~0ULL;
+    if (w->fast) choose_layout(w, symi);
     if (!w->error) gen_prologue(w);
     // Tail calls leave the frame first: nothing in it may be reachable.
     int tail_ok = w->c_mask && w->sp_ok && !w->noframe;
@@ -4167,6 +4399,7 @@ static void gen_function(AW *w, int symi, int fast) {
         ZInst *x = &f->insts[k];
         if (x->op < 0) continue;
         w->cur = k;
+        if (x->line > 0) a64_dbg_record_line(w, x->line);
         size_t nk = next_inst(f, (size_t)k);
         w->next_label = nk < f->n && f->insts[nk].op == ZI_LABEL ? f->insts[nk].t1 : -1;
         int tk = tail_ok ? tail_ret(w, k) : -1;
@@ -4212,7 +4445,11 @@ static void gen_function(AW *w, int symi, int fast) {
         if (fast) w->fast_mask[symi] = w->writes;
         else w->c_mask[symi] = w->writes;
     }
-    if (!w->darwin && !w->error) a64_eh_fde(w, osi);
+    if (w->darwin && !w->error) a64_macho_compact_unwind(w, osi);
+    else if (!w->darwin && !w->error) {
+        a64_eh_fde(w, osi);
+        a64_dbg_emit_func(w);
+    }
     // cleanup
     for (int k = 0; k < n; k++) {
         if (w->calls[k]) {
@@ -4443,6 +4680,8 @@ unsigned char *zir_to_a64(ZMod *m, int opt_level, size_t *size_out, char **error
     w->abi = abi;
     w->darwin = abi == TGT_DARWIN64;
     w->eh_sec = -1;
+    w->cu_sec = -1;
+    w->dline_sec = -1;
     w->opt_level = opt_level;
     w->call_clob = ~0ULL;
     abi_init(&w->at, m, abi);
@@ -4467,6 +4706,8 @@ unsigned char *zir_to_a64(ZMod *m, int opt_level, size_t *size_out, char **error
         w->fast_mask = (unsigned long long *)xcalloc((size_t)m->nsyms + 1, sizeof(unsigned long long));
         w->fast_only = (unsigned char *)xcalloc((size_t)m->nsyms + 1, 1);
         w->fast_ro = (unsigned int *)xcalloc((size_t)m->nsyms + 1, sizeof(unsigned int));
+        w->fast_lay = (int **)xcalloc((size_t)m->nsyms + 1, sizeof(int *));
+        w->lay_fixed = (unsigned char *)xcalloc((size_t)m->nsyms + 1, 1);
         for (int i = 0; i < m->nsyms; i++) {
             w->fastsym[i] = -1;
             w->c_mask[i] = ~0ULL;
@@ -4486,6 +4727,7 @@ unsigned char *zir_to_a64(ZMod *m, int opt_level, size_t *size_out, char **error
     } else {
         Buf out;
         c::memset(&out, 0, sizeof(Buf));
+        if (!w->darwin) a64_dbg_finish(w);
         if ((w->darwin ? obj_write_macho(w->o, &out) : obj_write_elf(w->o, &out)) != 0) {
             xfail_static(error_out, "internal error: failed to write the object file");
             buf_free(&out);
@@ -4495,12 +4737,17 @@ unsigned char *zir_to_a64(ZMod *m, int opt_level, size_t *size_out, char **error
         }
     }
     z::free(w->fix);
+    c::free(w->ln_off);
+    c::free(w->ln_line);
     z::free(w->symmap);
     z::free(w->fastsym);
     z::free(w->c_mask);
     z::free(w->fast_mask);
     z::free(w->fast_only);
     z::free(w->fast_ro);
+    for (int i = 0; w->fast_lay && i < m->nsyms; i++) z::free(w->fast_lay[i]);
+    z::free(w->fast_lay);
+    z::free(w->lay_fixed);
     c::free(w->no_writes);
     obj_free(w->o);
     return result;

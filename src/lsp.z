@@ -318,6 +318,15 @@ static c::struct_json_object *lsp_capabilities() {
     c::json_object_object_add(caps, "hoverProvider", c::json_object_new_boolean(1));
     c::json_object_object_add(caps, "documentFormattingProvider", c::json_object_new_boolean(1));
     c::json_object_object_add(caps, "documentSymbolProvider", c::json_object_new_boolean(1));
+    c::json_object_object_add(caps, "referencesProvider", c::json_object_new_boolean(1));
+    c::json_object_object_add(caps, "renameProvider", c::json_object_new_boolean(1));
+    c::json_object_object_add(caps, "workspaceSymbolProvider", c::json_object_new_boolean(1));
+    c::struct_json_object *sighelp = c::json_object_new_object();
+    c::struct_json_object *sigtrig = c::json_object_new_array();
+    c::json_object_array_add(sigtrig, c::json_object_new_string("("));
+    c::json_object_array_add(sigtrig, c::json_object_new_string(","));
+    c::json_object_object_add(sighelp, "triggerCharacters", sigtrig);
+    c::json_object_object_add(caps, "signatureHelpProvider", sighelp);
     c::struct_json_object *completion = c::json_object_new_object();
     c::struct_json_object *triggers = c::json_object_new_array();
     c::json_object_array_add(triggers, c::json_object_new_string("."));
@@ -684,6 +693,142 @@ static c::struct_json_object *lsp_document_symbols(const LspDocument *docs, c::s
     return out;
 }
 
+static c::struct_json_object *lsp_signature_help(const LspDocument *docs, c::struct_json_object *params) {
+    LspQuery q;
+    if (!lsp_query_begin(&q, docs, params)) return null;
+    int active = 0;
+    char *sig = find_signature_help(q.path, q.text, q.offset, q.cfg,
+                                    (const char **)q.open_paths.data, (const char **)q.open_texts.data,
+                                    q.open_paths.length, &active);
+    lsp_query_end(&q);
+    if (!sig) return null;
+    c::struct_json_object *out = c::json_object_new_object();
+    c::struct_json_object *sigs = c::json_object_new_array();
+    c::struct_json_object *item = c::json_object_new_object();
+    c::json_object_object_add(item, "label", c::json_object_new_string(sig));
+    c::json_object_array_add(sigs, item);
+    c::json_object_object_add(out, "signatures", sigs);
+    c::json_object_object_add(out, "activeSignature", c::json_object_new_int(0));
+    c::json_object_object_add(out, "activeParameter", c::json_object_new_int(active));
+    z::free(sig);
+    return out;
+}
+
+static c::struct_json_object *lsp_ref_range(const LspDocument *docs, const DefRef *r) {
+    const char *text = null;
+    for (const LspDocument *d = docs; d; d = d->next) {
+        char *dp = lsp_file_path(d->uri);
+        if (dp && string::cmp(dp, r->path) == 0) text = d->text;
+        if (dp) z::free(dp);
+    }
+    char *disk = text ? null : read_text_file(r->path);
+    if (!text) text = disk;
+    size_t line0 = r->line > 0 ? r->line - 1 : 0;
+    size_t sc = text ? lsp_character(text, r->line, r->column) : (r->column > 0 ? r->column - 1 : 0);
+    size_t ec = text ? lsp_character(text, r->line, r->column + r->length) : sc + r->length;
+    if (disk) z::free(disk);
+    c::struct_json_object *range = c::json_object_new_object();
+    c::json_object_object_add(range, "start", lsp_json_position(line0, sc));
+    c::json_object_object_add(range, "end", lsp_json_position(line0, ec));
+    return range;
+}
+
+static c::struct_json_object *lsp_references(const LspDocument *docs, c::struct_json_object *params) {
+    LspQuery q;
+    c::struct_json_object *out = c::json_object_new_array();
+    if (!lsp_query_begin(&q, docs, params)) return out;
+    c::struct_json_object *ctx = lsp_field(params, "context");
+    c::struct_json_object *inc = ctx ? lsp_field(ctx, "includeDeclaration") : null;
+    int include_decl = !inc || c::json_object_get_boolean(inc);
+    DefRefs refs = find_references(q.path, q.text, q.offset, include_decl, q.cfg,
+                                   (const char **)q.open_paths.data, (const char **)q.open_texts.data,
+                                   q.open_paths.length);
+    for (size_t i = 0; i < refs.count; i++) {
+        char *ruri = lsp_file_uri(refs.items[i].path);
+        c::struct_json_object *loc = c::json_object_new_object();
+        c::json_object_object_add(loc, "uri", c::json_object_new_string(ruri));
+        c::json_object_object_add(loc, "range", lsp_ref_range(docs, &refs.items[i]));
+        c::json_object_array_add(out, loc);
+        z::free(ruri);
+    }
+    def_refs_free(&refs);
+    lsp_query_end(&q);
+    return out;
+}
+
+static c::struct_json_object *lsp_rename(const LspDocument *docs, c::struct_json_object *params) {
+    const char *new_name = lsp_string(lsp_field(params, "newName"));
+    if (!new_name || !*new_name) return null;
+    LspQuery q;
+    if (!lsp_query_begin(&q, docs, params)) return null;
+    DefRefs refs = find_references(q.path, q.text, q.offset, 1, q.cfg,
+                                   (const char **)q.open_paths.data, (const char **)q.open_texts.data,
+                                   q.open_paths.length);
+    c::struct_json_object *edit = c::json_object_new_object();
+    c::struct_json_object *changes = c::json_object_new_object();
+    for (size_t i = 0; i < refs.count; i++) {
+        char *ruri = lsp_file_uri(refs.items[i].path);
+        c::struct_json_object *arr = lsp_field(changes, ruri);
+        if (!arr) {
+            arr = c::json_object_new_array();
+            c::json_object_object_add(changes, ruri, arr);
+        }
+        c::struct_json_object *te = c::json_object_new_object();
+        c::json_object_object_add(te, "range", lsp_ref_range(docs, &refs.items[i]));
+        c::json_object_object_add(te, "newText", c::json_object_new_string(new_name));
+        c::json_object_array_add(arr, te);
+        z::free(ruri);
+    }
+    c::json_object_object_add(edit, "changes", changes);
+    def_refs_free(&refs);
+    lsp_query_end(&q);
+    return edit;
+}
+
+static c::struct_json_object *lsp_workspace_symbols(const LspDocument *docs, c::struct_json_object *params) {
+    const char *query = lsp_string(lsp_field(params, "query"));
+    if (!query) query = "";
+    vec::Vec<char *> owned = vec::Vec<char *>::new();
+    vec::Vec<char *> open_paths = vec::Vec<char *>::new();
+    vec::Vec<char *> open_texts = vec::Vec<char *>::new();
+    ProjectConfig *cfg = null;
+    for (const LspDocument *d = docs; d; d = d->next) {
+        char *dp = lsp_file_path(d->uri);
+        if (!dp) continue;
+        if (!cfg) {
+            result<ProjectConfig *> loaded = load_source_project(dp);
+            if (!loaded.error) cfg = loaded.val;
+        }
+        owned.push(dp);
+        open_paths.push(dp);
+        open_texts.push(d->text);
+    }
+    DefWsSymbols syms = find_workspace_symbols(query, cfg, (const char **)open_paths.data,
+                                               (const char **)open_texts.data, open_paths.length);
+    c::struct_json_object *out = c::json_object_new_array();
+    for (size_t i = 0; i < syms.count; i++) {
+        const DefWsSymbol *s = &syms.items[i];
+        DefRef r = { s->path, s->line, s->column, s->length };
+        char *suri = lsp_file_uri(s->path);
+        c::struct_json_object *loc = c::json_object_new_object();
+        c::json_object_object_add(loc, "uri", c::json_object_new_string(suri));
+        c::json_object_object_add(loc, "range", lsp_ref_range(docs, &r));
+        c::struct_json_object *obj = c::json_object_new_object();
+        c::json_object_object_add(obj, "name", c::json_object_new_string(s->name));
+        c::json_object_object_add(obj, "kind", c::json_object_new_int(s->kind));
+        c::json_object_object_add(obj, "location", loc);
+        c::json_object_array_add(out, obj);
+        z::free(suri);
+    }
+    def_ws_symbols_free(&syms);
+    if (cfg) project_config_free(cfg);
+    for (size_t i = 0; i < owned.length; i++) z::free(owned.data[i]);
+    owned.free();
+    open_paths.free();
+    open_texts.free();
+    return out;
+}
+
 int run_lsp() {
     LspCompiler compiler;
     compiler.index = c::clang_createIndex(0, 0);
@@ -745,6 +890,14 @@ int run_lsp() {
             lsp_reply(id, lsp_formatting(docs, lsp_field(message, "params")), 0, null);
         } else if (request && string::cmp(method, "textDocument/documentSymbol") == 0) {
             lsp_reply(id, lsp_document_symbols(docs, lsp_field(message, "params")), 0, null);
+        } else if (request && string::cmp(method, "textDocument/signatureHelp") == 0) {
+            lsp_reply(id, lsp_signature_help(docs, lsp_field(message, "params")), 0, null);
+        } else if (request && string::cmp(method, "textDocument/references") == 0) {
+            lsp_reply(id, lsp_references(docs, lsp_field(message, "params")), 0, null);
+        } else if (request && string::cmp(method, "textDocument/rename") == 0) {
+            lsp_reply(id, lsp_rename(docs, lsp_field(message, "params")), 0, null);
+        } else if (request && string::cmp(method, "workspace/symbol") == 0) {
+            lsp_reply(id, lsp_workspace_symbols(docs, lsp_field(message, "params")), 0, null);
         } else if (request && string::cmp(method, "textDocument/completion") == 0) {
             lsp_reply(id, lsp_completion(docs, lsp_field(message, "params")), 0, null);
         } else if (request) {

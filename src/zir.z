@@ -307,6 +307,7 @@ struct ZMod {
     char *triple;
     char *source_name;
     int darwin;
+    int debug;         // emit debug line info (-g)
     int ptr_size;      // bytes in a pointer (and in a relocation slot): 8 or 4
     int align64;       // alignment of i64 and f64 (4 on i386)
     int f80_size;      // storage of an x87 long double: 16 on x86-64, 12 on i386

@@ -712,6 +712,16 @@ static const char *storage(ZSym *s) {
     return s->linkage == ZL_INTERNAL || s->linkage == ZL_PRIVATE ? "static " : "";
 }
 
+static void emit_line_dir(StrBuf *out, const char *file, unsigned int line) {
+    out.push("#line ");
+    zir_buf_fmt(out, "%u \"", line);
+    for (const char *p = file; *p; p++) {
+        if (*p == '\\' || *p == '"') out.push_char('\\');
+        out.push_char(*p);
+    }
+    out.push("\"\n");
+}
+
 static void gen_function(CW *w, StrBuf *out, int symi) {
     ZMod *m = w->m;
     ZSym *s = &m->syms[symi];
@@ -732,7 +742,15 @@ static void gen_function(CW *w, StrBuf *out, int symi) {
         long long align = f->allocas[a].align < 1 ? 1 : f->allocas[a].align;
         zir_buf_fmt(out, "    unsigned char zir_a%d[%lld] ZIR_ALIGNED(%lld);\n", a, size, align);
     }
-    for (size_t k = 0; k < f->n && !w->error; k++) gen_inst(w, out, &f->insts[k]);
+    unsigned int last_line = 0;
+    for (size_t k = 0; k < f->n && !w->error; k++) {
+        ZInst *in = &f->insts[k];
+        if (m->debug && m->source_name && in->line > 0 && in->line != last_line) {
+            emit_line_dir(out, m->source_name, in->line);
+            last_line = in->line;
+        }
+        gen_inst(w, out, in);
+    }
     out.push("}\n\n");
     w->f = null;
 }

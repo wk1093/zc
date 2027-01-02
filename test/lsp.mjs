@@ -102,7 +102,7 @@ try {
     '{',
     request('init', 'initialize'),
     { method: 'initialized' },
-    request(2, 'textDocument/references'),
+    request(2, 'textDocument/nonexistent'),
     notification('didOpen', { textDocument: { uri, version: 1, text: valid } }),
     notification('didOpen', { textDocument: { uri: standalone, version: 1, text: syntaxError } }),
     notification('didChange', { textDocument: { uri: standalone, version: 2 }, contentChanges: [{ text: cError }] }),
@@ -221,6 +221,10 @@ try {
     query(10, 'completion', pos(7, 'int')),
     query(11, 'hover', pos(8, 'answer')),
     { id: 16, method: 'textDocument/documentSymbol', params: { textDocument: { uri } } },
+    query(17, 'signatureHelp', pos(8, 'answer(' , 'answer('.length)),
+    { id: 18, method: 'textDocument/references', params: { textDocument: { uri }, position: pos(7, 'local'), context: { includeDeclaration: true } } },
+    { id: 19, method: 'textDocument/rename', params: { textDocument: { uri }, position: pos(7, 'local'), newName: 'sum' } },
+    { id: 20, method: 'workspace/symbol', params: { query: 'twice' } },
     { id: 13, method: 'textDocument/formatting', params: { textDocument: { uri }, options: { tabSize: 4, insertSpaces: true } } },
     notification('didChange', { textDocument: { uri, version: 2 }, contentChanges: [{ text: editing }] }),
     memberTrigger(14, 6, '  size.'.length, '.'),
@@ -231,12 +235,21 @@ try {
   const caps = smart[0].result.capabilities;
   assert.equal(caps.hoverProvider, true);
   assert.equal(caps.documentSymbolProvider, true);
+  assert.equal(caps.referencesProvider, true);
+  assert.equal(caps.renameProvider, true);
+  assert.equal(caps.workspaceSymbolProvider, true);
+  assert.deepEqual(caps.signatureHelpProvider.triggerCharacters, ['(', ',']);
   assert.deepEqual(caps.completionProvider.triggerCharacters, ['.', ':', '>']);
   const byId = (id) => smart.find((reply) => reply.id === id);
   const docSyms = byId(16).result.map((s) => `${s.name}:${s.kind}`);
   assert.ok(docSyms.includes('Acc:23'));
   assert.ok(docSyms.includes('Acc::add:6'));
   assert.ok(docSyms.includes('twice:12'));
+  assert.equal(byId(18).result.length, 2);
+  assert.ok(byId(17).result && byId(17).result.signatures[0].label.includes('answer'));
+  assert.equal(byId(19).result.changes[uri].length, 2);
+  assert.ok(byId(19).result.changes[uri].every((e) => e.newText === 'sum'));
+  assert.ok(byId(20).result.some((s) => s.name === 'twice' && s.kind === 12));
   assert.equal(byId(4).result.contents.kind, 'markdown');
   assert.equal(byId(4).result.contents.value, '```zc\nint value\n```');
   const pointHover = byId(5).result.contents.value;

@@ -10,7 +10,8 @@ ns z::alloc;
 
 import z;
 import cstring;
-export cdep "stdlib.h";
+export cdep "stdio.h";
+cdep "stdlib.h";
 #ifndef _WIN32
 cdep "dlfcn.h";
 #endif
@@ -337,6 +338,19 @@ static void tracker_free(void *ctx, void *p, size_t size) {
 Allocator Tracker::allocator() {
     Allocator a = {self, tracker_alloc, tracker_resize, tracker_free};
     return a;
+}
+
+// Returns 1 if any allocations made through this tracker are still live.
+int Tracker::has_leaks() {
+    return self->live_allocs != 0 || self->live_bytes != 0;
+}
+
+// Prints a summary of live allocations to stderr if any remain; returns 1 on leak.
+int Tracker::report(const char *label) {
+    if (!self->has_leaks()) return 0;
+    c::fprintf(c::stderr, "leak[%s]: %zu allocation(s), %zu byte(s) still live (peak %zu bytes, total %zu allocs)\n",
+               label ? label : "tracker", self->live_allocs, self->live_bytes, self->peak_bytes, self->total_allocs);
+    return 1;
 }
 
 // ---- Typed helpers ----

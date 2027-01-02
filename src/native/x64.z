@@ -242,6 +242,13 @@ struct XW {
     int cfi_fp;           // code offset after `mov rbp, rsp`
     int cfi_save[8];      // code offset after each callee-saved push
     int eh_sec;           // ELF .eh_frame section index (-1 if unused)
+    int cu_sec;           // Mach-O __compact_unwind section index (-1 if unused)
+    int dline_sec;        // ELF DWARF .debug_line section index (-1 if unused)
+    size_t dline_hdr;     // offset of DWARF header_length end
+    int *ln_off;          // per-function line table PC offsets
+    unsigned int *ln_line;// per-function line numbers
+    int nln;
+    int capln;
     int coff;             // writing a COFF object
     int macho;            // writing a Mach-O object (Apple platforms)
     int *refptr;          // ZIR symbol -> COFF `.refptr.` pointer symbol (-1: none)
@@ -1379,6 +1386,9 @@ static void relax_branches(XW *w) {
             s->rel[r].off = off - cum[j];
         }
         w->prolog_end -= (int)fix_shift(f, cum, n, (long long)w->prolog_end);
+        for (int i = 0; i < w->nln; i++) {
+            w->ln_off[i] -= (int)fix_shift(f, cum, n, (long long)w->ln_off[i]);
+        }
     }
     for (int i = 0; i < n; i++) {
         long long at = (long long)f[i].at - cum[i];
@@ -4337,6 +4347,173 @@ static void eh_fde(XW *w, int osi) {
     buf_set32(b, start, (unsigned int)(b->n - start - 4));
 }
 
+// Mach-O compact unwind entry (32 bytes in __LD,__compact_unwind).
+static unsigned int x64_cu_reg(int r) {
+    switch (r) {
+    case RBX: return 1;
+    case R12: return 2;
+    case R13: return 3;
+    case R14: return 4;
+    case R15: return 5;
+    case RBP: return 6;
+    }
+    return 0;
+}
+
+static void macho_compact_unwind(XW *w, int osi) {
+    if (w->cu_sec < 0) w->cu_sec = obj_section(w->o, "__compact_unwind", SK_COMPACT_UNWIND, 8, -1);
+    int cs = w->cu_sec;
+    Buf *b = &w->o->secs[cs].data;
+    size_t start = b->n;
+    unsigned int enc = 0;
+    if (!w->noframe && w->nsaved <= 5) {
+        // UNWIND_X86_64_MODE_RBP_FRAME (0x01000000)
+        // offset (bits 16..23): 8-byte slots below saved rbp = nsaved
+        enc = 0x01000000u | ((unsigned int)w->nsaved << 16);
+        for (int i = 0; i < w->nsaved; i++) {
+            unsigned int code = x64_cu_reg(w->saved[i]);
+            enc |= code << (3 * i);
+        }
+    } else if (w->noframe && w->nsaved <= 6) {
+        // UNWIND_X86_64_MODE_STACK_IMMD (0x02000000)
+        // stack size in 8-byte slots (including return address)
+        unsigned int slots = (unsigned int)(w->nsaved + 1);
+        enc = 0x02000000u | (slots << 16);
+        if (w->nsaved > 0) {
+            enc |= (unsigned int)w->nsaved << 10;
+            for (int i = 0; i < w->nsaved; i++) {
+                unsigned int code = x64_cu_reg(w->saved[i]);
+                enc |= code << (3 * (w->nsaved - 1 - i));
+            }
+        }
+    }
+    obj_reloc(w->o, cs, (long long)start, osi, NR_ABS64, 0);
+    buf_u64(b, 0);                                      // functionStart
+    buf_u32(b, (unsigned int)w->o->secs[w->sec].data.n);// functionLength
+    buf_u32(b, enc);                                    // compactUnwindEncoding
+    buf_u64(b, 0);                                      // personalityFunction
+    buf_u64(b, 0);                                      // lsda
+}
+
+static void eh_sleb(Buf *b, long long v) {
+    int more = 1;
+    while (more) {
+        unsigned int byte = (unsigned int)(v & 0x7f);
+        v >>= 7;
+        int sign = (byte & 0x40) != 0;
+        if ((v == 0 && !sign) || (v == -1 && sign)) more = 0;
+        else byte |= 0x80;
+        buf_u8(b, byte);
+    }
+}
+
+static void dbg_record_line(XW *w, unsigned int line) {
+    if (!w->m->debug || !w->m->source_name || w->coff || w->macho || line == 0) return;
+    if (w->nln > 0 && w->ln_line[w->nln - 1] == line) return;
+    if (w->nln == w->capln) {
+        w->capln = w->capln ? w->capln * 2 : 64;
+        w->ln_off = (int *)c::realloc(w->ln_off, (size_t)w->capln * sizeof(int));
+        w->ln_line = (unsigned int *)c::realloc(w->ln_line, (size_t)w->capln * sizeof(unsigned int));
+    }
+    w->ln_off[w->nln] = (int)pc(w);
+    w->ln_line[w->nln] = line;
+    w->nln++;
+}
+
+static void dbg_init_line(XW *w) {
+    if (w->dline_sec >= 0) return;
+    w->dline_sec = obj_section(w->o, ".debug_line", SK_DEBUG, 1, -1);
+    Buf *b = &w->o->secs[w->dline_sec].data;
+    buf_u32(b, 0);            // unit_length (patched in dbg_finish)
+    buf_u16(b, 4);            // DWARF version 4
+    size_t hl = b->n;
+    buf_u32(b, 0);            // header_length (patched below)
+    size_t hs = b->n;
+    buf_u8(b, 1);             // minimum_instruction_length
+    buf_u8(b, 1);             // maximum_operations_per_instruction
+    buf_u8(b, 1);             // default_is_stmt
+    buf_u8(b, 0xfb);          // line_base = -5
+    buf_u8(b, 14);            // line_range = 14
+    buf_u8(b, 13);            // opcode_base = 13
+    unsigned char lens[12] = {0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1};
+    buf_put(b, lens, 12);
+    buf_u8(b, 0);             // include_directories terminator
+    const char *src = w->m->source_name;
+    buf_put(b, src, c::strlen(src) + 1);
+    buf_u8(b, 0);             // directory index
+    buf_u8(b, 0);             // mtime
+    buf_u8(b, 0);             // size
+    buf_u8(b, 0);             // file_names terminator
+    buf_set32(b, hl, (unsigned int)(b->n - hs));
+    w->dline_hdr = b->n;
+}
+
+static void dbg_emit_func(XW *w) {
+    if (w->nln == 0 || !w->m->debug || !w->m->source_name || w->coff || w->macho) return;
+    dbg_init_line(w);
+    int ds = w->dline_sec;
+    Buf *b = &w->o->secs[ds].data;
+    int fsym = obj_symbol(w->o, "", w->sec, 0, 0, SB_LOCAL, ST_NOTYPE);
+    buf_u8(b, 0); buf_u8(b, 9); buf_u8(b, 2);   // DW_LNE_set_address
+    obj_reloc(w->o, ds, (long long)b->n, fsym, NR_ABS64, 0);
+    buf_u64(b, 0);
+    int cur_pc = 0;
+    int cur_line = 1;
+    for (int i = 0; i < w->nln; i++) {
+        int dpc = w->ln_off[i] - cur_pc;
+        int dln = (int)w->ln_line[i] - cur_line;
+        if (dpc < 0) continue;
+        if (dpc > 0) {
+            buf_u8(b, 2);                        // DW_LNS_advance_pc
+            eh_uleb(b, (unsigned long long)dpc);
+            cur_pc = w->ln_off[i];
+        }
+        if (dln != 0) {
+            buf_u8(b, 3);                        // DW_LNS_advance_line
+            eh_sleb(b, (long long)dln);
+            cur_line = (int)w->ln_line[i];
+        }
+        buf_u8(b, 1);                            // DW_LNS_copy
+    }
+    int fsize = (int)w->o->secs[w->sec].data.n;
+    if (fsize > cur_pc) {
+        buf_u8(b, 2);
+        eh_uleb(b, (unsigned long long)(fsize - cur_pc));
+    }
+    buf_u8(b, 0); buf_u8(b, 1); buf_u8(b, 1);   // DW_LNE_end_sequence
+}
+
+static void dbg_finish(XW *w) {
+    if (w->dline_sec < 0) return;
+    int ls = w->dline_sec;
+    Buf *lb = &w->o->secs[ls].data;
+    buf_set32(lb, 0, (unsigned int)(lb->n - 4));
+    int as = obj_section(w->o, ".debug_abbrev", SK_DEBUG, 1, -1);
+    Buf *ab = &w->o->secs[as].data;
+    buf_u8(ab, 1); buf_u8(ab, 0x11); buf_u8(ab, 0);  // abbrev 1, DW_TAG_compile_unit, no children
+    buf_u8(ab, 0x25); buf_u8(ab, 0x08);              // DW_AT_producer, DW_FORM_string
+    buf_u8(ab, 0x03); buf_u8(ab, 0x08);              // DW_AT_name, DW_FORM_string
+    buf_u8(ab, 0x10); buf_u8(ab, 0x17);              // DW_AT_stmt_list, DW_FORM_sec_offset
+    buf_u8(ab, 0); buf_u8(ab, 0);
+    buf_u8(ab, 0);
+    int is = obj_section(w->o, ".debug_info", SK_DEBUG, 1, -1);
+    int asym = obj_symbol(w->o, "", as, 0, 0, SB_LOCAL, ST_NOTYPE);
+    int lsym = obj_symbol(w->o, "", ls, 0, 0, SB_LOCAL, ST_NOTYPE);
+    Buf *ib = &w->o->secs[is].data;
+    buf_u32(ib, 0);                                  // unit_length (patched below)
+    buf_u16(ib, 4);                                  // version 4
+    obj_reloc(w->o, is, (long long)ib->n, asym, NR_ABS32, 0);
+    buf_u32(ib, 0);                                  // debug_abbrev_offset
+    buf_u8(ib, 8);                                   // address_size
+    buf_u8(ib, 1);                                   // abbrev 1
+    buf_put(ib, "zc", 3);
+    const char *src = w->m->source_name;
+    buf_put(ib, src, c::strlen(src) + 1);
+    obj_reloc(w->o, is, (long long)ib->n, lsym, NR_ABS32, 0);
+    buf_u32(ib, 0);                                  // DW_AT_stmt_list
+    buf_set32(ib, 0, (unsigned int)(ib->n - 4));
+}
+
 // Index of the return right after call `k` when the call can become a jump
 // (register arguments only, the same result registers), else -1.
 static int tail_ret(XW *w, int k) {
@@ -4985,6 +5162,7 @@ static void gen_function(XW *w, int symi, int fast) {
     w->labeloff = (long long *)xcalloc((size_t)w->nlabels + 1, sizeof(long long));
     for (int i = 0; i <= w->nlabels; i++) w->labeloff[i] = -1;
     w->nfix = 0;
+    w->nln = 0;
     w->writes = 0;
     w->fwd_v = -1;
     if (!w->error) gen_prologue(w);
@@ -5000,6 +5178,7 @@ static void gen_function(XW *w, int symi, int fast) {
         ZInst *x = &f->insts[k];
         if (x->op < 0) continue;
         w->cur = k;
+        if (x->line > 0) dbg_record_line(w, x->line);
         if (w->call_mask && (!w->calls[k] || w->clob_use[k])) w->writes |= w->call_mask[k];
         size_t nk = next_inst(f, (size_t)k);
         w->next_label = nk < f->n && f->insts[nk].op == ZI_LABEL ? f->insts[nk].t1 : -1;
@@ -5047,7 +5226,11 @@ static void gen_function(XW *w, int symi, int fast) {
     }
     w->code = null;
     if (w->coff && !w->error) win_unwind(w, osi);
-    else if (!w->coff && !w->macho && !w->error) eh_fde(w, osi);
+    else if (w->macho && !w->error) macho_compact_unwind(w, osi);
+    else if (!w->coff && !w->macho && !w->error) {
+        eh_fde(w, osi);
+        dbg_emit_func(w);
+    }
     // cleanup
     for (int k = 0; k < n; k++) {
         if (w->calls[k]) {
@@ -5339,6 +5522,8 @@ unsigned char *zir_to_x64(ZMod *m, int opt_level, size_t *size_out, char **error
     w->coff = fmt == OBJ_COFF;
     w->macho = fmt == OBJ_MACHO;
     w->eh_sec = -1;
+    w->cu_sec = -1;
+    w->dline_sec = -1;
     abi_init(&w->at, m, abi);
     w->o = obj_new(EM_X86_64);
     if (w->macho) obj_macho_target(w->o, m->triple);
@@ -5399,6 +5584,7 @@ unsigned char *zir_to_x64(ZMod *m, int opt_level, size_t *size_out, char **error
     } else {
         Buf out;
         c::memset(&out, 0, sizeof(Buf));
+        if (!w->coff && !w->macho) dbg_finish(w);
         int bad = w->coff ? obj_write_coff(w->o, &out) : (w->macho ? obj_write_macho(w->o, &out) : obj_write_elf(w->o, &out));
         if (bad != 0) {
             xfail_static(error_out, "internal error: failed to write the object file");
@@ -5409,6 +5595,8 @@ unsigned char *zir_to_x64(ZMod *m, int opt_level, size_t *size_out, char **error
         }
     }
     z::free(w->fix);
+    c::free(w->ln_off);
+    c::free(w->ln_line);
     z::free(w->symmap);
     z::free(w->fastsym);
     z::free(w->c_mask);

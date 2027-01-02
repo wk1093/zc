@@ -1260,6 +1260,17 @@ static result<Pkg *> pick(Ctx *x, const char *name, vec::Vec<Req *> *reqs, const
         return err(msg);
     }
     serial::Node *e = index_version(root, best);
+    const char *min_zc = json_str(root, "min_zc");
+    if (min_zc && *min_zc) {
+#ifdef ZC_PROJECT_VERSION
+        if (ver_str_cmp(ZC_PROJECT_VERSION, min_zc) < 0) {
+            char *msg = fmt_str("package `{}` requires zc >= {}, but this compiler is {}",
+                                name, min_zc, ZC_PROJECT_VERSION);
+            z::free(want_src); z::free(want_intree);
+            return err(msg);
+        }
+#endif
+    }
     int versioned = !e && recipe;
     if (versioned) e = recipe;
     const char *src_type = versioned ? "in-tree" : json_str(e, "source");

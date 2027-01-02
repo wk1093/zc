@@ -48,7 +48,8 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential clang libclang-dev llvm-dev libjson-c-dev
+          sudo apt-get install -y build-essential clang libclang-dev llvm-dev libjson-c-dev \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross gcc-mingw-w64-x86-64 lld
           # Ubuntu keeps libclang and its clang-c headers under the LLVM prefix.
           echo "LIBRARY_PATH=$(llvm-config --libdir)" >> "$GITHUB_ENV"
           echo "CPATH=$(llvm-config --includedir)" >> "$GITHUB_ENV"
@@ -69,10 +70,10 @@ jobs:
       - name: Package
         if: steps.check.outputs.skip != 'true'
         run: |
-          scripts/release.sh --version nightly --out dist x86_64-linux-gnu
+          scripts/release.sh --version nightly --out dist x86_64-linux-gnu aarch64-linux-gnu x86_64-w64-mingw32
           # release.sh still writes a library-only archive when the compiler fails to build.
           tar -tzf "dist/$ASSET" | grep -qx 'zc-nightly-x86_64-linux-gnu/bin/zc'
-          (cd dist && sha256sum "$ASSET" > "$ASSET.sha256")
+          (cd dist && for f in *.tar.gz; do sha256sum "$f" > "$f.sha256"; done)
 
       - name: Smoke test the archive
         if: steps.check.outputs.skip != 'true'
@@ -97,4 +98,4 @@ jobs:
           else
             gh release create nightly --prerelease --title "zc nightly" --notes "$notes" --verify-tag
           fi
-          gh release upload nightly "dist/$ASSET" "dist/$ASSET.sha256" --clobber
+          gh release upload nightly dist/*.tar.gz dist/*.sha256 --clobber

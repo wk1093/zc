@@ -94,3 +94,21 @@ jobs:
           ZSTD_BACKEND=native test/run.sh --backends=native --triple=aarch64-linux-gnu \
             --cc=aarch64-linux-gnu-gcc --runner="qemu-aarch64 -L /usr/aarch64-linux-gnu" \
             --no-lsp -v
+  macos-build:
+    # Verifies the bootstrap compiler and standard library build on macOS arm64.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: brew install llvm json-c
+      - name: Build zc and zstd
+        run: |
+          LLVM_PREFIX="$(brew --prefix llvm)"
+          JSONC_PREFIX="$(brew --prefix json-c)"
+          export LIBRARY_PATH="$LLVM_PREFIX/lib:$JSONC_PREFIX/lib"
+          export CPATH="$LLVM_PREFIX/include:$JSONC_PREFIX/include"
+          export PATH="$LLVM_PREFIX/bin:$PATH"
+          make -C bootstrap -j"$(sysctl -n hw.ncpu)"
+          ./bootstrap/zc build zstd
+          ./bootstrap/zc build .
+          build/zc build zstd --backend=native

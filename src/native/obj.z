@@ -24,6 +24,8 @@ using namespace z;
 #Xdefine SK_PDATA  8     // COFF function table
 #Xdefine SK_TVARS  9     // Mach-O thread-local variable descriptors (made by the writer)
 #Xdefine SK_EH_FRAME 10  // ELF .eh_frame CFI unwind information
+#Xdefine SK_COMPACT_UNWIND 11 // Mach-O __LD,__compact_unwind
+#Xdefine SK_DEBUG    12    // non-alloc debug section (DWARF .debug_line, .debug_info, .debug_abbrev)
 
 // Symbol binding and type
 #Xdefine SB_LOCAL  0
@@ -62,6 +64,7 @@ using namespace z;
 #Xdefine NR_A64_TLVP_PAGE  35   // Mach-O: adrp of a thread-local variable descriptor
 #Xdefine NR_A64_TLVP_LO12  36   // Mach-O: ldr of its page offset
 #Xdefine NR_A64_PREL32     37   // ELF AArch64: 32-bit PC-relative offset (.eh_frame)
+#Xdefine NR_ABS32          38   // ELF: 32-bit absolute offset (DWARF .debug_info -> .debug_line/.debug_abbrev)
 
 #Xdefine EM_X86_64  62
 #Xdefine EM_AARCH64 183
@@ -287,6 +290,7 @@ static unsigned int elf_reloc_type(int machine, int kind) {
     if (machine == EM_X86_64) {
         switch (kind) {
         case NR_ABS64: return 1;
+        case NR_ABS32: return 10;
         case NR_X64_PC32: return 2;
         case NR_X64_PLT32: return 4;
         case NR_X64_GOTPCRELX: return 41;
@@ -296,6 +300,7 @@ static unsigned int elf_reloc_type(int machine, int kind) {
     } else if (machine == EM_AARCH64) {
         switch (kind) {
         case NR_ABS64: return 257;
+        case NR_ABS32: return 258;
         case NR_A64_CALL26: return 283;
         case NR_A64_JUMP26: return 282;
         case NR_A64_ADR_PAGE: return 275;
@@ -497,6 +502,7 @@ int obj_write_elf(NObj *o, Buf *out) {
         case SK_TDATA: flags |= SHF_WRITE | SHF_TLS; break;
         case SK_TBSS: flags |= SHF_WRITE | SHF_TLS; type = SHT_NOBITS; break;
         case SK_EH_FRAME: if (o->machine == EM_X86_64) type = SHT_X86_64_UNWIND; break;
+        case SK_DEBUG: flags = 0; break;
         }
         shdr(&body, names[sec_idx[i]], type, flags | gflag, off[sec_idx[i]], size[sec_idx[i]], 0, 0,
              (unsigned long long)s->align, 0);
@@ -791,9 +797,10 @@ int obj_write_coff(NObj *o, Buf *out) {
 #define MO_DATA   3
 #define MO_TVARS  4
 #define MO_TDATA  5
-#define MO_BSS    6
-#define MO_TBSS   7
-#define MO_N      8
+#define MO_UNWIND 6
+#define MO_BSS    7
+#define MO_TBSS   8
+#define MO_N      9
 
 static int macho_sec(int kind) {
     switch (kind) {
@@ -803,6 +810,7 @@ static int macho_sec(int kind) {
     case SK_DATA: return MO_DATA;
     case SK_TVARS: return MO_TVARS;
     case SK_TDATA: return MO_TDATA;
+    case SK_COMPACT_UNWIND: return MO_UNWIND;
     case SK_BSS: return MO_BSS;
     case SK_TBSS: return MO_TBSS;
     }
@@ -817,6 +825,7 @@ static const char *macho_sectname(int m) {
     case MO_DATA: return "__data";
     case MO_TVARS: return "__thread_vars";
     case MO_TDATA: return "__thread_data";
+    case MO_UNWIND: return "__compact_unwind";
     case MO_BSS: return "__bss";
     }
     return "__thread_bss";
@@ -1160,7 +1169,7 @@ int obj_write_macho(NObj *o, Buf *out) {
     for (int m = 0; m < MO_N; m++) {
         if (!mused[m]) continue;
         put_name16(&b, macho_sectname(m));
-        put_name16(&b, m == MO_TEXT || m == MO_CONST ? "__TEXT" : "__DATA");
+        put_name16(&b, m == MO_TEXT || m == MO_CONST ? "__TEXT" : (m == MO_UNWIND ? "__LD" : "__DATA"));
         buf_u64(&b, (unsigned long long)mstart[m]);
         buf_u64(&b, (unsigned long long)msize[m]);
         buf_u32(&b, macho_zerofill(m) ? 0 : (unsigned int)(data_off + mstart[m]));

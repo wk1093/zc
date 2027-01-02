@@ -3904,6 +3904,12 @@ static result<void *> build_codegen(const BuildCodegen *g, zir::ZMod *zmod, cons
     if (slen > 2 && (string::cmp(stem + slen - 2, ".o") == 0 || string::cmp(stem + slen - 2, ".c") == 0)) {
         stem[slen - 2] = '\0';
     }
+    int want_dbg = 0;
+    for (size_t i = 0; i < cfg->num_cflags; i++) {
+        if (cflags_want_debug_info(cfg->cflags[i])) want_dbg = 1;
+        else if (string::cmp(cfg->cflags[i], "-g0") == 0) want_dbg = 0;
+    }
+    zmod->debug = want_dbg;
     char *ll_path = cfg->emit_llvm ? string::concat(stem, ".ll") : null;
     char *zir_path = cfg->emit_zir ? string::concat(stem, ".zir") : null;
     if (g->use_llvm == 2) {
