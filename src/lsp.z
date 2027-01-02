@@ -317,6 +317,7 @@ static c::struct_json_object *lsp_capabilities() {
     c::json_object_object_add(caps, "definitionProvider", c::json_object_new_boolean(1));
     c::json_object_object_add(caps, "hoverProvider", c::json_object_new_boolean(1));
     c::json_object_object_add(caps, "documentFormattingProvider", c::json_object_new_boolean(1));
+    c::json_object_object_add(caps, "documentSymbolProvider", c::json_object_new_boolean(1));
     c::struct_json_object *completion = c::json_object_new_object();
     c::struct_json_object *triggers = c::json_object_new_array();
     c::json_object_array_add(triggers, c::json_object_new_string("."));
@@ -638,6 +639,51 @@ static c::struct_json_object *lsp_definition(const LspDocument *docs, c::struct_
     return location;
 }
 
+static c::struct_json_object *lsp_document_symbols(const LspDocument *docs, c::struct_json_object *params) {
+    c::struct_json_object *text_doc = lsp_field(params, "textDocument");
+    const char *uri = lsp_string(lsp_field(text_doc, "uri"));
+    if (!uri) return c::json_object_new_array();
+    const LspDocument *doc = null;
+    for (const LspDocument *it = docs; it; it = it->next) {
+        if (string::cmp(it->uri, uri) == 0) doc = it;
+    }
+    char *disk = null;
+    const char *source = doc ? doc->text : null;
+    if (!source) {
+        char *path = lsp_file_path(uri);
+        if (path) {
+            disk = read_text_file(path);
+            source = disk;
+            z::free(path);
+        }
+    }
+    c::struct_json_object *out = c::json_object_new_array();
+    if (source) {
+        DefSymbols syms = list_document_symbols(source);
+        for (size_t i = 0; i < syms.count; i++) {
+            const DefSymbol *s = &syms.items[i];
+            size_t line0 = s->line > 0 ? s->line - 1 : 0;
+            size_t start_col = lsp_character(source, s->line, s->column);
+            size_t end_col = lsp_character(source, s->line, s->column + s->length);
+            c::struct_json_object *obj = c::json_object_new_object();
+            c::struct_json_object *range = c::json_object_new_object();
+            c::json_object_object_add(range, "start", lsp_json_position(line0, start_col));
+            c::json_object_object_add(range, "end", lsp_json_position(line0, end_col));
+            c::struct_json_object *sel = c::json_object_new_object();
+            c::json_object_object_add(sel, "start", lsp_json_position(line0, start_col));
+            c::json_object_object_add(sel, "end", lsp_json_position(line0, end_col));
+            c::json_object_object_add(obj, "name", c::json_object_new_string(s->name));
+            c::json_object_object_add(obj, "kind", c::json_object_new_int(s->kind));
+            c::json_object_object_add(obj, "range", range);
+            c::json_object_object_add(obj, "selectionRange", sel);
+            c::json_object_array_add(out, obj);
+        }
+        def_symbols_free(&syms);
+    }
+    if (disk) z::free(disk);
+    return out;
+}
+
 int run_lsp() {
     LspCompiler compiler;
     compiler.index = c::clang_createIndex(0, 0);
@@ -697,6 +743,8 @@ int run_lsp() {
             lsp_reply(id, lsp_hover(docs, lsp_field(message, "params")), 0, null);
         } else if (request && string::cmp(method, "textDocument/formatting") == 0) {
             lsp_reply(id, lsp_formatting(docs, lsp_field(message, "params")), 0, null);
+        } else if (request && string::cmp(method, "textDocument/documentSymbol") == 0) {
+            lsp_reply(id, lsp_document_symbols(docs, lsp_field(message, "params")), 0, null);
         } else if (request && string::cmp(method, "textDocument/completion") == 0) {
             lsp_reply(id, lsp_completion(docs, lsp_field(message, "params")), 0, null);
         } else if (request) {

@@ -198,6 +198,10 @@ struct AW {
     long long vr_off;     // AAPCS64 varargs: vector register save area (128 bytes)
     int va_gp;            // registers/stack used by the fixed parameters
     int va_fp;
+    int cfi_fp;           // code offset after `mov x29, sp`
+    int cfi_save[12];     // code offset after each callee-saved GP store
+    int cfi_xsave[8];     // code offset after each callee-saved FP store
+    int eh_sec;           // ELF .eh_frame section index (-1 if unused)
     long long va_stack;
     int cur;              // index of the instruction being lowered
     int next_label;       // label laid out right after the current instruction, or -1
@@ -1896,10 +1900,17 @@ static void gen_prologue(AW *w) {
     if (!w->noframe) {
         ins(w, 0xA9BF7BFD);     // stp x29, x30, [sp, #-16]!
         ins(w, 0x910003FD);     // mov x29, sp
+        w->cfi_fp = (int)w->code->n;
     }
     if (w->total > 0) add_ri(w, SP, SP, -w->total);
-    for (int i = 0; i < w->nsaved; i++) store(w, 8, M(FP, -8LL * (i + 1)), w->saved[i]);
-    for (int i = 0; i < w->nxsaved; i++) storef(w, 8, M(FP, w->xsave_off[i]), w->xsaved[i]);
+    for (int i = 0; i < w->nsaved; i++) {
+        store(w, 8, M(FP, -8LL * (i + 1)), w->saved[i]);
+        w->cfi_save[i] = (int)w->code->n;
+    }
+    for (int i = 0; i < w->nxsaved; i++) {
+        storef(w, 8, M(FP, w->xsave_off[i]), w->xsaved[i]);
+        w->cfi_xsave[i] = (int)w->code->n;
+    }
     ZSigAbi *sa = w->sa;
     int np = w->sig->nparams;
     ALoc *loc = (ALoc *)xcalloc((size_t)np + 1, sizeof(ALoc));
@@ -3603,6 +3614,101 @@ static int tail_ret(AW *w, int k) {
     return (int)nk;
 }
 
+static void a64_eh_uleb(Buf *b, unsigned long long v) {
+    do {
+        unsigned int byte = (unsigned int)(v & 0x7f);
+        v >>= 7;
+        if (v) byte |= 0x80;
+        buf_u8(b, byte);
+    } while (v);
+}
+
+static void a64_eh_advance(Buf *b, int delta) {
+    if (delta <= 0) return;
+    int units = delta / 4;
+    if (units < 64) {
+        buf_u8(b, (unsigned int)(0x40 | units));
+    } else if (units < 256) {
+        buf_u8(b, 0x02);
+        buf_u8(b, (unsigned int)units);
+    } else if (units < 65536) {
+        buf_u8(b, 0x03);
+        buf_u16(b, (unsigned int)units);
+    } else {
+        buf_u8(b, 0x04);
+        buf_u32(b, (unsigned int)units);
+    }
+}
+
+static void a64_eh_init_cie(AW *w) {
+    if (w->eh_sec >= 0) return;
+    w->eh_sec = obj_section(w->o, ".eh_frame", SK_EH_FRAME, 8, -1);
+    Buf *b = &w->o->secs[w->eh_sec].data;
+    size_t start = b->n;
+    buf_u32(b, 0);                    // CIE length (patched below)
+    buf_u32(b, 0);                    // CIE id = 0
+    buf_u8(b, 1);                     // version 1
+    buf_u8(b, 'z');
+    buf_u8(b, 'R');
+    buf_u8(b, 0);                     // augmentation "zR"
+    a64_eh_uleb(b, 4);                // code alignment factor = 4
+    buf_u8(b, 0x78);                  // data alignment factor = -8 (SLEB128)
+    a64_eh_uleb(b, 30);               // return address register = x30
+    a64_eh_uleb(b, 1);                // augmentation data length = 1
+    buf_u8(b, 0x1b);                  // DW_EH_PE_pcrel | DW_EH_PE_sdata4
+    // initial instructions: CFA = sp + 0
+    buf_u8(b, 0x0c);                  // DW_CFA_def_cfa
+    a64_eh_uleb(b, 31);               // sp
+    a64_eh_uleb(b, 0);
+    while ((b->n - start) % 8 != 0) buf_u8(b, 0);
+    buf_set32(b, start, (unsigned int)(b->n - start - 4));
+}
+
+static void a64_eh_fde(AW *w, int osi) {
+    a64_eh_init_cie(w);
+    int es = w->eh_sec;
+    Buf *b = &w->o->secs[es].data;
+    size_t start = b->n;
+    unsigned int fsize = (unsigned int)w->o->secs[w->sec].data.n;
+    buf_u32(b, 0);                              // FDE length (patched below)
+    buf_u32(b, (unsigned int)(start + 4));      // CIE pointer
+    int fsym = obj_symbol(w->o, "", w->sec, 0, 0, SB_LOCAL, ST_NOTYPE);
+    obj_reloc(w->o, es, (long long)(start + 8), fsym, NR_A64_PREL32, 0);
+    buf_u32(b, 0);                              // PC_begin
+    buf_u32(b, fsize);                          // PC_range
+    a64_eh_uleb(b, 0);                          // augmentation data length = 0
+    int prev = 0;
+    if (!w->noframe) {
+        a64_eh_advance(b, 4 - prev);            // after `stp x29, x30, [sp, #-16]!`
+        prev = 4;
+        buf_u8(b, 0x0e);                        // DW_CFA_def_cfa_offset 16
+        a64_eh_uleb(b, 16);
+        buf_u8(b, 0x80 | 30);                   // DW_CFA_offset x30, 1 (* -8)
+        a64_eh_uleb(b, 1);
+        buf_u8(b, 0x80 | 29);                   // DW_CFA_offset x29, 2 (* -8)
+        a64_eh_uleb(b, 2);
+        a64_eh_advance(b, w->cfi_fp - prev);
+        prev = w->cfi_fp;
+        buf_u8(b, 0x0d);                        // DW_CFA_def_cfa_register x29
+        a64_eh_uleb(b, 29);
+        for (int i = 0; i < w->nsaved; i++) {
+            a64_eh_advance(b, w->cfi_save[i] - prev);
+            prev = w->cfi_save[i];
+            buf_u8(b, (unsigned int)(0x80 | w->saved[i]));
+            a64_eh_uleb(b, (unsigned long long)(i + 3));
+        }
+        for (int i = 0; i < w->nxsaved; i++) {
+            a64_eh_advance(b, w->cfi_xsave[i] - prev);
+            prev = w->cfi_xsave[i];
+            buf_u8(b, 0x05);                    // DW_CFA_offset_extended (reg >= 64)
+            a64_eh_uleb(b, (unsigned long long)(64 + (w->xsaved[i] - V0)));
+            a64_eh_uleb(b, (unsigned long long)((16 - w->xsave_off[i]) / 8));
+        }
+    }
+    while ((b->n - start) % 8 != 0) buf_u8(b, 0);
+    buf_set32(b, start, (unsigned int)(b->n - start - 4));
+}
+
 static void gen_function(AW *w, int symi, int fast) {
     ZMod *m = w->m;
     ZSym *s = &m->syms[symi];
@@ -4106,6 +4212,7 @@ static void gen_function(AW *w, int symi, int fast) {
         if (fast) w->fast_mask[symi] = w->writes;
         else w->c_mask[symi] = w->writes;
     }
+    if (!w->darwin && !w->error) a64_eh_fde(w, osi);
     // cleanup
     for (int k = 0; k < n; k++) {
         if (w->calls[k]) {
@@ -4335,6 +4442,7 @@ unsigned char *zir_to_a64(ZMod *m, int opt_level, size_t *size_out, char **error
     w->m = m;
     w->abi = abi;
     w->darwin = abi == TGT_DARWIN64;
+    w->eh_sec = -1;
     w->opt_level = opt_level;
     w->call_clob = ~0ULL;
     abi_init(&w->at, m, abi);

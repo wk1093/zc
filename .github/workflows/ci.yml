@@ -69,3 +69,28 @@ jobs:
           build/zc build .
       - name: Test
         run: test/run.sh --selfhost -v
+  cross-check:
+    # Verifies native AArch64 (via qemu) and Windows MinGW cross-builds of zstd.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang libclang-dev llvm-dev libjson-c-dev \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user \
+            gcc-mingw-w64-x86-64 lld
+          echo "LIBRARY_PATH=$(llvm-config --libdir)" >> "$GITHUB_ENV"
+          echo "CPATH=$(llvm-config --includedir)" >> "$GITHUB_ENV"
+      - name: Build zc
+        run: |
+          make -C bootstrap -j"$(nproc)"
+          ./bootstrap/zc build zstd
+          ./bootstrap/zc build .
+      - name: Cross-build zstd for x86_64-w64-mingw32 (native)
+        run: build/zc build zstd --backend=native --target=x86_64-w64-mingw32 --cc=x86_64-w64-mingw32-gcc
+      - name: Cross-test zc for aarch64-linux-gnu (native + qemu)
+        run: |
+          ZSTD_BACKEND=native test/run.sh --backends=native --triple=aarch64-linux-gnu \
+            --cc=aarch64-linux-gnu-gcc --runner="qemu-aarch64 -L /usr/aarch64-linux-gnu" \
+            --no-lsp -v

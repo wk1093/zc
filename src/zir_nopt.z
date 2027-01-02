@@ -40,6 +40,8 @@ using namespace zc;
 #define INLINE_SMALL_O2 60
 #define INLINE_SINGLE   400
 #define INLINE_CONST_ARG 10
+#define INLINE_LOOP_O1  20
+#define INLINE_LOOP_O2  60
 #define CALLER_LIMIT    20000
 
 // Scalar replacement limits.
@@ -187,13 +189,14 @@ static int map_label(int l, int lb) {
     return l > 0 ? l + lb : l;
 }
 
-static int should_inline(Nopt *o, ZFunc *caller, int self, ZInst *in) {
+static int should_inline(Nopt *o, ZFunc *caller, int self, ZInst *in, int hot) {
     if (in->op != ZI_CALL || !is_def_func(o->m, in->a)) return 0;
     int callee = (int)in->a.n;
     if (callee == self || o->state[callee] != 2 || !o->body_ok[callee]) return 0;
     ZSym *cs = &o->m->syms[callee];
     if (in->sig != cs->sig || in->nargs != o->m->sigs[cs->sig].nparams) return 0;
     int limit = o->level >= 2 ? INLINE_SMALL_O2 : INLINE_SMALL_O1;
+    if (hot) limit += o->level >= 2 ? INLINE_LOOP_O2 : INLINE_LOOP_O1;
     // constant arguments fold away once the body is in place
     for (int i = 0; i < in->nargs; i++) {
         int k = in->args[i].k;
@@ -306,12 +309,54 @@ static void inline_call(Nopt *o, ZFunc *f, ZInst *call, IBuf *out) {
     c::free(pv);
 }
 
+// Marks instructions that lie between a label and a backward branch to it.
+static unsigned char *compute_in_loop(ZFunc *f) {
+    size_t n = f->n;
+    int maxl = f->nblocks;
+    for (size_t k = 0; k < n; k++) {
+        if (f->insts[k].op == ZI_LABEL && f->insts[k].t1 > maxl) maxl = f->insts[k].t1;
+    }
+    long long *labpos = (long long *)ncalloc((size_t)maxl + 1, sizeof(long long));
+    for (int l = 0; l <= maxl; l++) labpos[l] = -1;
+    for (size_t k = 0; k < n; k++) {
+        if (f->insts[k].op == ZI_LABEL) labpos[f->insts[k].t1] = (long long)k;
+    }
+    unsigned char *in_loop = (unsigned char *)ncalloc(n + 1, 1);
+    for (size_t k = 0; k < n; k++) {
+        ZInst *in = &f->insts[k];
+        if (in->op == ZI_BR && in->t1 >= 0 && in->t1 <= maxl) {
+            long long h = labpos[in->t1];
+            if (h >= 0 && (size_t)h < k) {
+                for (size_t j = (size_t)h; j <= k; j++) in_loop[j] = 1;
+            }
+        } else if (in->op == ZI_CONDBR) {
+            if (in->t1 >= 0 && in->t1 <= maxl && labpos[in->t1] >= 0 && (size_t)labpos[in->t1] < k) {
+                for (size_t j = (size_t)labpos[in->t1]; j <= k; j++) in_loop[j] = 1;
+            }
+            if (in->t2 >= 0 && in->t2 <= maxl && labpos[in->t2] >= 0 && (size_t)labpos[in->t2] < k) {
+                for (size_t j = (size_t)labpos[in->t2]; j <= k; j++) in_loop[j] = 1;
+            }
+        }
+    }
+    c::free(labpos);
+    return in_loop;
+}
+
 static int inline_into(Nopt *o, int self) {
     ZSym *s = &o->m->syms[self];
     ZFunc *f = s->fn;
+    int any_call = 0;
+    for (size_t k = 0; k < f->n && !any_call; k++) {
+        if (f->insts[k].op == ZI_CALL && is_def_func(o->m, f->insts[k].a)) any_call = 1;
+    }
+    if (!any_call) return 0;
+    unsigned char *in_loop = compute_in_loop(f);
     int any = 0;
-    for (size_t k = 0; k < f->n && !any; k++) any = should_inline(o, f, self, &f->insts[k]);
-    if (!any) return 0;
+    for (size_t k = 0; k < f->n && !any; k++) any = should_inline(o, f, self, &f->insts[k], in_loop[k]);
+    if (!any) {
+        c::free(in_loop);
+        return 0;
+    }
     IBuf out;
     ib_init(&out, f->n + 16);
     ZInst *old = f->insts;
@@ -319,13 +364,14 @@ static int inline_into(Nopt *o, int self) {
     int grown = fn_size(f);
     for (size_t k = 0; k < n; k++) {
         ZInst *in = &old[k];
-        if (grown < CALLER_LIMIT && should_inline(o, f, self, in)) {
+        if (grown < CALLER_LIMIT && should_inline(o, f, self, in, in_loop[k])) {
             grown += o->size[in->a.n];
             inline_call(o, f, in, &out);
         } else {
             ib_copy(&out, in);
         }
     }
+    c::free(in_loop);
     ib_commit(o->m, f, &out);
     return 1;
 }

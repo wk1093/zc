@@ -1980,3 +1980,133 @@ DefItems find_completions(const char *path, const char *source, size_t offset, c
     def_imports_free(&imports);
     return list;
 }
+
+// Document outline symbols (LSP `textDocument/documentSymbol`).
+struct DefSymbol {
+    char *name;
+    int kind;       // LSP SymbolKind
+    size_t line;    // 1-based
+    size_t column;  // 1-based byte column
+    size_t length;
+};
+
+struct DefSymbols {
+    DefSymbol *items;
+    size_t count;
+    size_t cap;
+};
+
+void def_symbols_free(DefSymbols *list) {
+    for (size_t i = 0; i < list->count; i++) z::free(list->items[i].name);
+    if (list->items) z::free(list->items);
+    list->items = null;
+    list->count = 0;
+    list->cap = 0;
+}
+
+static void def_symbol_add(DefSymbols *list, char *name, int kind, const SyntaxToken *t) {
+    if (!name || !*name) {
+        if (name) z::free(name);
+        return;
+    }
+    if (list->count == list->cap) {
+        size_t cap = list->cap ? list->cap * 2 : 32;
+        DefSymbol *grown = (DefSymbol *)c::realloc(list->items, cap * sizeof(DefSymbol));
+        if (!grown) {
+            z::free(name);
+            return;
+        }
+        list->items = grown;
+        list->cap = cap;
+    }
+    DefSymbol *s = &list->items[list->count++];
+    s->name = name;
+    s->kind = kind;
+    s->line = t->line;
+    s->column = t->column;
+    s->length = t->length;
+}
+
+DefSymbols list_document_symbols(const char *source) {
+    DefSymbols list;
+    list.items = null;
+    list.count = 0;
+    list.cap = 0;
+    vec::Vec<SyntaxToken> tokens = def_tokens(source);
+    vec::Vec<int> braces = vec::Vec<int>::new();
+    size_t depth = 0;
+    int pending = 0;
+    int parens = 0;
+    int brackets = 0;
+    for (size_t i = 0; i < tokens.length; i++) {
+        const SyntaxToken *t = &tokens.data[i];
+        const SyntaxToken *prev = i ? &tokens.data[i - 1] : null;
+        const SyntaxToken *next = i + 1 < tokens.length ? &tokens.data[i + 1] : null;
+        if (t->directive_id) {
+            if (depth == 0 && prev && def_is(source, prev, "#") &&
+                (def_is(source, t, "define") || def_is(source, t, "Xdefine")) && next &&
+                next->directive_id == t->directive_id && next->kind == 3) {
+                def_symbol_add(&list, string::ndup(source + next->start, next->length), 14, next);
+            }
+            continue;
+        }
+        if (def_is(source, t, "(")) parens++;
+        else if (def_is(source, t, ")") && parens > 0) parens--;
+        if (def_is(source, t, "[")) brackets++;
+        else if (def_is(source, t, "]") && brackets > 0) brackets--;
+        if (def_is(source, t, "generic") || def_is(source, t, "cextern")) pending = 1;
+        else if (def_is(source, t, "struct") || def_is(source, t, "union")) pending = 2;
+        else if (def_is(source, t, "enum")) pending = 3;
+        else if (def_is(source, t, ";") || def_is(source, t, "=")) pending = 0;
+        if (def_is(source, t, "{")) {
+            int kind = pending ? pending : 4;
+            braces.push(kind);
+            if (kind != 1) depth++;
+            pending = 0;
+            continue;
+        }
+        if (def_is(source, t, "}")) {
+            if (braces.length) {
+                if (braces.data[braces.length - 1] != 1 && depth) depth--;
+                braces.length--;
+            }
+            continue;
+        }
+        if (t->kind != 3 || !next || (parens && !(next && def_is(source, next, "(")))) continue;
+        if (prev && (def_is(source, prev, ".") || def_is(source, prev, "->"))) continue;
+        int qualified = prev && def_is(source, prev, "::");
+        if ((pending == 2 || pending == 3) && prev &&
+            (def_is(source, prev, "struct") || def_is(source, prev, "union") || def_is(source, prev, "enum") ||
+             def_is(source, prev, "class"))) {
+            if (depth == 0) {
+                def_symbol_add(&list, string::ndup(source + t->start, t->length), pending == 3 ? 10 : 23, t);
+            }
+            continue;
+        }
+        if (depth != 0) continue;
+        if (qualified && i >= 2 && def_is(source, next, "(") && tokens.data[i - 2].kind == 3) {
+            const SyntaxToken *own = &tokens.data[i - 2];
+            size_t n1 = own->length;
+            size_t n2 = t->length;
+            char *qname = (char *)z::malloc(n1 + 2 + n2 + 1);
+            c::memcpy(qname, source + own->start, n1);
+            qname[n1] = ':';
+            qname[n1 + 1] = ':';
+            c::memcpy(qname + n1 + 2, source + t->start, n2);
+            qname[n1 + 2 + n2] = 0;
+            def_symbol_add(&list, qname, 6, t);
+        } else if (!qualified && def_is(source, next, "(") && prev &&
+                   ((prev->kind == 3 && def_not_declarator_keyword(source, prev)) ||
+                    def_is(source, prev, "*") || def_is(source, prev, ">"))) {
+            def_symbol_add(&list, string::ndup(source + t->start, t->length), 12, t);
+        } else if (!qualified && prev && def_is(source, prev, "}") &&
+                   (def_is(source, next, ";") || def_is(source, next, ","))) {
+            def_symbol_add(&list, string::ndup(source + t->start, t->length), 23, t);
+        } else if (!qualified && prev && def_declarator(source, prev, next)) {
+            def_symbol_add(&list, string::ndup(source + t->start, t->length), 13, t);
+        }
+    }
+    braces.free();
+    tokens.free();
+    return list;
+}

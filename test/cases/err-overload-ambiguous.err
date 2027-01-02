@@ -1,0 +1,4 @@
+error: ambiguous call to `f`: multiple overloads match equally well
+ --> ./src/main.z:4:24
+note: candidate `int (double)`
+note: candidate `int (const char *)`

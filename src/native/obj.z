@@ -23,6 +23,7 @@ using namespace z;
 #Xdefine SK_XDATA  7     // COFF unwind information
 #Xdefine SK_PDATA  8     // COFF function table
 #Xdefine SK_TVARS  9     // Mach-O thread-local variable descriptors (made by the writer)
+#Xdefine SK_EH_FRAME 10  // ELF .eh_frame CFI unwind information
 
 // Symbol binding and type
 #Xdefine SB_LOCAL  0
@@ -60,6 +61,7 @@ using namespace z;
 #Xdefine NR_A64_TLSDESC_CALL 34
 #Xdefine NR_A64_TLVP_PAGE  35   // Mach-O: adrp of a thread-local variable descriptor
 #Xdefine NR_A64_TLVP_LO12  36   // Mach-O: ldr of its page offset
+#Xdefine NR_A64_PREL32     37   // ELF AArch64: 32-bit PC-relative offset (.eh_frame)
 
 #Xdefine EM_X86_64  62
 #Xdefine EM_AARCH64 183
@@ -272,6 +274,7 @@ void obj_reloc(NObj *o, int sec, long long off, int sym, int kind, long long add
 #define SHT_RELA     4
 #define SHT_NOBITS   8
 #define SHT_GROUP    17
+#define SHT_X86_64_UNWIND 0x70000001
 
 #define SHF_WRITE     1
 #define SHF_ALLOC     2
@@ -308,6 +311,7 @@ static unsigned int elf_reloc_type(int machine, int kind) {
         case NR_A64_TLSDESC_LD64: return 563;
         case NR_A64_TLSDESC_ADD: return 564;
         case NR_A64_TLSDESC_CALL: return 569;
+        case NR_A64_PREL32: return 261;
         }
     }
     return 0;
@@ -492,6 +496,7 @@ int obj_write_elf(NObj *o, Buf *out) {
         case SK_BSS: flags |= SHF_WRITE; type = SHT_NOBITS; break;
         case SK_TDATA: flags |= SHF_WRITE | SHF_TLS; break;
         case SK_TBSS: flags |= SHF_WRITE | SHF_TLS; type = SHT_NOBITS; break;
+        case SK_EH_FRAME: if (o->machine == EM_X86_64) type = SHT_X86_64_UNWIND; break;
         }
         shdr(&body, names[sec_idx[i]], type, flags | gflag, off[sec_idx[i]], size[sec_idx[i]], 0, 0,
              (unsigned long long)s->align, 0);

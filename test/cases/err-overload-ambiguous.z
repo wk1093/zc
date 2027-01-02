@@ -1,0 +1,4 @@
+// @error
+int f(double x) { return (int)x; }
+int f(const char *s) { return s ? 1 : 0; }
+int c::main() { return f(1); }

@@ -5200,8 +5200,13 @@ static int is_pack_value(Checker *ck, Expr *e) {
 // come first in `pre`.
 static Sym *pick_overload(Checker *ck, Sym *head, Expr **pre, int nargs, Loc loc, const char *name) {
     Sym *best = null;
+    Sym *tied = null;
     int best_score = -1000000;
+    int has_null = 0;
     int count = 0;
+    for (int i = 0; i < nargs; i++) {
+        if (!pre[i]) has_null = 1;
+    }
     for (Sym *s = head; s; s = s->next) {
         if (s->kind == SY_FUNC) count++;
     }
@@ -5241,7 +5246,10 @@ static Sym *pick_overload(Checker *ck, Sym *head, Expr **pre, int nargs, Loc loc
         if (!is_var) score++;
         if (score > best_score) {
             best = s;
+            tied = null;
             best_score = score;
+        } else if (score == best_score && best && !ty_same(best->ty, s->ty, 1)) {
+            tied = s;
         }
     }
     if (!best) {
@@ -5263,6 +5271,12 @@ static Sym *pick_overload(Checker *ck, Sym *head, Expr **pre, int nargs, Loc loc
                                                     s->ty->nparams, s->ty->nparams == 1 ? "" : "s"));
             }
         }
+    } else if (tied && !has_null) {
+        if (ck_error(ck, loc, "ambiguous call to `%s`: multiple overloads match equally well", name)) {
+            if (best->decl) ck_note_at(ck, best->decl->loc, 0, fa_fmt(ck->a, "candidate `%s`", tstr(ck, best->ty)));
+            if (tied->decl) ck_note_at(ck, tied->decl->loc, 0, fa_fmt(ck->a, "candidate `%s`", tstr(ck, tied->ty)));
+        }
+        return null;
     }
     return best;
 }

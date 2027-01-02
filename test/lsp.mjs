@@ -220,6 +220,7 @@ try {
     query(9, 'completion', pos(3, 'total')),
     query(10, 'completion', pos(7, 'int')),
     query(11, 'hover', pos(8, 'answer')),
+    { id: 16, method: 'textDocument/documentSymbol', params: { textDocument: { uri } } },
     { id: 13, method: 'textDocument/formatting', params: { textDocument: { uri }, options: { tabSize: 4, insertSpaces: true } } },
     notification('didChange', { textDocument: { uri, version: 2 }, contentChanges: [{ text: editing }] }),
     memberTrigger(14, 6, '  size.'.length, '.'),
@@ -229,8 +230,13 @@ try {
   ]);
   const caps = smart[0].result.capabilities;
   assert.equal(caps.hoverProvider, true);
+  assert.equal(caps.documentSymbolProvider, true);
   assert.deepEqual(caps.completionProvider.triggerCharacters, ['.', ':', '>']);
   const byId = (id) => smart.find((reply) => reply.id === id);
+  const docSyms = byId(16).result.map((s) => `${s.name}:${s.kind}`);
+  assert.ok(docSyms.includes('Acc:23'));
+  assert.ok(docSyms.includes('Acc::add:6'));
+  assert.ok(docSyms.includes('twice:12'));
   assert.equal(byId(4).result.contents.kind, 'markdown');
   assert.equal(byId(4).result.contents.value, '```zc\nint value\n```');
   const pointHover = byId(5).result.contents.value;
