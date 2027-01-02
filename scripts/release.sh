@@ -87,8 +87,8 @@ for t in "${TRIPLES[@]}"; do
     # The compiler.
     if [ "$t" = "$HOST" ] || [ -n "$sysroot" ]; then
         mkdir -p "$stage/zc"
-        cp -r "$ROOT/src" "$ROOT/include" "$stage/zc/"
-        sed -e "s#^lib_dirs.*#lib_dirs = $stage/zstd/build#" "$ROOT/project.zproj" > "$stage/zc/project.zproj"
+        cp -r "$ROOT/src" "$stage/zc/"
+        sed -e "s#^z *= *path:.*#z = path:$stage/zstd#" "$ROOT/project.zproj" > "$stage/zc/project.zproj"
         if [ -n "$sysroot" ]; then
             sed -i -e "s#^ldflags *=#ldflags = --sysroot=$sysroot#" "$stage/zc/project.zproj"
             echo "cflags = --sysroot=$sysroot" >> "$stage/zc/project.zproj"

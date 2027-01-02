@@ -1,0 +1,100 @@
+name: nightly
+
+# Publishes a prebuilt x86_64 Linux zc (compiler, standard library and docs) as the
+# rolling `nightly` prerelease:
+#   https://github.com/<owner>/<repo>/releases/download/nightly/zc-nightly-x86_64-linux-gnu.tar.gz
+# It is built on ubuntu-24.04 and links that release's libclang 18 and json-c, so it
+# runs on ubuntu-24.04 after `apt-get install gcc libclang1-18 libclang-common-18-dev libjson-c5`
+# (libclang-common provides the clang builtin headers such as stddef.h).
+
+on:
+  schedule:
+    - cron: '0 7 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if nightly already points at this commit
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+env:
+  ASSET: zc-nightly-x86_64-linux-gnu.tar.gz
+
+jobs:
+  nightly:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check for new commits
+        id: check
+        run: |
+          tagged=$(git ls-remote --tags origin refs/tags/nightly | cut -f1)
+          if [ "$tagged" = "$GITHUB_SHA" ] && [ "${{ inputs.force }}" != "true" ]; then
+            echo "nightly already points at $GITHUB_SHA"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install dependencies
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang libclang-dev llvm-dev libjson-c-dev
+          # Ubuntu keeps libclang and its clang-c headers under the LLVM prefix.
+          echo "LIBRARY_PATH=$(llvm-config --libdir)" >> "$GITHUB_ENV"
+          echo "CPATH=$(llvm-config --includedir)" >> "$GITHUB_ENV"
+
+      - name: Bootstrap
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          make -C bootstrap -j"$(nproc)"
+          ./bootstrap/zc build zstd
+          ./bootstrap/zc build .
+
+      - name: Rebuild with itself
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          build/zc build zstd
+          build/zc build .
+
+      - name: Package
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          scripts/release.sh --version nightly --out dist x86_64-linux-gnu
+          # release.sh still writes a library-only archive when the compiler fails to build.
+          tar -tzf "dist/$ASSET" | grep -qx 'zc-nightly-x86_64-linux-gnu/bin/zc'
+          (cd dist && sha256sum "$ASSET" > "$ASSET.sha256")
+
+      - name: Smoke test the archive
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          tmp=$(mktemp -d)
+          tar -xzf "dist/$ASSET" -C "$tmp"
+          cp -r examples/helloworld "$tmp/hello"
+          rm -rf "$tmp/hello/build"
+          "$tmp/zc-nightly-x86_64-linux-gnu/bin/zc" build "$tmp/hello"
+          "$tmp/hello/build/helloworld" | grep -qx 'Hello World 42!'
+
+      - name: Publish
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git tag -f nightly "$GITHUB_SHA"
+          git push -f origin refs/tags/nightly
+          notes="Automated build of $GITHUB_SHA ($(date -u +%Y-%m-%d)). x86_64 Linux, built on Ubuntu 24.04; needs gcc, libclang1-18, libclang-common-18-dev and libjson-c5."
+          if gh release view nightly >/dev/null 2>&1; then
+            gh release edit nightly --prerelease --title "zc nightly" --notes "$notes"
+          else
+            gh release create nightly --prerelease --title "zc nightly" --notes "$notes" --verify-tag
+          fi
+          gh release upload nightly "dist/$ASSET" "dist/$ASSET.sha256" --clobber

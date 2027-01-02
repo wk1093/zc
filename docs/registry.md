@@ -300,8 +300,9 @@ entries support two source modes alongside `.zpkg` archives:
 ```
 
 - **`in-tree`**: lives directly inside the registry repository (default `packages/<name>`). Optional
-  `rev` pins older versions to a tag or commit inside the registry repo; otherwise the registry's
-  `HEAD` commit is pinned in `zc.lock` as `registry+<name>+in-tree#<commit>`.
+  `rev` pins a version to a tag or commit inside the registry repo. Without it, a fresh resolution
+  uses the registry's `HEAD`. The resolved commit is recorded in `zc.lock` as
+  `registry+<name>+in-tree#<commit>`.
 - **`git`**: points at an external Git repository at the pinned `rev` (tag or commit SHA), with an
   optional `subdir` when `project.zproj` is not at the repository root. Locked in `zc.lock` as
   `git+<url>#<commit>`.

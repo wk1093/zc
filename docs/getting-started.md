@@ -37,6 +37,23 @@ By default this puts the compiler in `/usr/local/bin` and the standard library i
 installs only the compiler. To install without `sudo`, pass `--prefix="$HOME/.local"` to
 both commands and put `$HOME/.local/bin` on your `PATH`.
 
+### Prebuilt nightly
+
+The `nightly` workflow publishes an x86_64 Linux build of the latest commit as the
+[`nightly` prerelease](https://github.com/wk1093/zc/releases/tag/nightly). It is built on Ubuntu
+24.04 and needs that release's libclang 18. For example, in a GitHub Actions job on
+`ubuntu-24.04`:
+
+```sh
+sudo apt-get install -y gcc libclang1-18 libclang-common-18-dev libjson-c5
+curl -fsSL https://github.com/wk1093/zc/releases/download/nightly/zc-nightly-x86_64-linux-gnu.tar.gz | tar -xz
+export PATH="$PWD/zc-nightly-x86_64-linux-gnu/bin:$PATH"
+```
+
+The archive has `bin/zc`, the standard library in `lib/z` (found next to the compiler) and
+these docs in `share/doc/z`. `libclang-common-18-dev` provides clang's built-in headers such as
+`stddef.h`.
+
 ## Your first project
 
 A project is a directory with a `project.zproj` file and a source directory:
