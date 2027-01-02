@@ -336,4 +336,5 @@ See [TODO.md](TODO.md) for planned language features and tooling improvements.
 
 ## License
 
-zc and the Z standard library are released under the [MIT License](LICENSE).
+zc and the Z standard library are released under the MIT License.
+so
