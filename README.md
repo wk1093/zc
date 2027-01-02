@@ -12,7 +12,7 @@ For Rust interop examples, see [Rust crates](examples/rust-crates/README.md), wh
 
 The docs are published at <https://wklab.net/zc/> from `master` by CI.
 
-The site is built from `docs/` by [docgen](https://github.com/wk1093/zregistry/tree/main/packages/docgen),
+The site is built from `docs/` by [docgen](https://github.com/wk1093/zregistry/tree/master/packages/docgen),
 a Z program from the package registry; `docs/site.toml` holds its configuration (title,
 navigation, the standard library API reference). Build it from the repository root with a
 built `zc`:

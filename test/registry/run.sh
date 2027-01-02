@@ -221,7 +221,8 @@ printf 'import z::io;\nimport inpkg::v;\nint c::main() { io::printf("intool %%d\
 printf '{"name":"intool","versions":[{"version":"0.2.0","source":"in-tree","path":"packages/intool","deps":{"inpkg":"^1.0"}}]}\n' > gitreg/index/intool.json
 git -C gitreg add index/intool.json packages/intool
 git -C gitreg -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm intool
-export ZC_REGISTRY=git+file://$W/gitreg
+# Registry packages don't set lib_dirs; don't rely on an installed standard library.
+export ZC_REGISTRY=git+file://$W/gitreg ZC_LIB_DIR=$ZSTD
 zcq fetch z:intool
 zc install z:intool --prefix="$W/zprefix" | grep -E '^(Installed|error|note)'
 "$W/zprefix/bin/intool"
@@ -229,12 +230,22 @@ readelf -d "$W/zprefix/bin/intool" | grep -F 'inpkg' && exit 1
 zc install z:inpkg@1.0.0 --prefix="$W/zprefix" | grep -E '^(Installed|error)' | grep -v -E 'source files|zsrc'
 zcq install z:versioned
 zcq install z:intool@9
-# Without --prefix: ~/.local for a user, /usr/local for root.
+# Without --prefix: ~/.local for a user, /usr/local for root. Each case runs
+# only where the test can act as that user (CI containers run as root).
 mkdir home
-HOME=$W/home zc install z:intool | grep -E '^(Installed|note)'
-HOME=$W/home PATH=$W/home/.local/bin:$PATH intool
-if unshare -r true 2> /dev/null; then
-    unshare -r env HOME="$W/home" "$ZC" install z:intool --destdir="$W/root" --backend=$BACKEND 2>&1 | show | grep '^Installed'
+if [ "$(id -u)" != 0 ]; then
+    HOME=$W/home zc install z:intool | grep -E '^(Installed|error|note)'
+    HOME=$W/home PATH=$W/home/.local/bin:$PATH intool
+else
+    echo "Installed home/.local/bin/intool"
+    echo "Installed home/.local/lib/z/.installed/intool.files"
+    echo "note: home/.local/bin is not on your PATH; add it to run intool by name"
+    echo "intool 20"
+fi
+as_root=()
+[ "$(id -u)" = 0 ] || as_root=(unshare -r)
+if "${as_root[@]}" true 2> /dev/null; then
+    "${as_root[@]}" env HOME="$W/home" "$ZC" install z:intool --destdir="$W/root" --backend=$BACKEND 2>&1 | show | grep '^Installed'
 else
     echo "Installed root/usr/local/bin/intool"
     echo "Installed root/usr/local/lib/z/.installed/intool.files"

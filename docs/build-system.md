@@ -657,7 +657,7 @@ comment converted to Markdown `//` lines:
 Declarations inside `generic<...>` blocks are written inside the same blocks. A
 `// ---- Name ----` comment in the source is copied as a section heading before the next
 declaration. `static` functions, `#define` macros, function bodies, `test` blocks and `cextern`
-blocks are left out. The [`apidoc`](https://github.com/wk1093/zregistry/tree/main/packages/apidoc)
+blocks are left out. The [`apidoc`](https://github.com/wk1093/zregistry/tree/master/packages/apidoc)
 registry package parses these files.
 
 Library targets are compiled as position-independent code with every backend, so a
